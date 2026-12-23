@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Modulator",
+    "description": "为代理应用声明式的工作区纪律配置：批量操作提示、编辑与卫生守卫、构建与审查任务契约，以及收尾提醒。角色、配置与规格均按代理隔离，通过 /modulator 控制。",
+    "detail": "docs/DETAIL.md"
+  }
+}

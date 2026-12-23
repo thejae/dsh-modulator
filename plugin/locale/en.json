@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Modulator",
+    "description": "Applies declarative workspace-discipline profiles to an agent: batching tips, edit and hygiene guards, build and review task contracts, and settle nudges. Role, profile, and spec are per agent through /modulator.",
+    "detail": "docs/DETAIL.md"
+  }
+}

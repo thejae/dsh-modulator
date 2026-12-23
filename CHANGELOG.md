@@ -1,9 +1,62 @@
 # Changelog
 
-All notable changes to `@pathguided/pi-modulator` will be documented in this file.
+All notable changes to this fork, `dsh-modulator` (the DSH plugin and its
+vendored upstream components), will be documented in this file. Upstream
+`@pathguided/pi-modulator` history is preserved below.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+The fork version is `plugin/package.json`'s `version`; the root `package.json`
+continues to describe the upstream Pi package.
+
+## [Unreleased]
+
+### Changed
+- Repository workflow: verified changes are now committed and pushed to
+  `origin` as a standing habit; `.agent-teams/` is ignored.
+
+## [0.2.0] - 2026-12-23
+
+### Added
+- Host-only DSH bundle (`plugin/`) for DeepSeek Harness: `apply(ctx, config)`
+  entry, Cordis patch, locale metadata, icon, and bundle detail document.
+- Fail-closed Standard-Schema `Config` (profile source, SHA-256 pin, shadow
+  mode, role, offline) and a plugin-wide profile cache shared across agents.
+- Per-agent DSH adapter: `agent/created` lifecycle attachment (including
+  already-live agents on enable/reload), `/modulator` command
+  (`status|load|spec|build|review|ambient|off`), scoped prompt section and
+  one-time environment-facts prompt context, `tools/pre-execute` deny-only
+  gates, `tools/post-execute` notes, and `agent/turn-stopping` settle steering.
+- DSH contract tools for build and review roles (`modulator_artifact`,
+  `modulator_complete_build`, `modulator_complete_review`) that finish with
+  `exec.concludeTurn()`.
+- Bundled skills (`modulator-spec`, `modulator-build`, `modulator-review`)
+  registered through `ctx.skills`.
+- Ported runtime rules with DSH tool-shape normalization and model-facing
+  wording: habit guards, checkpoints, hygiene, junior protocol, review verdict
+  gates, and related nudges.
+- Plugin test suite (`plugin/test/`, 30 tests) using a fake DSH host context;
+  DSH usage verified against 0.3.0-rc.4 and `engines.dsh` pinned to
+  `^0.3.0-rc.4`.
+- `AGENTS.md` documenting upstream sync and DSH implementation workflow.
+
+### Changed
+- `README.md` rewritten for the DSH plugin while crediting the original
+  `PathGuided/pi-modulator` work by Ryan Mahoney / PathGuided AI Research
+  Institute.
+- Repository repositioned as a layered fork: upstream engine/profile/schema/
+  skills data is vendored unchanged; the Pi adapter and package metadata remain
+  upstream references.
+
+### Fixed
+- DSH-visible skill and template text no longer references nonexistent Pi tools
+  (`find`, `ls/find`, `oldText`/`newText`, `/skill:` invocation); adaptations
+  happen in memory in `plugin/lib/`.
+
+### Upstream
+- Vendored from `PathGuided/pi-modulator` at
+  `d31263d7a660e54ec23bf531061bad9edbed71a3` (2026-12-23). Original 0.1.0
+  history follows.
 
 ## [0.1.0] - 2026-12-20
 

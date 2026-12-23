@@ -1,0 +1,29 @@
+{
+  "name": "@local/dsh-modulator",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Declarative workspace-discipline profiles for DSH agents: batching, edit and hygiene guards, build/review task contracts, and settle nudges.",
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  }
+}

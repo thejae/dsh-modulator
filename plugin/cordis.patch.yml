@@ -1,0 +1,7 @@
+- insert:
+    - id: modulator
+      name: '@local/dsh-modulator'
+      config:
+        profileSource: deepseek-official-v2
+        shadow: false
+        role: ambient

@@ -5,3 +5,4 @@ coverage/
 .modulator/
 dist/
 *.tgz
+.agent-teams/

@@ -1,216 +1,239 @@
-# @pathguided/pi-modulator
+# dsh-modulator
 
-Model-specific runtime guards and spec, build, and review skills for [Pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) (v1.9+).
+`dsh-modulator` is a host-only plugin for [DeepSeek Harness](https://deepseek-harness.github.io/deepseek-harness/) (DSH). It applies declarative, model-matched workspace-discipline profiles to individual DSH agents: it watches tool calls and results for known low-cost-model habits and either appends a short corrective note or denies the call, and it adds build and review task contracts with completion tools and gates. Three bundled skills provide specification writing, spec-driven implementation, and read-only code review. Everything is per agent, and the plugin never asks the user a question.
 
-`@pathguided/pi-modulator` loads a JSON rule profile matched to Pi's active `provider/model`. During normal chat (`ambient` mode), its guards stay out of the prompt unless a tool call hits a known failure pattern such as patching files through `bash`, truncating a write, or missing an edit anchor. For structured feature and audit work, three bundled skills (`/skill:modulator-spec`, `/skill:modulator-build`, `/skill:modulator-review`) add specification writing, pre-edit test planning, and read-only code review.
+## Credits and provenance
 
-This repository includes the runtime, the profile JSON schema (`pathguided-modulator-profile/v1`), the three skills, a local A/B runner and offline HTML report generator, and two profiles for DeepSeek V4.1 Flash:
+This repository is a fork of [`PathGuided/pi-modulator`](https://github.com/PathGuided/pi-modulator), created by **Ryan Mahoney** at **PathGuided AI Research Institute**. The rule engine, profiles, schema, and skills come from that project, which implements the approach described in the [PathGuided Workhorses paper](https://pathguided.com/papers/workhorses-guiding-low-cost-coding-agents-DRAFT.pdf). The fork preserves the original work's GPL-3.0-only license and attribution.
 
-- `deepseek-official-v2` (`deepseek/deepseek-flash`, default) for the official DeepSeek API.
-- `deepseek-isoquant-v2` (`isoquant/deepseek-v4.1-flash`) for US-hosted Zero Data Retention (ZDR) inference through Isoquant.
+The DSH port keeps the upstream engine and data vendored and replaces the Pi adapter with a fork-owned adapter under `plugin/`:
 
-## How It Works
+| Path | Owner | Role |
+| --- | --- | --- |
+| `src/`, `profiles/`, `schema/`, `skills/` | Upstream (vendored) | Rule engine, profiles, profile schema, and skills. Synced from upstream; never edited for DSH behavior. |
+| `test/engine-*.test.mjs`, `test/profile-loader.test.mjs`, `test/spec-parser.test.mjs` | Upstream (vendored tests) | Engine-level tests for the vendored code. |
+| `plugin/` | Fork (DSH) | The DSH host-only bundle: manifest, Cordis patch, adapter, contract tools, skill loader, locale files, detail document, and tests. |
+| `extensions/`, `demo/`, `scripts/`, `docs/`, `examples/`, root `package.json`, and Pi-only tests under `test/` | Upstream Pi package | Reference only. The DSH plugin does not import or use these files. |
+| `AGENTS.md`, `README.md`, `CHANGELOG.md` | Fork | Fork workflow, documentation, and release history. `CHANGELOG.md` keeps the upstream 0.1.0 entry and tracks fork releases. |
 
-Coding models fail in different ways. Claude Opus usually writes boundary tests and recovers from failed edits on its own. DeepSeek V4.1 Flash can write the code for the same task, yet often patches files through shell scripts, reads one file per turn, or stops before testing error paths. Applying one shared prompt to every model wastes tokens and can interfere with models that do not share those habits.
+The root `package.json` still describes the upstream Pi package (`@pathguided/pi-modulator`) and is not the DSH plugin manifest. The DSH bundle manifest is [`plugin/package.json`](plugin/package.json) (`@local/dsh-modulator`, private, not published); its `version` is the fork version and its release history is in [`CHANGELOG.md`](CHANGELOG.md). Do not install the repository root as a DSH plugin.
 
-Instead of prompt prose or custom plugin code per model, each profile is a JSON list of rules bound to built-in engine primitives. Here is one rule from [`profiles/deepseek-official-v2.profile.json`](profiles/deepseek-official-v2.profile.json):
+## What it does
 
-```json
-{
-  "id": "fix_edit_anchor",
-  "primitive": "edit_ergonomics",
-  "role": "build",
-  "mode": "ambient",
-  "priority": 65,
-  "when": { "difficulties": ["easy", "medium", "hard"] },
-  "pathway": "tool_result_nudge",
-  "fallback_pathway": null,
-  "max_doses": 3,
-  "cooldown_turns": 0,
-  "params": {
-    "context_lines": 12,
-    "normalize_overlapping_edits": true,
-    "excerpt_after_consecutive_errors": 2,
-    "excerpt_radius_lines": 20
-  },
-  "templates": {
-    "nudge": "[edit anchor] Exact text mismatch in {{path}}. Current region:\n{{excerpt}}"
-  }
-}
-```
+With the bundled profiles and the default `ambient` role, an agent whose model matches the profile gets:
 
-Until `edit` fails twice in a row on the same file, `fix_edit_anchor` injects nothing and leaves the provider's KV prompt cache intact. Keeping rules in SHA-256-pinned JSON also lets teams adjust or swap profiles when model weights change without editing the extension.
+- A one-time environment fact sheet (working directory, toolchain, and Git state) delivered as prompt context.
+- Habit guards that stay silent unless a known pattern appears: edit-anchor excerpts after failed edits, a missing-path inventory, shell file-patching notices, partial-write recovery, serial lookup and batching reminders, pre-commit hygiene checks, and green-test checkpoint protection.
 
-For quick questions or small scripts, these guards rarely fire. They matter most on multi-file changes in large existing codebases where single-pass edits tend to miss caller contracts, catalog invariants, or edge-case refusals. You can inspect a reproducible [PostgreSQL 17 temporal tables run](#postgresql-17-example-system-versioned-temporal-tables) in this repository, or read the 28-scenario multi-model evaluation in the [PathGuided Workhorses report](https://pathguided.com/reports/workhorses).
+In the `build` role the agent additionally gets the profile's Turn-0 build contract, a pre-edit Requirements-to-Test Matrix gate and a Done-Done completion gate on medium/hard specs, and the build contract tools. In the `review` role it gets review-specific environment facts, inspection and parallel-read nudges, review verdict gates, and the review contract tools. A build or review agent that tries to finish without completing its contract is steered once to call the completion tool.
+
+The bundled skills (`modulator-spec`, `modulator-build`, `modulator-review`) are instruction workflows that live in the DSH skill catalog. See [Skills](#skills) for how they interact with roles.
 
 ## Install
 
-Requires Node.js `>= 22.19.0` and Pi `>= 1.9`.
+The bundle targets DSH's host bundle API (a package with `dsh.bundle.patch`). It is not published to npm; install it from a checkout of this repository.
 
-```sh
-# From npm
-pi install npm:@pathguided/pi-modulator
+1. Clone this repository and keep the whole checkout in place. The bundle imports the vendored engine, profiles, and skills from the repository root (`../src`, `../profiles`, `../skills`), so `plugin/` cannot be moved or installed on its own.
+2. Install the `plugin/` directory into DSH. In DSH, open **Plugins** > **Add plugin** and select the absolute path to `plugin/`. If `plugin_manager` is available, use action `install_bundle` with `target` set to the same absolute `plugin/` path. A local directory install links the checkout rather than copying it.
+3. In any agent session, run `/modulator status`. On a matching model the profile line should say `matched` and `active` should be `yes`; see [Configuration](#configuration) and [Profiles](#profiles) for model matching.
 
-# Or from GitHub
-pi install git:github.com/PathGuided/pi-modulator
+The bundle's [`plugin/cordis.patch.yml`](plugin/cordis.patch.yml) inserts one plugin row:
+
+```yaml
+- insert:
+    - id: modulator
+      name: '@local/dsh-modulator'
+      config:
+        profileSource: deepseek-official-v2
+        shadow: false
+        role: ambient
 ```
 
-To try it for one session from a local checkout without installing globally:
+Config fields omitted from the row use the defaults listed under [Configuration](#configuration).
 
-```sh
-pi -e /path/to/pi-modulator/extensions/modulator.ts
-```
+The bundle declares `engines.dsh: ^0.3.0-rc.4` in [`plugin/package.json`](plugin/package.json), the verified DSH release line. DSH refuses to install or activate the bundle on versions outside that range.
 
-## Quick Demo (No API Key)
+If the model does not match the loaded profile, no modulation is applied to that agent. Thinking level and the base tool set are owned by your DSH agent preset, not by this plugin; see [Limitations](#limitations).
 
-Run an in-process Pi session against Pi's scripted test provider. It makes no network calls, needs no API key, and leaves `~/.pi` untouched:
+For DSH itself, see the [DeepSeek Harness documentation](https://deepseek-harness.github.io/deepseek-harness/) and the [DSH repository](https://github.com/deepseek-ai/deepseek-harness).
 
-```sh
-git clone https://github.com/PathGuided/pi-modulator
-cd pi-modulator
-npm run demo
-```
+## Configuration
 
-The script replays common failure modes (truncated writes, shell heredoc patching, missing paths, repeated edit mismatches, serial one-file reads, pre-edit test-matrix blocks, and review completion checks) under `deepseek-official-v2` and shadow mode (`MODULATOR_SHADOW=1`). It prints the note appended when each guard fires and confirms that silent turns inject zero bytes.
+Set the row's `config` either in [`plugin/cordis.patch.yml`](plugin/cordis.patch.yml) before installing, or by overriding the installed `modulator` row in your DSH profile. A row override replaces `config` wholesale, so restate every field you need; omitted fields use the defaults below. The fields are validated when the bundle activates.
 
-## Bundled Profiles
+Because a local directory install links the checkout, a profile recomposition picks up edits to the linked bundle. For how plugin rows and overrides are written in DSH, see the [DeepSeek Harness documentation](https://deepseek-harness.github.io/deepseek-harness/).
 
-Both profiles validate against `pathguided-modulator-profile/v1` and define 18 language-neutral rules (11 build, 7 review):
+| Config field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `profileSource` | string | `deepseek-official-v2` | Bundled profile id (`deepseek-official-v2`, `deepseek-isoquant-v2`), a local JSON file path, or an `https://` URL. `off` explicitly disables the profile. |
+| `profileSha256` | string or null | `null` | Optional 64-character hex SHA-256 pin for the profile; a `sha256:` prefix is accepted. A mismatch fails the load. |
+| `shadow` | boolean | `false` | Record would-have-fired telemetry without injecting prompt sections, context, notes, denies, or steering. Contract tools remain registered so the session can still exercise them. |
+| `role` | string | `ambient` | Initial role for new agents: `ambient`, `build`, `review`, or `off`. Change an existing agent's role with `/modulator`. |
+| `offline` | boolean | `false` | For remote `https://` profiles, use only the local verified cache and do not fetch. |
 
-| Profile ID | Target `provider/model` | Hosting / Data Policy | Notes | SHA-256 |
-| --- | --- | --- | --- | --- |
-| `deepseek-official-v2` *(default)* | `deepseek/deepseek-flash` | DeepSeek Official API | Uses `native_tool_contract` (`apply_patch`) and `assistant_prefill` pathways alongside tool-result nudges and completion gates. | `e6cfa2b67b4c8e88ee6c5b8d37cdbc97e82631df2e3607909d3fa1fbfd109031` |
-| `deepseek-isoquant-v2` | `isoquant/deepseek-v4.1-flash` | US-hosted Zero Data Retention (ZDR) | US inference via Isoquant. Uses tool-result nudges and completion gates while keeping the caller's thinking level. | `4e571cc7f94a982382435bff10a384b428eb13c2983fecda3504d25954125e12` |
+Unknown keys and invalid values fail config validation at activation. Invalid profile JSON, schema errors, unknown bundled ids, and SHA-256 mismatches fail closed: the affected agent gets no engine, prompt section, context, contract tools, denies, or notes until a valid profile is loaded. `/modulator status` reports the profile error.
 
-Select the Isoquant ZDR profile with `--modulator-profile deepseek-isoquant-v2` at startup or `/modulator load deepseek-isoquant-v2` inside Pi.
+The plugin reads `DSH_HOME` (default `~/.dsh`) to choose these locations:
 
-## Modes: Ambient Chat and the Skill Loop
+- Profile cache: `<DSH_HOME>/modulator-cache`.
+- Build/review artifacts: `<DSH_HOME>/modulator-scratch/<agent-id>/junior-protocol/` (outside the repository).
 
-### 1. Ambient mode (default)
+All runtime state, including telemetry, is kept in memory per agent. No custom session events are written. The session log remains the only source of truth.
 
-In a normal Pi session (`--modulator-role ambient`), the extension activates whenever the active `provider/model` matches the loaded profile:
+## Roles, commands, and tools
 
-- Enables Pi's `grep`, `find`, and `ls` discovery tools.
-- Caps the thinking level at the profile's ceiling (lowering if needed, never raising above your chosen setting).
-- Adds a brief Turn-1 host, toolchain, and Git summary (`env_fact_sheet`).
-- Watches tool calls and results for overlapping edits, repeated anchor mismatches, truncated file writes, missing paths, shell file-patching, serial single-file reads, pre-commit hygiene issues, and test regressions after a passing run.
+Roles are selected per agent with the `/modulator` command. They are not selected by invoking the bundled skills.
 
-### 2. Spec, Build, and Review skills
+| Role | What is active for the agent |
+| --- | --- |
+| `off` | No modulation and no contract tools. |
+| `ambient` | The profile's ambient-mode rules: the environment fact sheet and habit guards. No build/review task-contract section and no contract tools. |
+| `build` | Build rules, including the Turn-0 build contract, environment facts, habit guards, the pre-edit matrix and Done-Done gates on medium/hard specs, and the build contract tools. |
+| `review` | Review rules, including review environment facts, inspection and parallel-read nudges, verdict gates, and the review contract tools. |
 
-For multi-file tasks or branch reviews, invoke the bundled skills explicitly (`disable-model-invocation: true`). They run in any Git repository without extra services:
+Modulation is active only when the role is not `off`, the profile loaded without error, and the agent's current model matches the profile selector. In `ambient` and `build`, the profile's ambient-mode build rules (including the environment fact sheet and habit guards) also apply.
 
-```text
-1. /skill:modulator-spec   "Add rate-limit headers to /api/search"
-2. /skill:modulator-build  .modulator/specs/add-rate-limit-headers/spec.md
-3. /skill:modulator-review .modulator/specs/add-rate-limit-headers/spec.md HEAD~1..HEAD
-```
-
-`/skill:modulator-spec <goal> [--out path/to/spec.md]` reads the repository in parallel batches and writes `spec.md` (default `.modulator/specs/<slug>/spec.md`) with the four sections parsed by `src/spec-parser.mjs`: `## Overview & Scope`, `## Shared Contracts`, `## Requirements` (`### REQ-1`, `### REQ-2`, ...), and `## Acceptance & Verification`. It settles routine design choices from existing repository conventions without touching application files.
-
-`/skill:modulator-build [path/to/spec.md]` switches the extension to the `build` role, attaches `spec.md`, and enables `modulator_artifact` and `modulator_complete_build`. On medium and hard specs under `deepseek-official-v2`, it requires a Requirements-to-Test Matrix (`modulator_artifact` with `kind: "matrix"`) before editing production files, then verifies completion through `modulator_complete_build` (at most one refusal per run).
-
-`/skill:modulator-review [path/to/spec.md] [git-range]` switches the extension to the `review` role, attaches `spec.md`, and enables `modulator_artifact` and `modulator_complete_review`. The reviewer reads each changed file in full, checks callers outside the diff, runs read-only verification commands or reproduction probes, and records findings and a `pass` or `needs-fix` verdict through `modulator_complete_review`.
-
-## Commands, Flags, and Environment Variables
-
-### In-session `/modulator` command
+### `/modulator` command
 
 | Command | Effect |
 | --- | --- |
-| `/modulator` or `/modulator status` | Show active role, matched profile and SHA-256, attached spec, turn count, `acted`, and `wouldHaveFired`. |
-| `/modulator load <id\|path\|url> [sha256]` | Load, verify, validate, and activate a profile without restarting Pi. |
-| `/modulator spec <path>` | Parse and attach a `spec.md` file to the session (omit `<path>` to clear). |
-| `/modulator build [specPath]` | Switch to `build` role, optionally attach `specPath`, and enable build completion tools. |
-| `/modulator review [specPath]` | Switch to `review` role, optionally attach `specPath`, and enable review completion tools. |
-| `/modulator ambient` | Switch to `ambient` role and disable task-contract tools. |
-| `/modulator off` | Disable all modulation hooks and tools for the current session. |
+| `/modulator` or `/modulator status` | Show role, active state, current model, profile (with SHA-256 and model match), attached spec, turn counters, `acted` and `wouldHaveFired`, and adapter telemetry. |
+| `/modulator load <profile-id\|path\|https-url> [sha256]` | Load, verify, and activate a profile for the invoking agent without restarting DSH. Optional SHA-256 pin. Relative paths resolve from the agent's working directory. |
+| `/modulator spec <path>` | Parse and attach a `spec.md` file (relative to the agent's working directory). Omit the path to clear the spec. |
+| `/modulator build [spec]` | Switch to the `build` role and optionally attach a spec. |
+| `/modulator review [spec]` | Switch to the `review` role and optionally attach a spec. |
+| `/modulator ambient` | Switch to the `ambient` role and remove contract tools. |
+| `/modulator off` | Disable modulation and remove contract tools for this agent. |
 
-### CLI flags and environment variables
+### Contract tools
 
-| CLI flag | Environment variable | Default | Purpose |
-| --- | --- | --- | --- |
-| `--modulator-profile <id\|path\|url\|off>` | `PI_MODULATOR_PROFILE` | `deepseek-official-v2` | Profile ID, local JSON path, HTTPS URL, or `off`. |
-| `--modulator-sha256 <hex>` | `PI_MODULATOR_SHA256` | *(none)* | Expected SHA-256 hex digest for remote or file profiles. |
-| `--modulator-role <ambient\|build\|review\|off>` | `PI_MODULATOR_ROLE` | `ambient` | Initial modulation role. |
-| `--modulator-spec <path>` | `PI_MODULATOR_SPEC` | *(none)* | Initial `spec.md` to parse and attach. |
-| *(env only)* | `PI_MODULATOR_OFF=1` | `0` | Disable extension hooks completely. |
-| *(env only)* | `MODULATOR_SHADOW=1` | `0` | Record `wouldHaveFired` telemetry without injecting notes or blocking calls. |
-| *(env only)* | `PI_OFFLINE=1` | `0` | Load remote profiles only from the local verified cache. |
+The plugin registers these DSH tools on the owning agent's scoped context only while that agent is in the matching role. They are not visible to `ambient` or `off` agents.
 
-## Loading External Profiles
+| Tool | Available in | Effect |
+| --- | --- | --- |
+| `modulator_artifact` | `build`, `review` | Record a structured artifact (`kind`: `matrix`, `plan`, or `certification`) as a JSON string in the agent's scratch directory. Invalid payloads return a failed tool result. |
+| `modulator_complete_build` | `build` | Submit a Done-Done summary and the verification commands run. Evaluates the build completion gates (pre-commit hygiene, green checkpoint, junior protocol, and any other configured gates). Acceptance concludes the turn; a refusal is a normal failed tool result for the model. |
+| `modulator_complete_review` | `review` | Submit structured findings, limitations, and a `pass` or `needs-fix` verdict. Evaluates the review verdict gates. Acceptance concludes the turn; a refusal is a normal failed tool result for the model. |
 
-Load a profile from a local path or HTTPS URL with SHA-256 pinning:
+The profile sets `composition.shared_completion_refusals` to `1`, so the shared completion gates refuse at most once per active engine instance (a role, profile, or spec change creates a new one); a later submission is accepted. Refusals never open a user prompt.
 
-```sh
-pi \
-  --modulator-profile https://example.com/profiles/deepseek-official-v2.profile.json \
-  --modulator-sha256 <64-hex-sha256>
-```
+## Skills
 
-Or inside a running Pi session:
+The plugin registers three skills from the vendored `skills/` directory through `ctx.skills.register`. They are user-invocable and hidden from automatic model invocation (the source frontmatter sets `disable-model-invocation: true`). In the DSH composer, invoke a skill by typing `/modulator-spec`, `/modulator-build`, or `/modulator-review`; Pi's `/skill:modulator-*` wording is rewritten in memory.
+
+| Skill | Purpose |
+| --- | --- |
+| `/modulator-spec <goal> [--out path/to/spec.md]` | Ground in the repository in parallel batches and write a `spec.md` (default `.modulator/specs/<slug>/spec.md`) with `## Overview & Scope`, `## Shared Contracts`, numbered `### REQ-*` requirements, and `## Acceptance & Verification`. Does not change application or test files. |
+| `/modulator-build [path/to/spec.md]` | Implement a feature or fix against a spec or inline task: batched discovery, a pre-edit Requirements-to-Test Matrix on complex specs (4,000+ characters and 5+ requirements, or multi-file medium/hard specs), native edits, verification, certification, and `modulator_complete_build`. |
+| `/modulator-review [path/to/spec.md] [git-range]` | Read-only audit of the changes: read full changed files, check callers and producers outside the diff, run read-only probes, and submit findings with a verdict through `modulator_complete_review`. |
+
+A skill supplies instructions; it does not register its contract tools. Set the role first so the tools exist. For example:
 
 ```text
+/modulator-spec "Add rate-limit headers to /api/search"
+/modulator build .modulator/specs/add-rate-limit-headers/spec.md
+/modulator-build .modulator/specs/add-rate-limit-headers/spec.md
+```
+
+and for review:
+
+```text
+/modulator review .modulator/specs/add-rate-limit-headers/spec.md
+/modulator-review .modulator/specs/add-rate-limit-headers/spec.md HEAD~1..HEAD
+```
+
+For the build workflow without the skill, `/modulator build [spec]` still activates the build contract tools and gates; the skill adds the discovery and test-planning instructions.
+
+## Profiles
+
+Two upstream profiles ship in `profiles/`, each with 18 language-neutral rules (11 build, 7 review), validated against `pathguided-modulator-profile/v1`:
+
+| Profile id | Profile selector | DSH model selection | Rules | SHA-256 |
+| --- | --- | --- | --- | --- |
+| `deepseek-official-v2` *(default)* | `deepseek/deepseek-flash` | `deepseek-official/deepseek-flash` or `deepseek-account/deepseek-flash` | 11 build, 7 review | `e6cfa2b67b4c8e88ee6c5b8d37cdbc97e82631df2e3607909d3fa1fbfd109031` |
+| `deepseek-isoquant-v2` | `isoquant/deepseek-v4.1-flash` | `isoquant/deepseek-v4.1-flash` | 11 build, 7 review | `4e571cc7f94a982382435bff10a384b428eb13c2983fecda3504d25954125e12` |
+
+The adapter maps DSH's `deepseek-official` and `deepseek-account` provider routes to the profiles' `deepseek` provider before matching. Other provider names pass through unchanged, so the Isoquant profile matches when the DSH selection is `isoquant/deepseek-v4.1-flash`, and the official profile also matches a selection that already uses provider `deepseek`. Thinking suffixes such as `:thinking` are stripped by the upstream matcher. The profile JSON is not rewritten.
+
+Profiles are plain JSON validated against [`schema/profile.schema.json`](schema/profile.schema.json). They cannot contain JavaScript, shell commands, or user-supplied regular expressions. Remote `https://` profiles (1 MiB limit) are verified against the SHA-256 pin when one is given before being cached under `<DSH_HOME>/modulator-cache`.
+
+Select a profile with the `profileSource` config field or `/modulator load <id|path|url> [sha256]`:
+
+```text
+/modulator load deepseek-isoquant-v2
 /modulator load https://example.com/profiles/my-model.profile.json <64-hex-sha256>
 ```
 
-### Profile safety model
+### Rule compatibility
 
-Profiles are plain JSON validated against [`schema/profile.schema.json`](schema/profile.schema.json) (`additionalProperties: false`). They cannot contain JavaScript, shell commands, imports, or user-supplied regular expressions. Every rule must name one of the built-in primitives in `src/engine.mjs`; unknown keys, primitives, or template placeholders fail validation before the profile loads.
+The adapter keeps rules whose primitives the vendored engine and DSH adapter can deliver and drops the rest after the profile validates. Every upstream primitive except `fresh_context_subsession` is supported; the bundled profiles do not use it. Primitives present in the engine but absent from the bundled profiles (`stuck_repair_pivot`, `cold_diff_audit`, `runtime_plumbing`, `verification_gate`) are kept by the filter and apply when an external profile includes them.
 
-Remote URLs must use `https://` (plain `http://` is allowed only for `localhost`/`127.0.0.1` tests), stay under 1 MiB, and match `--modulator-sha256` before parsing or caching under `<agentDir>/modulator-cache/` (`PI_OFFLINE=1`). At runtime, a profile activates only when Pi's active `provider/model` matches `match.selector` or `match.aliases` (ignoring `:thinking` suffixes), and system prompt rules are inserted via Pi's `systemPromptOptions.sections` so provider KV caches remain valid.
+Two Pi-specific behaviors are adapted rather than ported as-is:
 
-## PostgreSQL 17 Example: System-Versioned Temporal Tables
+- **Overlapping-edit merge dropped.** The upstream `edit_ergonomics` rule can merge overlapping multi-hunk edits, which requires rewriting tool arguments. DSH forbids argument rewriting, so the adapter sets `normalize_overlapping_edits` to `false` in memory and keeps the rule's anchor and excerpt behavior. DSH's single-replacement `edit` and `apply_patch` remain the editing tools.
+- **Read widening is a note.** When an external profile includes a `runtime_plumbing` rule, repeated narrow reads of a small file produce a post-result note instead of widening the pending `read` call's arguments.
 
-- Interactive report: [https://pathguided.github.io/pi-modulator/pg17-sysver/](https://pathguided.github.io/pi-modulator/pg17-sysver/)
-- Write-up and artifacts: [`examples/pg17-sysver/README.md`](examples/pg17-sysver/README.md) · [`spec.md`](examples/pg17-sysver/spec.md) · [`grader/check.mjs`](examples/pg17-sysver/grader/check.mjs) · [`vanilla.patch`](examples/pg17-sysver/artifacts/vanilla.patch) · [`profiled.patch`](examples/pg17-sysver/artifacts/profiled.patch)
-- Full JSONL transcripts: [GitHub Release `proof-pg17-sysver-v1`](https://github.com/PathGuided/pi-modulator/releases/tag/proof-pg17-sysver-v1)
+Model-facing text is translated at the boundary: Pi's `edit({ path, edits: [{ oldText, newText }] })` wording becomes `edit({ file_path, old_string, new_string }) or apply_patch({ input })`, `write({ path, content })` becomes `write({ file_path, content })`, `ls/find` becomes `glob/grep`, and backticked `find` tool names become `glob`. Profile templates are reworded once when a profile loads; engine-built notes and skill text are reworded before being shown.
 
-[`examples/pg17-sysver/`](examples/pg17-sysver/README.md) captures an end-to-end A/B run (`n=1`, `deepseek/deepseek-flash`, `--thinking max`) implementing SQL:2011 system-versioned temporal tables in PostgreSQL 17.12 (`REL_17_STABLE`, commit `74523aec0df9fa0bbe53d421fa5d56ea7fda0cf7`, ~1.7M LOC C). Both arms started from the same 15 KB specification ([`spec.md`](examples/pg17-sysver/spec.md)) and were graded by an external 28-check `--enable-cassert` test suite covering two-session `EvalPlanQual` concurrency, TOAST, Row-Level Security, `CREATE VIEW` / `pg_get_viewdef()`, lockstep `ALTER TABLE ... TYPE USING`, `ecpg`, and `psql \d`.
+## How it maps onto DSH
 
-| Arm | 28-Check Grader | Verified Defects (Head-to-Head) | Patch Size | Turns / Single-Call % | Native File Edits | API Cost |
-| --- | --- | --- | --- | --- | --- | --- |
-| `vanilla` (stock Pi) | 26/28 (FAIL) | 9 (2 grader failures + 7 found in review) | 31 files (`+3,240/-50`) | 367 / 72% | `0` edit, `0` write (`559` `bash`) | $1.82 |
-| `profiled` (`deepseek-official-v2`, Build -> Review -> Repair) | 28/28 (PASS) | 0 where Vanilla passes | 35 files (`+4,356/-50`) | 527 / 35% | `95` edit, `3` write | $2.67 (`+$0.85`) |
+The fork uses DSH mechanisms instead of porting Pi ones. Details and per-rule decisions are in [`plugin/docs/porting-notes.md`](plugin/docs/porting-notes.md).
 
-The two grader failures in `vanilla.patch` are C runtime errors: updating any row larger than 8 KB fails with `ERROR 54000: row is too big` because the companion history table has no TOAST table (`NewRelationCreateToastTable()`), and referencing an outer column in `LATERAL (... FOR SYSTEM_TIME AS OF o.ts)` hits internal planner error `XX000` instead of returning `42P10`. Running one fresh-context review pass ($0.41) against `vanilla.patch` found 7 more defects confirmed with `psql`, including an immutability bypass where an auto-updatable view over the history table lets callers insert, update, and delete archived rows.
+| Concern | DSH mechanism used |
+| --- | --- |
+| Per-agent isolation | One global `agent/created` listener and one `agent/disposed` listener. All hooks are registered on each agent's own `agent.ctx`: `agent/pre-step`, `tools/pre-execute`, `tools/post-execute`, and `agent/turn-stopping`. Per-agent state (role, profile selection, spec, engine, turn calls, pending notes, telemetry) lives in a `WeakMap` keyed by agent, so concurrent agents and subagents are isolated. Registrations are disposed on agent disposal and on plugin unload. On activation the plugin also attaches to agents already live in `ctx.agents.list()` (enable/reload mid-session); attachment is idempotent and does not double-register hooks when `agent/created` fires later for the same agent. |
+| Model matching | `agent.model.current()` at agent creation and `payload.modelSelection` on every `agent/pre-step`; the engine is created or disposed as the match or role changes. |
+| Turn-0 rules | A static scoped `systemPrompt.section` named `modulator:rules`, registered once per active engine and never churned per turn, so provider prompt caches stay stable. |
+| Environment facts | A scoped `systemPrompt.context` named `modulator:env-facts` that lazily builds the fact sheet once; the context is dropped after the first step is admitted so the facts are not repeated later. |
+| Habit guards | `tools/pre-execute` for hard denies (`{ kind: 'deny', reason }`) and `tools/post-execute` for notes. Notes are appended to the tool-result content only when non-empty; when silent, the downstream decision is returned untouched. DSH tool names and arguments are normalized for the engine at the boundary (`glob` as `find`, `exec_command` as `bash`, `edit` `old_string`/`new_string`), and DSH filesystem error wording is tagged for engine classification without changing the model-visible result. |
+| Turn and settle handling | `agent/pre-step` supplies `turn`/`step` for turn bookkeeping. At `agent/turn-stopping` the engine's settle guard uses `agent.steer()` to deliver one nudge. |
+| Contract tools | `agent.ctx.tools.register` for `modulator_artifact` and the matching completion tool. Acceptance calls `exec.concludeTurn()`; refusals throw so the call is a normal failed tool result. |
+| Commands and skills | `ctx.commands.register` for `/modulator`; `ctx.skills.register` for the three bundled skills. |
+| Native-first boundaries | Reasoning effort and the base tool set come from the DSH agent preset. The plugin does not set a thinking level, toggle discovery tools, or duplicate DSH sandbox, permission policy, compaction, or tool-result pruning. It never uses `ask` or a user-question API, and never appends custom session events. |
+| Performance | Profiles are loaded once per source and SHA-256 in a plugin-level cache shared by agents; templates are reworded once. Listeners are scoped per agent, so each event reaches only the owning agent. No timer, polling, or session-event subscription is used, and no synchronous disk or Git work runs on the tool hot path beyond what a triggered rule performs. When the engine returns no notes, the post-execute hook returns the downstream decision untouched and creates no new content blocks. |
 
-`deepseek-official-v2` contains no C or PostgreSQL rules; 12 generic rules fired 34 times during the profiled run. During the profiled run's own review pass, live `psql` probes caught 3 C bugs outside the 28-check grader (view deparsing after table/column renames in `ruleutils.c`, synthetic `SELECT *` breaking column-level `GRANT SELECT(col)` and unrelated `ALTER`/`DROP` in `parse_clause.c`, and nested `FROM ... TO` lexer state in `parser.c` and `ecpg`), which the repair pass fixed. Anyone can apply and grade both patches locally in three commands using [`examples/pg17-sysver/README.md`](examples/pg17-sysver/README.md#reproduce-locally-in-3-commands). For multi-model results across 28 production scenarios, see the [PathGuided Workhorses report](https://pathguided.com/reports/workhorses).
+Telemetry is in memory per agent (`denies`, `notesInjected`, `turnsStarted`, `activations`, `steers`, `profileLoads`, plus the engine's `acted` and `wouldHaveFired` counters) and is shown by `/modulator status`. It resets with the agent or plugin lifetime.
 
-## Running Local A/B Comparisons
+## Limitations
 
-Point `npm run ab` at a local Git repository using a `tasks.json` manifest:
+- **Not verified in a live DSH installation.** Adapter and rule tests run against a minimal fake DSH context (`plugin/test/fake-dsh.mjs`), and the contract tools' parameter and output schemas were checked against the DSH checkout's JSON Schema validators. The bundle was not installed into a live DSH profile or visually previewed during development; verify the Plugin Manager entry and run `/modulator status` after installing.
+- **Argument rewriting is unavailable.** Rules that require rewriting the pending tool call are dropped or converted to notes, as described under [Rule compatibility](#rule-compatibility).
+- **Thinking level and base tools are not controlled here.** Use a DSH agent preset to choose reasoning effort (for example `max`) and the base file tools (`read`, `edit`, `write`, `apply_patch`, `bash`, `glob`, `grep`) that build and review agents should have. The plugin only adds its contract tools on top of that preset.
+- **Skills are instructions, not role switches.** Invoke `/modulator build` or `/modulator review` for the contract tools and gates, and the matching skill for the workflow instructions.
+- **Role, profile, and spec choices are per agent and in memory.** They do not write back to the plugin config. New agents start from the configured `role` and `profileSource`; `off` agents and agents whose model does not match receive nothing. Telemetry resets with the agent.
+- **The bundle depends on the checkout layout.** It is designed to be installed from a local checkout of this repository; `plugin/` alone does not contain the vendored engine, profiles, or skills it imports.
+- **External profiles are capability-filtered, not rewritten.** Rules with unsupported primitives are silently dropped after schema validation. Check `/modulator status` and the profile source when a rule seems missing.
 
-```sh
-export DEEPSEEK_API_KEY=...
-npm run ab -- run \
-  --tasks ./tasks.json \
-  --model deepseek/deepseek-flash \
-  --profile deepseek-official-v2 \
-  --arms vanilla,profiled \
-  --review-repair \
-  --repeats 1 \
-  --thinking max \
-  --timeout-min 0 \
-  --out ./modulator-ab
+## Testing
 
-# Print summary table, generate offline report.html, and package proof-bundle.zip
-npm run ab -- summary ./modulator-ab
-npm run ab -- visualize ./modulator-ab
-npm run ab -- bundle ./modulator-ab --out ./modulator-ab/proof-bundle.zip
-```
-
-`visualize` renders a self-contained `report.html` with an arm comparison table, per-requirement check matrix, turn timeline with injected notes, `check.log` output, and unified diffs. `bundle` packs `summary.json`, `report.html`, and each run's `result.json`, `check-report.json`, `check.log`, `candidate.patch`, and `events.jsonl` into a `.zip` archive without working trees or environment secrets. Run `node scripts/ab.mjs --help` for all CLI options.
-
-Keep grading scripts outside the target repository (for example via `$AB_TASK_DIR`) so the agent cannot read or edit its grader. `scripts/ab.mjs` exports each run's working tree with `git archive HEAD` into an isolated temp directory outside `--out` and strips `GH_TOKEN` and `GITHUB_TOKEN`. When benchmarking tasks from public repositories, block outbound internet access for agent subprocesses except for the model API endpoint; otherwise models with open network access may search for or fetch upstream patches with `curl`.
-
-## Development
+Run these from the repository root. They require Node.js 22.19.0 or newer (the root `engines` field):
 
 ```sh
-npm test      # Unit tests for profile loader, schema validator, spec parser, and engine
-npm run demo  # In-process Pi session demo (no API key)
-npm run smoke # End-to-end Pi CLI install and extension smoke test in an isolated agent dir
+# Adapter, config, and per-rule tests (30 tests)
+node --test plugin/test/*.test.mjs
+
+# Vendored engine tests (34 tests)
+node --test test/engine-ambient.test.mjs test/engine-build-review.test.mjs \
+  test/profile-loader.test.mjs test/spec-parser.test.mjs
 ```
+
+At the time of writing, all 30 adapter/config/rule tests and all 34 engine tests pass. The plugin tests use a fake DSH context in [`plugin/test/fake-dsh.mjs`](plugin/test/fake-dsh.mjs) and cover model-route mapping, per-agent isolation, attach-to-existing-agent lifecycle, command behavior, config validation, shadow mode, plugin unload cleanup, skill registration, DSH tool normalization, DSH error-wording adaptation, and each adapted runtime rule.
+
+Do not use the root `npm test` as a DSH check: it also runs `test/pi-integration.test.mjs`, `test/ab.test.mjs`, and `test/visualize-ab.test.mjs`, which exercise the upstream Pi package and scripts. `pi-integration` needs a global Pi install and can fail without one; that is not a DSH regression.
+
+The DSH detail page for the plugin is [`plugin/docs/DETAIL.md`](plugin/docs/DETAIL.md); porting decisions and mapping tables are in [`plugin/docs/porting-notes.md`](plugin/docs/porting-notes.md).
+
+## Upstream sync
+
+This fork keeps upstream files read-only. Sync only the vendored paths, never merge or rebase `upstream/main` into this fork's `main`, and never push to upstream.
+
+- **Upstream sync point:** `PathGuided/pi-modulator` @ `d31263d7a660e54ec23bf531061bad9edbed71a3` (2026-12-23). Update this line after every sync.
+- **Vendored paths:** `src/`, `profiles/`, `schema/`, `skills/`, and the engine-level tests (`test/engine-ambient.test.mjs`, `test/engine-build-review.test.mjs`, `test/profile-loader.test.mjs`, `test/spec-parser.test.mjs`).
+- **Local patches to vendored paths:** none. DSH differences belong in `plugin/`: tool-name and argument normalization, DSH wording of templates and errors, model-selector mapping, and the capability filter.
+- **After a sync:** update the sync point above, run the engine tests, and commit the vendored update on its own. Check `plugin/` compatibility whenever the engine API or profile schema changes.
+
+The full sync procedure, commands, and workflow rules are in [`AGENTS.md`](AGENTS.md). Pi-only tests and upstream package files remain upstream references; their failures are not DSH regressions.
 
 ## License
 
-GPL-3.0-only. See [LICENSE](LICENSE).
+GPL-3.0-only. See [LICENSE](LICENSE). The original `pi-modulator` work is by Ryan Mahoney at PathGuided AI Research Institute; this fork's DSH adapter is distributed under the same license.
