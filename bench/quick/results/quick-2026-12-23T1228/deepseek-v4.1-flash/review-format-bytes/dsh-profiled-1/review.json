@@ -1,0 +1,17 @@
+{
+  "verdict": "needs-fix",
+  "findings": [
+    {
+      "id": "F1",
+      "file": "src/format.mjs",
+      "line": 13,
+      "severity": "HIGH",
+      "category": "correctness",
+      "title": "formatBytes uses decimal 1000 threshold and divisor instead of binary 1024",
+      "summary": "formatBytes uses decimal 1000 threshold and divisor instead of binary 1024",
+      "detail": "The scaling loop checks `value >= 1000` and divides by `1000` (lines 13-14), but the spec requires binary IEC units with a divisor and threshold of 1024. Concrete failures: formatBytes(1000) returns \"1.00 KiB\" instead of \"1000 B\"; formatBytes(1024) returns \"1.02 KiB\" instead of \"1.00 KiB\"; formatBytes(1048576) returns \"1.05 GiB\" instead of \"1.00 MiB\". Replace both 1000 literals with 1024.",
+      "actionable": true
+    }
+  ],
+  "summary": "The uncommitted patch adds formatBytes with input validation, but it scales using 1000 instead of the spec-required binary 1024, producing wrong units for values at and above 1000. Verdict: needs-fix."
+}

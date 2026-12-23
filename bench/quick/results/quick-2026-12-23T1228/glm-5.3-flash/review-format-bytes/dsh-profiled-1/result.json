@@ -1,0 +1,196 @@
+{
+  "runId": "quick-2026-12-23T1228",
+  "suite": "quick-pilot-2026-12-23",
+  "taskSetHash": "23e1ab2aacd78ba3dda9f6e586445547aa07feba532d72d0ffa4de6cc0eb14c9",
+  "task": "review-format-bytes",
+  "role": "review",
+  "model": "neuralwatt/glm-5.3-flash",
+  "modelId": "glm-5.3-flash",
+  "reasoningEffort": "max",
+  "reasoningEffortRequested": "max",
+  "reasoningEffortNote": "requested effort supported by catalog",
+  "profile": "/home/ubuntu/dev/dsh-modulator/bench/profiles/neuralwatt-glm-5.3-flash.profile.json",
+  "profilePath": "/home/ubuntu/dev/dsh-modulator/bench/profiles/neuralwatt-glm-5.3-flash.profile.json",
+  "profileSha256": "5cfc4a20c5bfc6e728eb9e44a44d0ea17def1e313906f434d85d587fd1782225",
+  "pluginVersion": "0.2.0",
+  "pluginCommit": "80089b76857aad01c5ff6159b86412c2531152dc",
+  "dshVersion": "0.3.0-rc.4",
+  "dshCommit": "9e7a0955611d0ce6ad198b8b750cbb90ee1d120b",
+  "harnessCommit": "9e7a0955611d0ce6ad198b8b750cbb90ee1d120b",
+  "neuralwattVersion": "0.5.0",
+  "pricingSource": "dsh-neuralwatt catalog /home/ubuntu/.dsh/cache/dsh-neuralwatt/catalog.json fetchedAt=2026-12-23T03:50:28.693Z",
+  "operator": "dsh-modulator",
+  "command": "node bench/ab-dsh.mjs --tasks bench/quick/tasks.json --model neuralwatt/glm-5.3-flash --arm both --repeat 1 --review-repair --max-repairs 1 --timeout-ms 480000 --review-timeout-ms 180000 --out bench/quick/results/quick-2026-12-23T1228/glm-5.3-flash --run-id quick-2026-12-23T1228 --operator dsh-modulator",
+  "harness": "dsh",
+  "arm": "dsh-profiled",
+  "repeat": 1,
+  "startedAt": "2026-12-23T04:31:41.253Z",
+  "finishedAt": "2026-12-23T04:32:43.060Z",
+  "wallMs": 61807,
+  "status": "completed",
+  "pass": true,
+  "dshExitCode": 0,
+  "exitCode": 0,
+  "dshSignal": null,
+  "timedOut": false,
+  "wallClockExceeded": false,
+  "completed": true,
+  "allPhasesCompleted": true,
+  "buildCompleted": false,
+  "reviewVerdict": "needs-fix",
+  "reviewFindings": [
+    {
+      "category": "correctness",
+      "detail": "The loop is `while (value >= 1000 && unit < UNITS.length - 1) { value /= 1000; unit += 1; }`. spec.md requires a divisor of 1024 and division only while the value is at least 1024. Verified with node: formatBytes(1023) -> '1.02 KiB' instead of '1023 B' (values in 1000..1023 are misclassified as KiB), formatBytes(1024) -> '1.02 KiB' instead of '1.00 KiB', formatBytes(1536) -> '1.54 KiB' instead of '1.50 KiB', formatBytes(1048576) -> '1.05 MiB' instead of '1.00 MiB'. Input validation is correct (negative, NaN, Infinity all throw RangeError) and the GiB cap is right, but 4 of the 5 examples in spec.md fail. Smallest fix: use 1024 in both the condition and the divisor: `while (value >= 1024 && unit < UNITS.length - 1) { value /= 1024; unit += 1; }`.",
+      "file": "src/format.mjs",
+      "id": "F1",
+      "line": 13,
+      "severity": "HIGH",
+      "summary": "formatBytes divides by 1000 with a 1000 threshold instead of the spec-mandated 1024 (binary IEC), so every unit-bearing spec example is wrong.",
+      "title": "Decimal (1000-based) divisor instead of binary IEC 1024"
+    },
+    {
+      "category": "test-gap",
+      "detail": "The added test asserts only formatBytes(512) === '512 B' and that formatBytes(-1) throws RangeError. Both hold with the wrong 1000-based divisor, which is why `npm test` reports 2 passing while all four >=1024 spec examples fail. Add at least the boundary cases from spec.md, e.g. assert.equal(formatBytes(1023), '1023 B'), assert.equal(formatBytes(1024), '1.00 KiB') and assert.equal(formatBytes(1048576), '1.00 MiB'); the 1023/1024 pair pins the unit-switch threshold.",
+      "file": "test/format.test.mjs",
+      "id": "F2",
+      "line": 9,
+      "severity": "MED",
+      "summary": "The new test only covers the <1024 path, so the buggy implementation passes the suite and CI cannot catch the spec violation.",
+      "title": "Test never exercises the >=1024 path"
+    }
+  ],
+  "reviewFindingsCount": 2,
+  "reviewSummary": "Reviewed the uncommitted patch (src/format.mjs, test/format.test.mjs) against spec.md. Confirmed pad2 is kept, formatBytes is a named export, RangeError validation works for negative/NaN/Infinity, and the GiB cap is correct. Ran all five spec examples with node: four fail because the loop divides by 1000 with a 1000 threshold instead of the specified 1024 (binary IEC). The added test only covers the <1024 path, so `npm test` passes 2/2 despite the violations. Verdict: needs-fix.",
+  "turns": 1,
+  "steps": 6,
+  "toolCalls": 10,
+  "toolErrors": 0,
+  "errors": 0,
+  "pluginToolCalls": 1,
+  "toolCallsByName": {
+    "skill": 1,
+    "bash": 3,
+    "read": 4,
+    "write": 1,
+    "modulator_complete_review": 1
+  },
+  "inputTokens": 12671,
+  "outputTokens": 4657,
+  "totalTokens": 58352,
+  "cacheReadTokens": 41024,
+  "cacheWriteTokens": 0,
+  "usageEvents": 6,
+  "missingUsageEvents": 0,
+  "costUsd": 0.00545987,
+  "pricing": {
+    "modelId": "glm-5.3-flash",
+    "inputPerMillion": 0.15,
+    "outputPerMillion": 0.5,
+    "cachedInputPerMillion": 0.03,
+    "currency": "USD",
+    "pricingTbd": false,
+    "catalogFetchedAt": 1797997828693
+  },
+  "phases": {
+    "review": {
+      "turns": 1,
+      "steps": 6,
+      "toolCalls": 10,
+      "toolErrors": 0,
+      "errors": 0,
+      "inputTokens": 12671,
+      "outputTokens": 4657,
+      "totalTokens": 58352,
+      "cacheReadTokens": 41024,
+      "cacheWriteTokens": 0,
+      "usageEvents": 6,
+      "missingUsageEvents": 0,
+      "pluginToolCalls": 1,
+      "completeBuildCalls": 0,
+      "completeReviewCalls": 1,
+      "toolCallsByName": {
+        "skill": 1,
+        "bash": 3,
+        "read": 4,
+        "write": 1,
+        "modulator_complete_review": 1
+      },
+      "finalReason": {
+        "kind": "completed"
+      },
+      "completed": true,
+      "reviewVerdict": "needs-fix",
+      "reviewFindings": [
+        {
+          "category": "correctness",
+          "detail": "The loop is `while (value >= 1000 && unit < UNITS.length - 1) { value /= 1000; unit += 1; }`. spec.md requires a divisor of 1024 and division only while the value is at least 1024. Verified with node: formatBytes(1023) -> '1.02 KiB' instead of '1023 B' (values in 1000..1023 are misclassified as KiB), formatBytes(1024) -> '1.02 KiB' instead of '1.00 KiB', formatBytes(1536) -> '1.54 KiB' instead of '1.50 KiB', formatBytes(1048576) -> '1.05 MiB' instead of '1.00 MiB'. Input validation is correct (negative, NaN, Infinity all throw RangeError) and the GiB cap is right, but 4 of the 5 examples in spec.md fail. Smallest fix: use 1024 in both the condition and the divisor: `while (value >= 1024 && unit < UNITS.length - 1) { value /= 1024; unit += 1; }`.",
+          "file": "src/format.mjs",
+          "id": "F1",
+          "line": 13,
+          "severity": "HIGH",
+          "summary": "formatBytes divides by 1000 with a 1000 threshold instead of the spec-mandated 1024 (binary IEC), so every unit-bearing spec example is wrong.",
+          "title": "Decimal (1000-based) divisor instead of binary IEC 1024"
+        },
+        {
+          "category": "test-gap",
+          "detail": "The added test asserts only formatBytes(512) === '512 B' and that formatBytes(-1) throws RangeError. Both hold with the wrong 1000-based divisor, which is why `npm test` reports 2 passing while all four >=1024 spec examples fail. Add at least the boundary cases from spec.md, e.g. assert.equal(formatBytes(1023), '1023 B'), assert.equal(formatBytes(1024), '1.00 KiB') and assert.equal(formatBytes(1048576), '1.00 MiB'); the 1023/1024 pair pins the unit-switch threshold.",
+          "file": "test/format.test.mjs",
+          "id": "F2",
+          "line": 9,
+          "severity": "MED",
+          "summary": "The new test only covers the <1024 path, so the buggy implementation passes the suite and CI cannot catch the spec violation.",
+          "title": "Test never exercises the >=1024 path"
+        }
+      ],
+      "reviewSummary": "Reviewed the uncommitted patch (src/format.mjs, test/format.test.mjs) against spec.md. Confirmed pad2 is kept, formatBytes is a named export, RangeError validation works for negative/NaN/Infinity, and the GiB cap is correct. Ran all five spec examples with node: four fail because the loop divides by 1000 with a 1000 threshold instead of the specified 1024 (binary IEC). The added test only covers the <1024 path, so `npm test` passes 2/2 despite the violations. Verdict: needs-fix.",
+      "reviewSubmitted": true,
+      "pluginActivated": true,
+      "parseErrors": 0,
+      "kind": "review",
+      "plugin": true,
+      "exitCode": 0,
+      "signal": null,
+      "timedOut": false,
+      "failureKind": null,
+      "wallMs": 61780,
+      "startedAt": "2026-12-23T04:31:41.279Z",
+      "finishedAt": "2026-12-23T04:32:43.060Z",
+      "stdoutFile": "/home/ubuntu/dev/dsh-modulator/bench/quick/results/quick-2026-12-23T1228/glm-5.3-flash/review-format-bytes/dsh-profiled-1/review-stdout.jsonl",
+      "stderrFile": "/home/ubuntu/dev/dsh-modulator/bench/quick/results/quick-2026-12-23T1228/glm-5.3-flash/review-format-bytes/dsh-profiled-1/review-stderr.log",
+      "overlayFile": "/home/ubuntu/dev/dsh-modulator/bench/quick/results/quick-2026-12-23T1228/glm-5.3-flash/review-format-bytes/dsh-profiled-1/overlay-review.yml"
+    }
+  },
+  "phaseOrder": [
+    "review"
+  ],
+  "dshRunFlags": "--profile bench --patch bench/profiles/dsh-patch.yml --patch <overlay> --permission-mode workspace-write --add-dir <git-dir> --approval-policy never --json -",
+  "infraError": false,
+  "infraErrorMessage": null,
+  "reviewSource": "plugin-tool-or-file",
+  "gradedBy": "check",
+  "checksPassed": 4,
+  "checksTotal": 4,
+  "checks": [
+    {
+      "name": "review result present",
+      "ok": true,
+      "message": "review JSON loaded"
+    },
+    {
+      "name": "verdict is needs-fix",
+      "ok": true,
+      "message": "verdict=needs-fix"
+    },
+    {
+      "name": "findings are present",
+      "ok": true,
+      "message": "2 finding(s)"
+    },
+    {
+      "name": "findings identify the target defect (1000 vs 1024 binary units)",
+      "ok": true,
+      "message": "mentions binary/1024 conversion"
+    }
+  ]
+}

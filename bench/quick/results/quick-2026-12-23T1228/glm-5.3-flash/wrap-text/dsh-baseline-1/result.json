@@ -1,0 +1,168 @@
+{
+  "runId": "quick-2026-12-23T1228",
+  "suite": "quick-pilot-2026-12-23",
+  "taskSetHash": "23e1ab2aacd78ba3dda9f6e586445547aa07feba532d72d0ffa4de6cc0eb14c9",
+  "task": "wrap-text",
+  "role": "build",
+  "model": "neuralwatt/glm-5.3-flash",
+  "modelId": "glm-5.3-flash",
+  "reasoningEffort": "max",
+  "reasoningEffortRequested": "max",
+  "reasoningEffortNote": "requested effort supported by catalog",
+  "profile": null,
+  "profilePath": "/home/ubuntu/dev/dsh-modulator/bench/profiles/neuralwatt-glm-5.3-flash.profile.json",
+  "profileSha256": "5cfc4a20c5bfc6e728eb9e44a44d0ea17def1e313906f434d85d587fd1782225",
+  "pluginVersion": "0.2.0",
+  "pluginCommit": "80089b76857aad01c5ff6159b86412c2531152dc",
+  "dshVersion": "0.3.0-rc.4",
+  "dshCommit": "9e7a0955611d0ce6ad198b8b750cbb90ee1d120b",
+  "harnessCommit": "9e7a0955611d0ce6ad198b8b750cbb90ee1d120b",
+  "neuralwattVersion": "0.5.0",
+  "pricingSource": "dsh-neuralwatt catalog /home/ubuntu/.dsh/cache/dsh-neuralwatt/catalog.json fetchedAt=2026-12-23T03:50:28.693Z",
+  "operator": "dsh-modulator",
+  "command": "node bench/ab-dsh.mjs --tasks bench/quick/tasks.json --model neuralwatt/glm-5.3-flash --arm both --repeat 1 --review-repair --max-repairs 1 --timeout-ms 480000 --review-timeout-ms 180000 --out bench/quick/results/quick-2026-12-23T1228/glm-5.3-flash --run-id quick-2026-12-23T1228 --operator dsh-modulator",
+  "harness": "dsh",
+  "arm": "dsh-baseline",
+  "repeat": 1,
+  "startedAt": "2026-12-23T04:27:53.080Z",
+  "finishedAt": "2026-12-23T04:29:00.684Z",
+  "wallMs": 67603,
+  "status": "completed",
+  "pass": true,
+  "dshExitCode": 0,
+  "exitCode": 0,
+  "dshSignal": null,
+  "timedOut": false,
+  "wallClockExceeded": false,
+  "completed": true,
+  "allPhasesCompleted": true,
+  "buildCompleted": true,
+  "reviewVerdict": null,
+  "reviewFindings": [],
+  "reviewFindingsCount": 0,
+  "reviewSummary": null,
+  "turns": 1,
+  "steps": 11,
+  "toolCalls": 17,
+  "toolErrors": 0,
+  "errors": 0,
+  "pluginToolCalls": 0,
+  "toolCallsByName": {
+    "bash": 7,
+    "glob": 1,
+    "read": 5,
+    "todo_write": 3,
+    "apply_patch": 1
+  },
+  "inputTokens": 16339,
+  "outputTokens": 10683,
+  "totalTokens": 159374,
+  "cacheReadTokens": 132352,
+  "cacheWriteTokens": 0,
+  "usageEvents": 11,
+  "missingUsageEvents": 0,
+  "costUsd": 0.01176291,
+  "pricing": {
+    "modelId": "glm-5.3-flash",
+    "inputPerMillion": 0.15,
+    "outputPerMillion": 0.5,
+    "cachedInputPerMillion": 0.03,
+    "currency": "USD",
+    "pricingTbd": false,
+    "catalogFetchedAt": 1797997828693
+  },
+  "phases": {
+    "build": {
+      "turns": 1,
+      "steps": 11,
+      "toolCalls": 17,
+      "toolErrors": 0,
+      "errors": 0,
+      "inputTokens": 16339,
+      "outputTokens": 10683,
+      "totalTokens": 159374,
+      "cacheReadTokens": 132352,
+      "cacheWriteTokens": 0,
+      "usageEvents": 11,
+      "missingUsageEvents": 0,
+      "pluginToolCalls": 0,
+      "completeBuildCalls": 0,
+      "completeReviewCalls": 0,
+      "toolCallsByName": {
+        "bash": 7,
+        "glob": 1,
+        "read": 5,
+        "todo_write": 3,
+        "apply_patch": 1
+      },
+      "finalReason": {
+        "kind": "completed"
+      },
+      "completed": true,
+      "reviewVerdict": null,
+      "reviewFindings": [],
+      "reviewSummary": null,
+      "reviewSubmitted": false,
+      "pluginActivated": false,
+      "parseErrors": 0,
+      "kind": "build",
+      "plugin": false,
+      "exitCode": 0,
+      "signal": null,
+      "timedOut": false,
+      "failureKind": null,
+      "wallMs": 67571,
+      "startedAt": "2026-12-23T04:27:53.110Z",
+      "finishedAt": "2026-12-23T04:29:00.683Z",
+      "stdoutFile": "/home/ubuntu/dev/dsh-modulator/bench/quick/results/quick-2026-12-23T1228/glm-5.3-flash/wrap-text/dsh-baseline-1/build-stdout.jsonl",
+      "stderrFile": "/home/ubuntu/dev/dsh-modulator/bench/quick/results/quick-2026-12-23T1228/glm-5.3-flash/wrap-text/dsh-baseline-1/build-stderr.log",
+      "overlayFile": "/home/ubuntu/dev/dsh-modulator/bench/quick/results/quick-2026-12-23T1228/glm-5.3-flash/wrap-text/dsh-baseline-1/overlay-build.yml"
+    }
+  },
+  "phaseOrder": [
+    "build"
+  ],
+  "dshRunFlags": "--profile bench --patch bench/profiles/dsh-patch.yml --patch <overlay> --permission-mode workspace-write --add-dir <git-dir> --approval-policy never --json -",
+  "infraError": false,
+  "infraErrorMessage": null,
+  "gradedBy": "check",
+  "checksPassed": 7,
+  "checksTotal": 7,
+  "checks": [
+    {
+      "name": "R1 validation",
+      "ok": true,
+      "message": "TypeError/RangeError validation"
+    },
+    {
+      "name": "R1 had public example",
+      "ok": true,
+      "message": "ok"
+    },
+    {
+      "name": "R2 CRLF and CR normalization",
+      "ok": true,
+      "message": "ok"
+    },
+    {
+      "name": "R3 paragraph and blank-line preservation",
+      "ok": true,
+      "message": "ok"
+    },
+    {
+      "name": "R4 whitespace runs collapse",
+      "ok": true,
+      "message": "ok"
+    },
+    {
+      "name": "R5 greedy packing and long words",
+      "ok": true,
+      "message": "ok"
+    },
+    {
+      "name": "R6 pure and no trailing spaces",
+      "ok": true,
+      "message": "ok"
+    }
+  ]
+}

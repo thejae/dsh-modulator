@@ -1,0 +1,38 @@
+diff --git a/src/format.mjs b/src/format.mjs
+index e891047..3f39f08 100644
+--- a/src/format.mjs
++++ b/src/format.mjs
+@@ -1,3 +1,19 @@
+ export function pad2(value) {
+   return String(value).padStart(2, '0');
+ }
++
++const UNITS = ['B', 'KiB', 'MiB', 'GiB'];
++
++export function formatBytes(bytes) {
++  if (!Number.isFinite(bytes) || bytes < 0) {
++    throw new RangeError('bytes must be a non-negative finite number');
++  }
++  let value = bytes;
++  let unit = 0;
++  while (value >= 1000 && unit < UNITS.length - 1) {
++    value /= 1000;
++    unit += 1;
++  }
++  if (unit === 0) return `${Math.round(value)} B`;
++  return `${value.toFixed(2)} ${UNITS[unit]}`;
++}
+diff --git a/test/format.test.mjs b/test/format.test.mjs
+index 6817dc1..80f851a 100644
+--- a/test/format.test.mjs
++++ b/test/format.test.mjs
+@@ -5,3 +5,9 @@ import { pad2 } from '../src/format.mjs';
+ test('pads numbers to two digits', () => {
+   assert.equal(pad2(4), '04');
+ });
++
++test('formatBytes formats small values and validates input', async () => {
++  const { formatBytes } = await import('../src/format.mjs');
++  assert.equal(formatBytes(512), '512 B');
++  assert.throws(() => formatBytes(-1), RangeError);
++});

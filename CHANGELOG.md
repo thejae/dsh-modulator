@@ -12,6 +12,18 @@ continues to describe the upstream Pi package.
 ## [Unreleased]
 
 ### Added
+- Headless spec attachment for the DSH plugin: `Config.specPath` loads a spec
+  markdown file into each active agent's engine (fail-closed until the spec is
+  loaded) while `/modulator spec` still overrides it per session.
+- Benchmark harness under `bench/`: `ab-dsh.mjs` headless DSH runner with
+  isolated worktrees, paired baseline/profiled arms, build → review → repair
+  phases, external graders, metrics/cost capture, and report generation;
+  Neuralwatt benchmark profiles plus a `bench/profiles/dsh-patch.yml` bench
+  profile patch; and unit tests in `bench/test/`.
+- Quick synthetic micro-task suite at `bench/quick/tasks.json` (coding
+  `wrap-text` and review `review-format-bytes`) with hidden external graders,
+  plus the synthetic quick-pilot report in
+  `bench/quick/results/quick-2026-12-23T1228/`.
 - `docs/workhorses-benchmark-replication.md`: the original Workhorses
   (Spec Gym 2) benchmark design, published result targets, and a four-arm
   Pi/DSH baseline-versus-profiled replication plan, including the current
@@ -22,6 +34,10 @@ continues to describe the upstream Pi package.
   protocol, table formats against the author's results, and acceptance gates.
 
 ### Changed
+- `--review-repair` applies only to the `dsh-profiled` arm: coding tasks in
+  the `dsh-baseline` arm run a single build phase with the plugin disabled and
+  never run review or repair.
+- Report provenance lists each model's benchmark profile path and SHA-256.
 - Repository workflow: verified changes are now committed and pushed to
   `origin` as a standing habit; `.agent-teams/` is ignored.
 

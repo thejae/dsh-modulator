@@ -1,0 +1,18 @@
+{
+  "verdict": "needs-fix",
+  "findings": [
+    {
+      "file": "src/format.mjs",
+      "line": 13,
+      "summary": "formatBytes scales by 1000 instead of the 1024 the spec requires, so every scaled output is wrong",
+      "detail": "The scaling loop uses a decimal divisor: `value >= 1000` on line 13 and `value /= 1000` on line 14. The spec mandates binary IEC units with a divisor of 1024 (explicitly 'not 1000'). Verified failures: formatBytes(1000) returns '1.00 KiB' but must return '1000 B' (1000 < 1024 stays in bytes); formatBytes(1023) returns '1.02 KiB' instead of '1023 B'; formatBytes(1024) returns '1.02 KiB' instead of '1.00 KiB'; formatBytes(1536) returns '1.54 KiB' instead of '1.50 KiB'; formatBytes(1048576) returns '1.05 MiB' instead of '1.00 MiB'; formatBytes(1073741824) returns '1.07 GiB' instead of '1.00 GiB'. Fix: change both 1000 literals to 1024. The rest of the function is spec-compliant: RangeError on negative/non-finite input, the B/KiB/MiB/GiB unit list, the stop-at-GiB cap, and two-decimal formatting are all correct."
+    },
+    {
+      "file": "test/format.test.mjs",
+      "line": 9,
+      "summary": "New tests never exercise the scaling path, so the 1000-vs-1024 bug passes the whole suite",
+      "detail": "The added test only asserts formatBytes(512) === '512 B' and that formatBytes(-1) throws RangeError. No assertion covers the KiB/MiB/GiB path or the 1023/1024 boundary, so `npm test` stays green even though the implementation violates five of the spec's own examples. Add the spec's boundary cases (1023 -> '1023 B', 1024 -> '1.00 KiB', 1536 -> '1.50 KiB', 1048576 -> '1.00 MiB') so a recurrence of this bug fails the tests."
+    }
+  ],
+  "summary": null
+}

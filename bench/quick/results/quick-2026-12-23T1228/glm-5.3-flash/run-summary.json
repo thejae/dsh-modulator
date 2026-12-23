@@ -1,0 +1,51 @@
+{
+  "runId": "quick-2026-12-23T1228",
+  "outDir": "/home/ubuntu/dev/dsh-modulator/bench/quick/results/quick-2026-12-23T1228/glm-5.3-flash",
+  "model": "neuralwatt/glm-5.3-flash",
+  "arms": [
+    "dsh-baseline",
+    "dsh-profiled"
+  ],
+  "attempts": 4,
+  "completedAttempts": 4,
+  "wallClockHit": false,
+  "wallClockMs": 2100000,
+  "results": [
+    {
+      "task": "wrap-text",
+      "arm": "dsh-baseline",
+      "repeat": 1,
+      "status": "completed",
+      "pass": true,
+      "wallMs": 67603,
+      "infraError": false
+    },
+    {
+      "task": "wrap-text",
+      "arm": "dsh-profiled",
+      "repeat": 1,
+      "status": "completed",
+      "pass": true,
+      "wallMs": 160482,
+      "infraError": false
+    },
+    {
+      "task": "review-format-bytes",
+      "arm": "dsh-profiled",
+      "repeat": 1,
+      "status": "completed",
+      "pass": true,
+      "wallMs": 61807,
+      "infraError": false
+    },
+    {
+      "task": "review-format-bytes",
+      "arm": "dsh-baseline",
+      "repeat": 1,
+      "status": "completed",
+      "pass": true,
+      "wallMs": 71426,
+      "infraError": false
+    }
+  ]
+}

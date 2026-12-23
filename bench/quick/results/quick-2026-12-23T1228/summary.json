@@ -1,0 +1,563 @@
+{
+  "kind": "quick-pilot-report",
+  "caveat": "Synthetic quick pilot; not a Spec Gym 2 replication and not statistically meaningful. Author columns are reference constants, not our measurements.",
+  "runId": "quick-2026-12-23T1228",
+  "operator": "dsh-modulator",
+  "provenance": {
+    "runId": "quick-2026-12-23T1228",
+    "generatedAt": "2026-12-23T04:36:50.902Z",
+    "startedAt": "2026-12-23T04:27:53.080Z",
+    "finishedAt": "2026-12-23T04:34:16.736Z",
+    "operator": "dsh-modulator",
+    "taskSet": "quick-pilot-2026-12-23",
+    "taskSetHash": "23e1ab2aacd78ba3dda9f6e586445547aa07feba532d72d0ffa4de6cc0eb14c9",
+    "taskCount": 2,
+    "attemptsPerTask": 1,
+    "modelIds": [
+      "deepseek-v4.1-flash",
+      "glm-5.3-flash",
+      "qwen4-35b"
+    ],
+    "reasoningEfforts": [
+      "max",
+      "high"
+    ],
+    "pluginVersion": "0.2.0",
+    "pluginCommit": "80089b76857aad01c5ff6159b86412c2531152dc",
+    "profilePath": "/home/ubuntu/dev/dsh-modulator/bench/profiles/neuralwatt-deepseek-v4.1-flash.profile.json",
+    "profileSha256": "fc0aaa55d9bc336cc82df1f9d02698744f9f179aaa1139e37b066cb219a0aef4",
+    "profiles": [
+      {
+        "modelId": "deepseek-v4.1-flash",
+        "profilePath": "/home/ubuntu/dev/dsh-modulator/bench/profiles/neuralwatt-deepseek-v4.1-flash.profile.json",
+        "profileSha256": "fc0aaa55d9bc336cc82df1f9d02698744f9f179aaa1139e37b066cb219a0aef4"
+      },
+      {
+        "modelId": "glm-5.3-flash",
+        "profilePath": "/home/ubuntu/dev/dsh-modulator/bench/profiles/neuralwatt-glm-5.3-flash.profile.json",
+        "profileSha256": "5cfc4a20c5bfc6e728eb9e44a44d0ea17def1e313906f434d85d587fd1782225"
+      },
+      {
+        "modelId": "qwen4-35b",
+        "profilePath": "/home/ubuntu/dev/dsh-modulator/bench/profiles/neuralwatt-qwen4-35b.profile.json",
+        "profileSha256": "f86431e7a943c9098309b463f0e10e4c934b6794e079ad5b46f4d54e7a83a51f"
+      }
+    ],
+    "dshVersion": "0.3.0-rc.4",
+    "dshCommit": "9e7a0955611d0ce6ad198b8b750cbb90ee1d120b",
+    "neuralwattVersion": "0.5.0",
+    "pricingSource": "dsh-neuralwatt catalog /home/ubuntu/.dsh/cache/dsh-neuralwatt/catalog.json fetchedAt=2026-12-23T03:50:28.693Z",
+    "commands": [
+      "node bench/ab-dsh.mjs --tasks bench/quick/tasks.json --model neuralwatt/deepseek-v4.1-flash --arm both --repeat 1 --review-repair --max-repairs 1 --timeout-ms 480000 --review-timeout-ms 180000 --out bench/quick/results/quick-2026-12-23T1228/deepseek-v4.1-flash --run-id quick-2026-12-23T1228 --operator dsh-modulator",
+      "node bench/ab-dsh.mjs --tasks bench/quick/tasks.json --model neuralwatt/glm-5.3-flash --arm both --repeat 1 --review-repair --max-repairs 1 --timeout-ms 480000 --review-timeout-ms 180000 --out bench/quick/results/quick-2026-12-23T1228/glm-5.3-flash --run-id quick-2026-12-23T1228 --operator dsh-modulator",
+      "node bench/ab-dsh.mjs --tasks bench/quick/tasks.json --model neuralwatt/qwen4-35b --arm both --repeat 1 --review-repair --max-repairs 1 --timeout-ms 480000 --review-timeout-ms 180000 --out bench/quick/results/quick-2026-12-23T1228/qwen4-35b --run-id quick-2026-12-23T1228 --operator dsh-modulator"
+    ],
+    "harnessCommits": [
+      "9e7a0955611d0ce6ad198b8b750cbb90ee1d120b"
+    ],
+    "dshRunFlags": [
+      "--profile bench --patch bench/profiles/dsh-patch.yml --patch <overlay> --permission-mode workspace-write --add-dir <git-dir> --approval-policy never --json -"
+    ]
+  },
+  "tasks": [
+    {
+      "name": "review-format-bytes",
+      "role": "review",
+      "attempts": 6,
+      "pass": 6,
+      "invalid": 0
+    },
+    {
+      "name": "wrap-text",
+      "role": "build",
+      "attempts": 6,
+      "pass": 5,
+      "invalid": 0
+    }
+  ],
+  "models": [
+    {
+      "model": "neuralwatt/deepseek-v4.1-flash",
+      "arms": {
+        "dsh-baseline": {
+          "attempts": 2,
+          "passed": 2,
+          "meanWallMs": 11224,
+          "medianWallMs": 11224,
+          "p90WallMs": 12849,
+          "meanTurns": 1,
+          "meanToolCalls": 5,
+          "meanInputTokens": 3135.5,
+          "meanCacheReadTokens": 27264,
+          "meanOutputTokens": 1415.5,
+          "meanCostUsd": 0.001728585,
+          "costCoverage": "2/2",
+          "totalCostUsd": 0.00345717,
+          "sumInputTokens": 6271,
+          "sumCacheReadTokens": 54528,
+          "sumOutputTokens": 2831,
+          "passRate": 1,
+          "passRateCell": "100.0% (2/2)",
+          "taskWeighted": {
+            "rate": 1,
+            "passed": 2,
+            "attempts": 2
+          },
+          "review": {
+            "passRate": 1,
+            "passRateCell": "100.0% (1/1)",
+            "located": 1,
+            "totalTarget": 1,
+            "cleanAccepted": 0,
+            "cleanTotal": 0
+          },
+          "commands": [
+            "node bench/ab-dsh.mjs --tasks bench/quick/tasks.json --model neuralwatt/deepseek-v4.1-flash --arm both --repeat 1 --review-repair --max-repairs 1 --timeout-ms 480000 --review-timeout-ms 180000 --out bench/quick/results/quick-2026-12-23T1228/deepseek-v4.1-flash --run-id quick-2026-12-23T1228 --operator dsh-modulator"
+          ]
+        },
+        "dsh-profiled": {
+          "attempts": 2,
+          "passed": 2,
+          "meanWallMs": 34835,
+          "medianWallMs": 34835,
+          "p90WallMs": 49125,
+          "meanTurns": 1.5,
+          "meanToolCalls": 16,
+          "meanInputTokens": 11010.5,
+          "meanCacheReadTokens": 71104,
+          "meanOutputTokens": 5842.5,
+          "meanCostUsd": 0.006223635,
+          "costCoverage": "2/2",
+          "totalCostUsd": 0.01244727,
+          "sumInputTokens": 22021,
+          "sumCacheReadTokens": 142208,
+          "sumOutputTokens": 11685,
+          "passRate": 1,
+          "passRateCell": "100.0% (2/2)",
+          "taskWeighted": {
+            "rate": 1,
+            "passed": 2,
+            "attempts": 2
+          },
+          "review": {
+            "passRate": 1,
+            "passRateCell": "100.0% (1/1)",
+            "located": 1,
+            "totalTarget": 1,
+            "cleanAccepted": 0,
+            "cleanTotal": 0
+          },
+          "commands": [
+            "node bench/ab-dsh.mjs --tasks bench/quick/tasks.json --model neuralwatt/deepseek-v4.1-flash --arm both --repeat 1 --review-repair --max-repairs 1 --timeout-ms 480000 --review-timeout-ms 180000 --out bench/quick/results/quick-2026-12-23T1228/deepseek-v4.1-flash --run-id quick-2026-12-23T1228 --operator dsh-modulator"
+          ]
+        }
+      }
+    },
+    {
+      "model": "neuralwatt/glm-5.3-flash",
+      "arms": {
+        "dsh-baseline": {
+          "attempts": 2,
+          "passed": 2,
+          "meanWallMs": 69514.5,
+          "medianWallMs": 69514.5,
+          "p90WallMs": 71426,
+          "meanTurns": 1,
+          "meanToolCalls": 14,
+          "meanInputTokens": 14742.5,
+          "meanCacheReadTokens": 96480,
+          "meanOutputTokens": 8058,
+          "meanCostUsd": 0.009134775,
+          "costCoverage": "2/2",
+          "totalCostUsd": 0.01826955,
+          "sumInputTokens": 29485,
+          "sumCacheReadTokens": 192960,
+          "sumOutputTokens": 16116,
+          "passRate": 1,
+          "passRateCell": "100.0% (2/2)",
+          "taskWeighted": {
+            "rate": 1,
+            "passed": 2,
+            "attempts": 2
+          },
+          "review": {
+            "passRate": 1,
+            "passRateCell": "100.0% (1/1)",
+            "located": 1,
+            "totalTarget": 1,
+            "cleanAccepted": 0,
+            "cleanTotal": 0
+          },
+          "commands": [
+            "node bench/ab-dsh.mjs --tasks bench/quick/tasks.json --model neuralwatt/glm-5.3-flash --arm both --repeat 1 --review-repair --max-repairs 1 --timeout-ms 480000 --review-timeout-ms 180000 --out bench/quick/results/quick-2026-12-23T1228/glm-5.3-flash --run-id quick-2026-12-23T1228 --operator dsh-modulator"
+          ]
+        },
+        "dsh-profiled": {
+          "attempts": 2,
+          "passed": 2,
+          "meanWallMs": 111144.5,
+          "medianWallMs": 111144.5,
+          "p90WallMs": 160482,
+          "meanTurns": 1.5,
+          "meanToolCalls": 20,
+          "meanInputTokens": 28582,
+          "meanCacheReadTokens": 180416,
+          "meanOutputTokens": 14893,
+          "meanCostUsd": 0.01714628,
+          "costCoverage": "2/2",
+          "totalCostUsd": 0.03429256,
+          "sumInputTokens": 57164,
+          "sumCacheReadTokens": 360832,
+          "sumOutputTokens": 29786,
+          "passRate": 1,
+          "passRateCell": "100.0% (2/2)",
+          "taskWeighted": {
+            "rate": 1,
+            "passed": 2,
+            "attempts": 2
+          },
+          "review": {
+            "passRate": 1,
+            "passRateCell": "100.0% (1/1)",
+            "located": 1,
+            "totalTarget": 1,
+            "cleanAccepted": 0,
+            "cleanTotal": 0
+          },
+          "commands": [
+            "node bench/ab-dsh.mjs --tasks bench/quick/tasks.json --model neuralwatt/glm-5.3-flash --arm both --repeat 1 --review-repair --max-repairs 1 --timeout-ms 480000 --review-timeout-ms 180000 --out bench/quick/results/quick-2026-12-23T1228/glm-5.3-flash --run-id quick-2026-12-23T1228 --operator dsh-modulator"
+          ]
+        }
+      }
+    },
+    {
+      "model": "neuralwatt/qwen4-35b",
+      "arms": {
+        "dsh-baseline": {
+          "attempts": 2,
+          "passed": 2,
+          "meanWallMs": 66602,
+          "medianWallMs": 66602,
+          "p90WallMs": 87364,
+          "meanTurns": 1,
+          "meanToolCalls": 13.5,
+          "meanInputTokens": 13636,
+          "meanCacheReadTokens": 162016,
+          "meanOutputTokens": 10981.5,
+          "meanCostUsd": 0.005257548,
+          "costCoverage": "2/2",
+          "totalCostUsd": 0.010515096,
+          "sumInputTokens": 27272,
+          "sumCacheReadTokens": 324032,
+          "sumOutputTokens": 21963,
+          "passRate": 1,
+          "passRateCell": "100.0% (2/2)",
+          "taskWeighted": {
+            "rate": 1,
+            "passed": 2,
+            "attempts": 2
+          },
+          "review": {
+            "passRate": 1,
+            "passRateCell": "100.0% (1/1)",
+            "located": 1,
+            "totalTarget": 1,
+            "cleanAccepted": 0,
+            "cleanTotal": 0
+          },
+          "commands": [
+            "node bench/ab-dsh.mjs --tasks bench/quick/tasks.json --model neuralwatt/qwen4-35b --arm both --repeat 1 --review-repair --max-repairs 1 --timeout-ms 480000 --review-timeout-ms 180000 --out bench/quick/results/quick-2026-12-23T1228/qwen4-35b --run-id quick-2026-12-23T1228 --operator dsh-modulator"
+          ]
+        },
+        "dsh-profiled": {
+          "attempts": 2,
+          "passed": 1,
+          "meanWallMs": 148064,
+          "medianWallMs": 148064,
+          "p90WallMs": 262140,
+          "meanTurns": 1,
+          "meanToolCalls": 19.5,
+          "meanInputTokens": 25581,
+          "meanCacheReadTokens": 213344,
+          "meanOutputTokens": 25663.5,
+          "meanCostUsd": 0.011413752000000001,
+          "costCoverage": "2/2",
+          "totalCostUsd": 0.022827504000000002,
+          "sumInputTokens": 51162,
+          "sumCacheReadTokens": 426688,
+          "sumOutputTokens": 51327,
+          "passRate": 0.5,
+          "passRateCell": "50.0% (1/2)",
+          "taskWeighted": {
+            "rate": 0.5,
+            "passed": 1,
+            "attempts": 2
+          },
+          "review": {
+            "passRate": 1,
+            "passRateCell": "100.0% (1/1)",
+            "located": 1,
+            "totalTarget": 1,
+            "cleanAccepted": 0,
+            "cleanTotal": 0
+          },
+          "commands": [
+            "node bench/ab-dsh.mjs --tasks bench/quick/tasks.json --model neuralwatt/qwen4-35b --arm both --repeat 1 --review-repair --max-repairs 1 --timeout-ms 480000 --review-timeout-ms 180000 --out bench/quick/results/quick-2026-12-23T1228/qwen4-35b --run-id quick-2026-12-23T1228 --operator dsh-modulator"
+          ]
+        }
+      }
+    }
+  ],
+  "table1": [
+    {
+      "model": "neuralwatt/deepseek-v4.1-flash",
+      "label": "DeepSeek V4.1 Flash",
+      "baseline": "100.0% (2/2)",
+      "profiled": "100.0% (2/2)",
+      "deltaPp": 0,
+      "authorBaseline": "77.4% (65/84)",
+      "authorProfiled": "97.6% (82/84)",
+      "caveat": "Author DeepSeek official row; different provider route."
+    },
+    {
+      "model": "neuralwatt/glm-5.3-flash",
+      "label": "GLM-5.3 Flash",
+      "baseline": "100.0% (2/2)",
+      "profiled": "100.0% (2/2)",
+      "deltaPp": 0,
+      "authorBaseline": "—",
+      "authorProfiled": "—",
+      "caveat": "Not a study route; only authored review patches."
+    },
+    {
+      "model": "neuralwatt/qwen4-35b",
+      "label": "Qwen4 35B",
+      "baseline": "100.0% (2/2)",
+      "profiled": "50.0% (1/2)",
+      "deltaPp": -50,
+      "authorBaseline": "38.1% (32/84)",
+      "authorProfiled": "56.0% (47/84)",
+      "caveat": "Author Qwen4 35B A3B via Morph; author's Qwen profile not released."
+    }
+  ],
+  "table2": [
+    {
+      "model": "neuralwatt/deepseek-v4.1-flash",
+      "label": "DeepSeek V4.1 Flash",
+      "baseline": "100.0% (1/1)",
+      "profiled": "100.0% (1/1)",
+      "deltaPp": 0,
+      "authorBaseline": "50.0% (14/28)",
+      "authorProfiled": "89.3% (25/28)",
+      "caveat": "Author DeepSeek official row; different provider route."
+    },
+    {
+      "model": "neuralwatt/glm-5.3-flash",
+      "label": "GLM-5.3 Flash",
+      "baseline": "100.0% (1/1)",
+      "profiled": "100.0% (1/1)",
+      "deltaPp": 0,
+      "authorBaseline": "—",
+      "authorProfiled": "—",
+      "caveat": "Not a study route; only authored review patches."
+    },
+    {
+      "model": "neuralwatt/qwen4-35b",
+      "label": "Qwen4 35B",
+      "baseline": "100.0% (1/1)",
+      "profiled": "100.0% (1/1)",
+      "deltaPp": 0,
+      "authorBaseline": "50.0% (14/28)",
+      "authorProfiled": "46.4% (13/28)",
+      "caveat": "Author Qwen4 35B A3B via Morph; author's Qwen profile not released."
+    }
+  ],
+  "table3": [
+    {
+      "model": "neuralwatt/deepseek-v4.1-flash",
+      "label": "DeepSeek V4.1 Flash",
+      "arm": "dsh-baseline",
+      "attempts": 2,
+      "passed": 2,
+      "meanWallMs": 11224,
+      "medianWallMs": 11224,
+      "p90WallMs": 12849,
+      "meanTurns": 1,
+      "meanToolCalls": 5,
+      "meanInputTokens": 3135.5,
+      "meanCacheReadTokens": 27264,
+      "meanOutputTokens": 1415.5,
+      "meanCostUsd": 0.001728585,
+      "costCoverage": "2/2",
+      "totalCostUsd": 0.00345717,
+      "sumInputTokens": 6271,
+      "sumCacheReadTokens": 54528,
+      "sumOutputTokens": 2831
+    },
+    {
+      "model": "neuralwatt/deepseek-v4.1-flash",
+      "label": "DeepSeek V4.1 Flash",
+      "arm": "dsh-profiled",
+      "attempts": 2,
+      "passed": 2,
+      "meanWallMs": 34835,
+      "medianWallMs": 34835,
+      "p90WallMs": 49125,
+      "meanTurns": 1.5,
+      "meanToolCalls": 16,
+      "meanInputTokens": 11010.5,
+      "meanCacheReadTokens": 71104,
+      "meanOutputTokens": 5842.5,
+      "meanCostUsd": 0.006223635,
+      "costCoverage": "2/2",
+      "totalCostUsd": 0.01244727,
+      "sumInputTokens": 22021,
+      "sumCacheReadTokens": 142208,
+      "sumOutputTokens": 11685
+    },
+    {
+      "model": "neuralwatt/glm-5.3-flash",
+      "label": "GLM-5.3 Flash",
+      "arm": "dsh-baseline",
+      "attempts": 2,
+      "passed": 2,
+      "meanWallMs": 69514.5,
+      "medianWallMs": 69514.5,
+      "p90WallMs": 71426,
+      "meanTurns": 1,
+      "meanToolCalls": 14,
+      "meanInputTokens": 14742.5,
+      "meanCacheReadTokens": 96480,
+      "meanOutputTokens": 8058,
+      "meanCostUsd": 0.009134775,
+      "costCoverage": "2/2",
+      "totalCostUsd": 0.01826955,
+      "sumInputTokens": 29485,
+      "sumCacheReadTokens": 192960,
+      "sumOutputTokens": 16116
+    },
+    {
+      "model": "neuralwatt/glm-5.3-flash",
+      "label": "GLM-5.3 Flash",
+      "arm": "dsh-profiled",
+      "attempts": 2,
+      "passed": 2,
+      "meanWallMs": 111144.5,
+      "medianWallMs": 111144.5,
+      "p90WallMs": 160482,
+      "meanTurns": 1.5,
+      "meanToolCalls": 20,
+      "meanInputTokens": 28582,
+      "meanCacheReadTokens": 180416,
+      "meanOutputTokens": 14893,
+      "meanCostUsd": 0.01714628,
+      "costCoverage": "2/2",
+      "totalCostUsd": 0.03429256,
+      "sumInputTokens": 57164,
+      "sumCacheReadTokens": 360832,
+      "sumOutputTokens": 29786
+    },
+    {
+      "model": "neuralwatt/qwen4-35b",
+      "label": "Qwen4 35B",
+      "arm": "dsh-baseline",
+      "attempts": 2,
+      "passed": 2,
+      "meanWallMs": 66602,
+      "medianWallMs": 66602,
+      "p90WallMs": 87364,
+      "meanTurns": 1,
+      "meanToolCalls": 13.5,
+      "meanInputTokens": 13636,
+      "meanCacheReadTokens": 162016,
+      "meanOutputTokens": 10981.5,
+      "meanCostUsd": 0.005257548,
+      "costCoverage": "2/2",
+      "totalCostUsd": 0.010515096,
+      "sumInputTokens": 27272,
+      "sumCacheReadTokens": 324032,
+      "sumOutputTokens": 21963
+    },
+    {
+      "model": "neuralwatt/qwen4-35b",
+      "label": "Qwen4 35B",
+      "arm": "dsh-profiled",
+      "attempts": 2,
+      "passed": 1,
+      "meanWallMs": 148064,
+      "medianWallMs": 148064,
+      "p90WallMs": 262140,
+      "meanTurns": 1,
+      "meanToolCalls": 19.5,
+      "meanInputTokens": 25581,
+      "meanCacheReadTokens": 213344,
+      "meanOutputTokens": 25663.5,
+      "meanCostUsd": 0.011413752000000001,
+      "costCoverage": "2/2",
+      "totalCostUsd": 0.022827504000000002,
+      "sumInputTokens": 51162,
+      "sumCacheReadTokens": 426688,
+      "sumOutputTokens": 51327
+    }
+  ],
+  "reviewComponents": [
+    {
+      "model": "neuralwatt/deepseek-v4.1-flash",
+      "label": "DeepSeek V4.1 Flash",
+      "arm": "dsh-baseline",
+      "located": 1,
+      "totalTarget": 1,
+      "cleanAccepted": 0,
+      "cleanTotal": 0
+    },
+    {
+      "model": "neuralwatt/deepseek-v4.1-flash",
+      "label": "DeepSeek V4.1 Flash",
+      "arm": "dsh-profiled",
+      "located": 1,
+      "totalTarget": 1,
+      "cleanAccepted": 0,
+      "cleanTotal": 0
+    },
+    {
+      "model": "neuralwatt/glm-5.3-flash",
+      "label": "GLM-5.3 Flash",
+      "arm": "dsh-baseline",
+      "located": 1,
+      "totalTarget": 1,
+      "cleanAccepted": 0,
+      "cleanTotal": 0
+    },
+    {
+      "model": "neuralwatt/glm-5.3-flash",
+      "label": "GLM-5.3 Flash",
+      "arm": "dsh-profiled",
+      "located": 1,
+      "totalTarget": 1,
+      "cleanAccepted": 0,
+      "cleanTotal": 0
+    },
+    {
+      "model": "neuralwatt/qwen4-35b",
+      "label": "Qwen4 35B",
+      "arm": "dsh-baseline",
+      "located": 1,
+      "totalTarget": 1,
+      "cleanAccepted": 0,
+      "cleanTotal": 0
+    },
+    {
+      "model": "neuralwatt/qwen4-35b",
+      "label": "Qwen4 35B",
+      "arm": "dsh-profiled",
+      "located": 1,
+      "totalTarget": 1,
+      "cleanAccepted": 0,
+      "cleanTotal": 0
+    }
+  ],
+  "invalidRuns": [],
+  "allRuns": 12,
+  "selectedRuns": 12,
+  "validRuns": 12
+}

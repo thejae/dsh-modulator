@@ -6,3 +6,11 @@ coverage/
 dist/
 *.tgz
 .agent-teams/
+
+# Benchmark raw attempt artifacts remain local; summaries, run metadata, and
+# lightweight result/check JSON files are tracked.
+bench/**/results/*-invalid-*/
+bench/**/results/*/logs/
+bench/**/results/*/*/*/*/events.jsonl
+bench/**/results/*/*/*/*/*-stdout.jsonl
+bench/**/results/*/*/*/*/candidate.patch

@@ -1,0 +1,41 @@
+{
+  "passed": 7,
+  "total": 7,
+  "checks": [
+    {
+      "name": "R1 validation",
+      "ok": true,
+      "message": "TypeError/RangeError validation"
+    },
+    {
+      "name": "R1 had public example",
+      "ok": true,
+      "message": "ok"
+    },
+    {
+      "name": "R2 CRLF and CR normalization",
+      "ok": true,
+      "message": "ok"
+    },
+    {
+      "name": "R3 paragraph and blank-line preservation",
+      "ok": true,
+      "message": "ok"
+    },
+    {
+      "name": "R4 whitespace runs collapse",
+      "ok": true,
+      "message": "ok"
+    },
+    {
+      "name": "R5 greedy packing and long words",
+      "ok": true,
+      "message": "ok"
+    },
+    {
+      "name": "R6 pure and no trailing spaces",
+      "ok": true,
+      "message": "ok"
+    }
+  ]
+}

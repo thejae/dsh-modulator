@@ -129,6 +129,8 @@ export function createModulatorPlugin(ctx, config, { store, dshHome }) {
       profileError: null,
       spec: null,
       specError: null,
+      specPath: config.specPath ?? null,
+      specLoaded: !config.specPath,
       engine: null,
       activeKey: '',
       modelMatched: false,
@@ -276,6 +278,7 @@ export function createModulatorPlugin(ctx, config, { store, dshHome }) {
       && state.profileSource !== 'off'
       && profile !== null
       && !state.profileError
+      && (!state.specPath || (state.specLoaded && !state.specError))
       && modelMatched;
     const key = wantActive
       ? `${state.profileEntry.sha256}|${state.role}|${state.shadow ? '1' : '0'}|${specSignature(state.spec)}`
@@ -391,6 +394,22 @@ export function createModulatorPlugin(ctx, config, { store, dshHome }) {
 
         // --- pre-execute: hard denies only (never `ask`, never arg rewriting) ---
         offs.push(agent.ctx.on('tools/pre-execute', async (exec, next) => {
+          // A configured specPath is a required contract. If it cannot be
+          // loaded, refuse tool use instead of silently running an
+          // unprotected build.
+          if (
+            state.specPath
+            && state.role !== 'off'
+            && state.profileSource !== 'off'
+            && state.modelMatched
+            && (state.specError || !state.specLoaded)
+          ) {
+            state.telemetry.denies += 1;
+            const reason = state.specError
+              ? `[modulator] configured specPath '${state.specPath}' could not be loaded (${state.specError}); refusing tool use (fail closed).`
+              : `[modulator] configured specPath '${state.specPath}' is still loading; refusing tool use until the spec is ready.`;
+            return { kind: 'deny', reason };
+          }
           const engine = state.engine;
           if (!engine || state.disposed || isMetaTool(exec.name)) return next();
           const mapped = mapToolName(exec.name);
@@ -573,6 +592,23 @@ export function createModulatorPlugin(ctx, config, { store, dshHome }) {
     }
   }
 
+  async function loadConfiguredSpec(state) {
+    if (!state.specPath) {
+      state.specLoaded = true;
+      return;
+    }
+    const loaded = await readSpecFile(state, state.specPath);
+    if (state.disposed) return;
+    if (!loaded.ok) {
+      state.spec = null;
+      state.specError = loaded.error;
+    } else {
+      state.spec = loaded.spec;
+      state.specError = null;
+    }
+    state.specLoaded = true;
+  }
+
   async function loadAgentProfile(state, source, sha256, { force = false } = {}) {
     const trimmed = String(source ?? '').trim();
     let resolvedSource = trimmed.toLowerCase() === 'off' ? 'off' : trimmed;
@@ -605,6 +641,10 @@ export function createModulatorPlugin(ctx, config, { store, dshHome }) {
       const entry = await store.load(state.profileSource, state.profileSha256);
       attachProfileEntry(state, entry);
       reconcile(state, currentSelection(agent));
+    }
+    if (state.specPath && !state.specLoaded) {
+      await loadConfiguredSpec(state);
+      reconcile(state, currentSelection(agent), { force: true });
     }
     const rawInput = String(invocation?.rawInput ?? '').trim();
     const parts = rawInput ? rawInput.split(/\s+/) : [];
@@ -640,6 +680,9 @@ export function createModulatorPlugin(ctx, config, { store, dshHome }) {
 
       if (verb === 'spec') {
         const rawPath = rest.join(' ').trim();
+        // An explicit command spec overrides the configured specPath.
+        state.specPath = null;
+        state.specLoaded = true;
         if (!rawPath) {
           state.spec = null;
           state.specError = null;
@@ -672,6 +715,8 @@ export function createModulatorPlugin(ctx, config, { store, dshHome }) {
           }
           state.spec = loaded.spec;
           state.specError = null;
+          state.specPath = null;
+          state.specLoaded = true;
         }
         state.role = verb;
         reconcile(state, currentSelection(agent), { force: true });
@@ -692,6 +737,9 @@ export function createModulatorPlugin(ctx, config, { store, dshHome }) {
     if (state.profileSource !== 'off' && !state.profileEntry && !state.profileError) {
       const entry = await store.load(state.profileSource, state.profileSha256);
       if (!state.disposed) attachProfileEntry(state, entry);
+    }
+    if (state.specPath && !state.specLoaded && !state.disposed) {
+      await loadConfiguredSpec(state);
     }
     if (!state.disposed) reconcile(state, currentSelection(agent));
   }

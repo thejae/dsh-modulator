@@ -1,0 +1,166 @@
+{
+  "runId": "quick-2026-12-23T1228",
+  "suite": "quick-pilot-2026-12-23",
+  "taskSetHash": "23e1ab2aacd78ba3dda9f6e586445547aa07feba532d72d0ffa4de6cc0eb14c9",
+  "task": "wrap-text",
+  "role": "build",
+  "model": "neuralwatt/qwen4-35b",
+  "modelId": "qwen4-35b",
+  "reasoningEffort": "high",
+  "reasoningEffortRequested": "high",
+  "reasoningEffortNote": "requested effort supported by catalog",
+  "profile": null,
+  "profilePath": "/home/ubuntu/dev/dsh-modulator/bench/profiles/neuralwatt-qwen4-35b.profile.json",
+  "profileSha256": "f86431e7a943c9098309b463f0e10e4c934b6794e079ad5b46f4d54e7a83a51f",
+  "pluginVersion": "0.2.0",
+  "pluginCommit": "80089b76857aad01c5ff6159b86412c2531152dc",
+  "dshVersion": "0.3.0-rc.4",
+  "dshCommit": "9e7a0955611d0ce6ad198b8b750cbb90ee1d120b",
+  "harnessCommit": "9e7a0955611d0ce6ad198b8b750cbb90ee1d120b",
+  "neuralwattVersion": "0.5.0",
+  "pricingSource": "dsh-neuralwatt catalog /home/ubuntu/.dsh/cache/dsh-neuralwatt/catalog.json fetchedAt=2026-12-23T03:50:28.693Z",
+  "operator": "dsh-modulator",
+  "command": "node bench/ab-dsh.mjs --tasks bench/quick/tasks.json --model neuralwatt/qwen4-35b --arm both --repeat 1 --review-repair --max-repairs 1 --timeout-ms 480000 --review-timeout-ms 180000 --out bench/quick/results/quick-2026-12-23T1228/qwen4-35b --run-id quick-2026-12-23T1228 --operator dsh-modulator",
+  "harness": "dsh",
+  "arm": "dsh-baseline",
+  "repeat": 1,
+  "startedAt": "2026-12-23T04:27:53.081Z",
+  "finishedAt": "2026-12-23T04:29:20.445Z",
+  "wallMs": 87364,
+  "status": "completed",
+  "pass": true,
+  "dshExitCode": 0,
+  "exitCode": 0,
+  "dshSignal": null,
+  "timedOut": false,
+  "wallClockExceeded": false,
+  "completed": true,
+  "allPhasesCompleted": true,
+  "buildCompleted": true,
+  "reviewVerdict": null,
+  "reviewFindings": [],
+  "reviewFindingsCount": 0,
+  "reviewSummary": null,
+  "turns": 1,
+  "steps": 17,
+  "toolCalls": 16,
+  "toolErrors": 2,
+  "errors": 0,
+  "pluginToolCalls": 0,
+  "toolCallsByName": {
+    "bash": 9,
+    "write": 1,
+    "edit": 4,
+    "read": 2
+  },
+  "inputTokens": 15680,
+  "outputTokens": 14452,
+  "totalTokens": 287092,
+  "cacheReadTokens": 256960,
+  "cacheWriteTokens": 0,
+  "usageEvents": 17,
+  "missingUsageEvents": 0,
+  "costUsd": 0.0069144,
+  "pricing": {
+    "modelId": "qwen4-35b",
+    "inputPerMillion": 0.06,
+    "outputPerMillion": 0.36,
+    "cachedInputPerMillion": 0.003,
+    "currency": "USD",
+    "pricingTbd": false,
+    "catalogFetchedAt": 1797997828693
+  },
+  "phases": {
+    "build": {
+      "turns": 1,
+      "steps": 17,
+      "toolCalls": 16,
+      "toolErrors": 2,
+      "errors": 0,
+      "inputTokens": 15680,
+      "outputTokens": 14452,
+      "totalTokens": 287092,
+      "cacheReadTokens": 256960,
+      "cacheWriteTokens": 0,
+      "usageEvents": 17,
+      "missingUsageEvents": 0,
+      "pluginToolCalls": 0,
+      "completeBuildCalls": 0,
+      "completeReviewCalls": 0,
+      "toolCallsByName": {
+        "bash": 9,
+        "write": 1,
+        "edit": 4,
+        "read": 2
+      },
+      "finalReason": {
+        "kind": "completed"
+      },
+      "completed": true,
+      "reviewVerdict": null,
+      "reviewFindings": [],
+      "reviewSummary": null,
+      "reviewSubmitted": false,
+      "pluginActivated": false,
+      "parseErrors": 0,
+      "kind": "build",
+      "plugin": false,
+      "exitCode": 0,
+      "signal": null,
+      "timedOut": false,
+      "failureKind": null,
+      "wallMs": 87333,
+      "startedAt": "2026-12-23T04:27:53.108Z",
+      "finishedAt": "2026-12-23T04:29:20.444Z",
+      "stdoutFile": "/home/ubuntu/dev/dsh-modulator/bench/quick/results/quick-2026-12-23T1228/qwen4-35b/wrap-text/dsh-baseline-1/build-stdout.jsonl",
+      "stderrFile": "/home/ubuntu/dev/dsh-modulator/bench/quick/results/quick-2026-12-23T1228/qwen4-35b/wrap-text/dsh-baseline-1/build-stderr.log",
+      "overlayFile": "/home/ubuntu/dev/dsh-modulator/bench/quick/results/quick-2026-12-23T1228/qwen4-35b/wrap-text/dsh-baseline-1/overlay-build.yml"
+    }
+  },
+  "phaseOrder": [
+    "build"
+  ],
+  "dshRunFlags": "--profile bench --patch bench/profiles/dsh-patch.yml --patch <overlay> --permission-mode workspace-write --add-dir <git-dir> --approval-policy never --json -",
+  "infraError": false,
+  "infraErrorMessage": null,
+  "gradedBy": "check",
+  "checksPassed": 7,
+  "checksTotal": 7,
+  "checks": [
+    {
+      "name": "R1 validation",
+      "ok": true,
+      "message": "TypeError/RangeError validation"
+    },
+    {
+      "name": "R1 had public example",
+      "ok": true,
+      "message": "ok"
+    },
+    {
+      "name": "R2 CRLF and CR normalization",
+      "ok": true,
+      "message": "ok"
+    },
+    {
+      "name": "R3 paragraph and blank-line preservation",
+      "ok": true,
+      "message": "ok"
+    },
+    {
+      "name": "R4 whitespace runs collapse",
+      "ok": true,
+      "message": "ok"
+    },
+    {
+      "name": "R5 greedy packing and long words",
+      "ok": true,
+      "message": "ok"
+    },
+    {
+      "name": "R6 pure and no trailing spaces",
+      "ok": true,
+      "message": "ok"
+    }
+  ]
+}

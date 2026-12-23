@@ -1,0 +1,11 @@
+- id: agent-default-model
+  config:
+    provider: neuralwatt
+    model: qwen4-35b
+    reasoningEffort: high
+- id: modulator
+  config:
+    profileSource: /home/ubuntu/dev/dsh-modulator/bench/profiles/neuralwatt-qwen4-35b.profile.json
+    role: review
+    specPath: /tmp/ab-dsh-work-1uupwm/work/spec.md
+    shadow: false

@@ -12,9 +12,10 @@ export const DEFAULT_CONFIG = Object.freeze({
   shadow: false,
   role: 'ambient',
   offline: false,
+  specPath: null,
 });
 
-const ALLOWED_KEYS = new Set(['profileSource', 'profileSha256', 'shadow', 'role', 'offline']);
+const ALLOWED_KEYS = new Set(['profileSource', 'profileSha256', 'shadow', 'role', 'offline', 'specPath']);
 const RE_SHA256 = /^(?:sha256:)?[0-9a-f]{64}$/i;
 
 function issue(message, key) {
@@ -41,7 +42,7 @@ export function parseSha256(raw) {
 /**
  * Validate and normalize raw plugin config.
  * @param {unknown} input - Loader row config.
- * @returns {{ profileSource: string, profileSha256: string | null, shadow: boolean, role: string, offline: boolean }} Normalized config.
+ * @returns {{ profileSource: string, profileSha256: string | null, shadow: boolean, role: string, offline: boolean, specPath: string | null }} Normalized config.
  */
 export function validateConfig(input) {
   const raw = input === undefined || input === null ? {} : input;
@@ -95,8 +96,18 @@ export function validateConfig(input) {
     role = role.trim().toLowerCase();
   }
 
+  let specPath = null;
+  if (raw.specPath !== undefined && raw.specPath !== null && raw.specPath !== '') {
+    if (typeof raw.specPath !== 'string') {
+      issues.push(issue('specPath must be a path string to a spec markdown file', 'specPath'));
+    } else {
+      const trimmed = raw.specPath.trim();
+      specPath = trimmed || null;
+    }
+  }
+
   if (issues.length > 0) return { issues };
-  return { value: { profileSource, profileSha256, shadow, role, offline } };
+  return { value: { profileSource, profileSha256, shadow, role, offline, specPath } };
 }
 
 /**

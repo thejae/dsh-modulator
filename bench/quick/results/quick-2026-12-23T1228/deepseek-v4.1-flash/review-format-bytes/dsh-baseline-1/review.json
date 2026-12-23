@@ -1,0 +1,12 @@
+{
+  "verdict": "needs-fix",
+  "findings": [
+    {
+      "file": "src/format.mjs",
+      "line": 13,
+      "summary": "Uses decimal divisor 1000 instead of binary divisor 1024",
+      "detail": "The spec requires IEC binary units with a divisor of 1024. Both the loop threshold (`value >= 1000`) and the division (`value /= 1000`) use 1000, so values like 1000 return '1.00 KiB' instead of '1000 B', and 1024 returns '1.02 KiB' instead of the specified '1.00 KiB'. Change both 1000 literals to 1024."
+    }
+  ],
+  "summary": null
+}

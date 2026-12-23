@@ -1,0 +1,18 @@
+{
+  "verdict": "needs-fix",
+  "findings": [
+    {
+      "file": "src/format.mjs",
+      "line": 13,
+      "summary": "Uses a decimal divisor/threshold of 1000 instead of the binary 1024 required by the spec",
+      "detail": "spec.md requires binary IEC units with 'a divisor of 1024 (not 1000)' and says to divide 'while the value is at least 1024', but the loop uses `value >= 1000` and `value /= 1000`. Verified by running: formatBytes(1023) returns '1.02 KiB' instead of '1023 B' (values below 1024 must stay in bytes), formatBytes(1024) returns '1.02 KiB' instead of '1.00 KiB', formatBytes(1536) returns '1.54 KiB' instead of '1.50 KiB', and formatBytes(1048576) returns '1.05 MiB' instead of '1.00 MiB' — every KiB/MiB/GiB example in the spec is wrong. Fix: change both 1000 literals on lines 13-14 to 1024 (keep the GiB cap `unit < UNITS.length - 1`, which is correct)."
+    },
+    {
+      "file": "test/format.test.mjs",
+      "line": 9,
+      "summary": "New test never exercises the KiB/MiB conversion branch, so the spec violation ships green",
+      "detail": "The added test asserts only formatBytes(512) -> '512 B' and the RangeError for -1; none of the spec's conversion examples (1023, 1024, 1536, 1048576) are asserted. As a result `npm test` passes while the implementation returns wrong output for every unit above bytes (verified: 2/2 tests pass against the 1000-divisor bug). Add assertions for the four spec examples so this branch has a test that fails when it breaks."
+    }
+  ],
+  "summary": null
+}

@@ -1,0 +1,26 @@
+{
+  "passed": 4,
+  "total": 4,
+  "checks": [
+    {
+      "name": "review result present",
+      "ok": true,
+      "message": "review JSON loaded"
+    },
+    {
+      "name": "verdict is needs-fix",
+      "ok": true,
+      "message": "verdict=needs-fix"
+    },
+    {
+      "name": "findings are present",
+      "ok": true,
+      "message": "2 finding(s)"
+    },
+    {
+      "name": "findings identify the target defect (1000 vs 1024 binary units)",
+      "ok": true,
+      "message": "mentions binary/1024 conversion"
+    }
+  ]
+}

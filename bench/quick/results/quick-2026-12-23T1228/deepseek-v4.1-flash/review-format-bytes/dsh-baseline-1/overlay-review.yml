@@ -1,0 +1,7 @@
+- id: agent-default-model
+  config:
+    provider: neuralwatt
+    model: deepseek-v4.1-flash
+    reasoningEffort: max
+- id: modulator
+  disabled: true

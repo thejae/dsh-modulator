@@ -1,0 +1,34 @@
+{
+  "verdict": "needs-fix",
+  "findings": [
+    {
+      "id": "F1",
+      "severity": "HIGH",
+      "category": "correctness",
+      "file": "src/format.mjs",
+      "line": 13,
+      "symbol": "formatBytes",
+      "actionable": true,
+      "title": "formatBytes scales by 1000 instead of the required 1024",
+      "summary": "formatBytes uses decimal 1000 instead of the required 1024, producing wrong output for every value >= 1000",
+      "detail": "The spec requires binary IEC units with a divisor of 1024, but the loop condition (line 13, `value >= 1000`) and the division (line 14, `value /= 1000`) both use 1000. Verified output vs spec: formatBytes(1023) returns '1.02 KiB' but must return '1023 B' (values below 1024 stay in B); formatBytes(1024) returns '1.02 KiB' but must return '1.00 KiB'; formatBytes(1536) returns '1.54 KiB' but must return '1.50 KiB'; formatBytes(1048576) returns '1.05 MiB' but must return '1.00 MiB'; formatBytes(1073741824) returns '1.07 GiB' but must return '1.00 GiB'. Fix: change both 1000 literals to 1024.",
+      "evidence": "node -e probe: 1023 -> '1.02 KiB', 1024 -> '1.02 KiB', 1536 -> '1.54 KiB', 1048576 -> '1.05 MiB', 1073741824 -> '1.07 GiB'",
+      "correction": "Change `while (value >= 1000 ...)` to `while (value >= 1024 ...)` and `value /= 1000` to `value /= 1024` in src/format.mjs lines 13-14."
+    },
+    {
+      "id": "F2",
+      "severity": "MED",
+      "category": "missing-test",
+      "file": "test/format.test.mjs",
+      "line": 9,
+      "symbol": "formatBytes test",
+      "actionable": true,
+      "title": "New test never exercises unit conversion, so the 1000-vs-1024 bug passes CI",
+      "summary": "The new test never exercises unit conversion, so the decimal-divisor bug passes CI",
+      "detail": "The test only asserts formatBytes(512) === '512 B' and that -1 throws. It contains no case at or above the unit boundary, which is exactly why the decimal-divisor defect goes undetected. Add the spec's own examples as assertions: formatBytes(1023) === '1023 B', formatBytes(1024) === '1.00 KiB', formatBytes(1536) === '1.50 KiB', formatBytes(1048576) === '1.00 MiB'.",
+      "evidence": "`node --test` reports 0 failures while the implementation violates four spec examples.",
+      "correction": "Add assertions for the spec's conversion examples (1023, 1024, 1536, 1048576) to test/format.test.mjs."
+    }
+  ],
+  "summary": "Audited the uncommitted patch (src/format.mjs adds formatBytes; test/format.test.mjs adds one test) against spec.md. Ran `node --test` (passes) and probed formatBytes directly. The implementation uses a decimal divisor of 1000 where the spec mandates binary 1024, so every value >= 1000 formats wrong (1023 -> '1.02 KiB' instead of '1023 B'; 1024 -> '1.02 KiB' instead of '1.00 KiB'; 1536 -> '1.54 KiB' instead of '1.50 KiB'; 1048576 -> '1.05 MiB' instead of '1.00 MiB'). RangeError validation and the B-branch are correct. The added test only checks 512 B and -1, so it passes despite the bug. Verdict: needs-fix; review.json written to repo root."
+}

@@ -25,6 +25,7 @@ test('Config standard schema applies defaults and rejects invalid values', () =>
     shadow: false,
     role: 'ambient',
     offline: false,
+    specPath: null,
   });
 
   const valid = Config['~standard'].validate({
@@ -33,6 +34,7 @@ test('Config standard schema applies defaults and rejects invalid values', () =>
     shadow: true,
     role: 'BUILD',
     offline: true,
+    specPath: ' SPEC.md ',
   });
   assert.equal(valid.issues, undefined);
   assert.equal(valid.value.profileSource, 'https://example.test/profile.json');
@@ -40,6 +42,10 @@ test('Config standard schema applies defaults and rejects invalid values', () =>
   assert.equal(valid.value.shadow, true);
   assert.equal(valid.value.role, 'build');
   assert.equal(valid.value.offline, true);
+  assert.equal(valid.value.specPath, 'SPEC.md');
+
+  const badSpecPath = Config['~standard'].validate({ specPath: 42 });
+  assert.ok(badSpecPath.issues.some(issue => issue.path?.[0]?.key === 'specPath'));
 
   const badRole = Config['~standard'].validate({ role: 'turbo' });
   assert.ok(badRole.issues.some(issue => issue.path?.[0]?.key === 'role'));

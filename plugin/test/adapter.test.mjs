@@ -251,6 +251,75 @@ test('build task-contract gate uses DSH edit arguments and scratch artifacts liv
   }
 });
 
+test('configured specPath loads a spec for build and review roles', async () => {
+  const buildEnv = await startPlugin({
+    role: 'build',
+    specPath: 'SPEC.md',
+  });
+  try {
+    mkdirSync(join(buildEnv.cwd, 'src'), { recursive: true });
+    writeFileSync(join(buildEnv.cwd, 'src/app.mjs'), 'export const app = 1;\n');
+    writeFileSync(join(buildEnv.cwd, 'SPEC.md'), makeComplexSpec());
+
+    const agent = await buildEnv.host.createAndFireAgent({ cwd: buildEnv.cwd, ...MATCHING_MODEL });
+    let status = await buildEnv.host.command(agent, 'status');
+    assert.match(status.result.text, /role: build/);
+    assert.match(status.result.text, /spec: .*SPEC\.md/);
+    assert.match(status.result.text, /5 reqs/);
+    assert.ok(buildEnv.host.toolNamesFor(agent).includes('modulator_complete_build'));
+
+    // The loaded spec activates the junior-protocol pre-edit gate.
+    const pre = await buildEnv.host.preExecute(agent, {
+      name: 'edit',
+      arguments: { file_path: 'src/app.mjs', old_string: 'app = 1', new_string: 'app = 2' },
+    });
+    assert.equal(pre.decision.kind, 'deny');
+    assert.match(pre.decision.reason, /Requirements-to-Test Matrix/);
+  } finally {
+    await buildEnv.close();
+  }
+
+  const reviewEnv = await startPlugin({
+    role: 'review',
+    specPath: 'SPEC.md',
+  });
+  try {
+    writeFileSync(join(reviewEnv.cwd, 'SPEC.md'), makeComplexSpec());
+    const agent = await reviewEnv.host.createAndFireAgent({ cwd: reviewEnv.cwd, ...MATCHING_MODEL });
+    const status = await reviewEnv.host.command(agent, 'status');
+    assert.match(status.result.text, /role: review/);
+    assert.match(status.result.text, /5 reqs/);
+    assert.ok(reviewEnv.host.toolNamesFor(agent).includes('modulator_complete_review'));
+  } finally {
+    await reviewEnv.close();
+  }
+});
+
+test('missing configured specPath fails closed without crashing or running unprotected', async () => {
+  const env = await startPlugin({
+    role: 'build',
+    specPath: 'missing-spec.md',
+  });
+  try {
+    writeFileSync(join(env.cwd, 'src.mjs'), 'export const x = 1;\n');
+    const agent = await env.host.createAndFireAgent({ cwd: env.cwd, ...MATCHING_MODEL });
+    const status = await env.host.command(agent, 'status');
+    assert.match(status.result.text, /spec: error/);
+    assert.match(status.result.text, /active: no/);
+    assert.deepEqual(env.host.toolNamesFor(agent), []);
+
+    const pre = await env.host.preExecute(agent, {
+      name: 'edit',
+      arguments: { file_path: 'src.mjs', old_string: 'x = 1', new_string: 'x = 2' },
+    });
+    assert.equal(pre.decision.kind, 'deny');
+    assert.match(pre.decision.reason, /could not be loaded/);
+    assert.match(pre.decision.reason, /fail closed/);
+  } finally {
+    await env.close();
+  }
+});
+
 test('post-execute appends notes on activity and is byte-silent otherwise', async () => {
   const env = await startPlugin();
   try {

@@ -1,0 +1,7 @@
+- id: agent-default-model
+  config:
+    provider: neuralwatt
+    model: glm-5.3-flash
+    reasoningEffort: max
+- id: modulator
+  disabled: true

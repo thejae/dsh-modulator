@@ -1,0 +1,26 @@
+{
+  "verdict": "needs-fix",
+  "findings": [
+    {
+      "category": "correctness",
+      "detail": "The loop is `while (value >= 1000 && unit < UNITS.length - 1) { value /= 1000; unit += 1; }`. spec.md requires a divisor of 1024 and division only while the value is at least 1024. Verified with node: formatBytes(1023) -> '1.02 KiB' instead of '1023 B' (values in 1000..1023 are misclassified as KiB), formatBytes(1024) -> '1.02 KiB' instead of '1.00 KiB', formatBytes(1536) -> '1.54 KiB' instead of '1.50 KiB', formatBytes(1048576) -> '1.05 MiB' instead of '1.00 MiB'. Input validation is correct (negative, NaN, Infinity all throw RangeError) and the GiB cap is right, but 4 of the 5 examples in spec.md fail. Smallest fix: use 1024 in both the condition and the divisor: `while (value >= 1024 && unit < UNITS.length - 1) { value /= 1024; unit += 1; }`.",
+      "file": "src/format.mjs",
+      "id": "F1",
+      "line": 13,
+      "severity": "HIGH",
+      "summary": "formatBytes divides by 1000 with a 1000 threshold instead of the spec-mandated 1024 (binary IEC), so every unit-bearing spec example is wrong.",
+      "title": "Decimal (1000-based) divisor instead of binary IEC 1024"
+    },
+    {
+      "category": "test-gap",
+      "detail": "The added test asserts only formatBytes(512) === '512 B' and that formatBytes(-1) throws RangeError. Both hold with the wrong 1000-based divisor, which is why `npm test` reports 2 passing while all four >=1024 spec examples fail. Add at least the boundary cases from spec.md, e.g. assert.equal(formatBytes(1023), '1023 B'), assert.equal(formatBytes(1024), '1.00 KiB') and assert.equal(formatBytes(1048576), '1.00 MiB'); the 1023/1024 pair pins the unit-switch threshold.",
+      "file": "test/format.test.mjs",
+      "id": "F2",
+      "line": 9,
+      "severity": "MED",
+      "summary": "The new test only covers the <1024 path, so the buggy implementation passes the suite and CI cannot catch the spec violation.",
+      "title": "Test never exercises the >=1024 path"
+    }
+  ],
+  "summary": "Reviewed the uncommitted patch (src/format.mjs, test/format.test.mjs) against spec.md. Confirmed pad2 is kept, formatBytes is a named export, RangeError validation works for negative/NaN/Infinity, and the GiB cap is correct. Ran all five spec examples with node: four fail because the loop divides by 1000 with a 1000 threshold instead of the specified 1024 (binary IEC). The added test only covers the <1024 path, so `npm test` passes 2/2 despite the violations. Verdict: needs-fix."
+}

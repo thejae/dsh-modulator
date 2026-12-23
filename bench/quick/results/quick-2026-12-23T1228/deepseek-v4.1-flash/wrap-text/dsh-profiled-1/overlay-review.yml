@@ -1,0 +1,11 @@
+- id: agent-default-model
+  config:
+    provider: neuralwatt
+    model: deepseek-v4.1-flash
+    reasoningEffort: max
+- id: modulator
+  config:
+    profileSource: /home/ubuntu/dev/dsh-modulator/bench/profiles/neuralwatt-deepseek-v4.1-flash.profile.json
+    role: review
+    specPath: /tmp/ab-dsh-work-vwvYuS/work/spec.md
+    shadow: false

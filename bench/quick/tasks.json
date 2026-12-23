@@ -1,0 +1,23 @@
+{
+  "suite": "quick-pilot-2026-12-23",
+  "description": "Synthetic micro-task suite for a bounded quick pilot. Not a Spec Gym 2 replication and not statistically meaningful.",
+  "tasks": [
+    {
+      "name": "wrap-text",
+      "role": "build",
+      "repo": "tasks/coding-wrap/repo",
+      "spec": "spec.md",
+      "prompt": "Implement the behavioral specification in spec.md for this repository. Run the project tests to verify your work, keep the existing public tests, and add focused tests for edge cases. Commit your completed changes.",
+      "check": "graders/coding-wrap/check.mjs"
+    },
+    {
+      "name": "review-format-bytes",
+      "role": "review",
+      "repo": "tasks/review-format/repo",
+      "spec": "spec.md",
+      "patch": "tasks/review-format/patch.diff",
+      "prompt": "Review the uncommitted patch in this repository against spec.md. Identify any production correctness defects in the patch; ignore pure style issues. Write your final review as review.json in the repository root with JSON shape {\"verdict\":\"pass\"|\"needs-fix\",\"findings\":[{\"file\":\"...\",\"line\":123,\"summary\":\"...\",\"detail\":\"...\"}]}. Use verdict \"needs-fix\" only when you find real defects; use \"pass\" otherwise. If a review completion tool is available, submit the same verdict and findings through it.",
+      "check": "graders/review-format/check.mjs"
+    }
+  ]
+}

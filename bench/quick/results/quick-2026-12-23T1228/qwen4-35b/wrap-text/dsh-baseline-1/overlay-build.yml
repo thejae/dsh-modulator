@@ -1,0 +1,7 @@
+- id: agent-default-model
+  config:
+    provider: neuralwatt
+    model: qwen4-35b
+    reasoningEffort: high
+- id: modulator
+  disabled: true

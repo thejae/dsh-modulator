@@ -1,0 +1,8 @@
+{
+  "name": "format-bytes-review-task",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  }
+}
