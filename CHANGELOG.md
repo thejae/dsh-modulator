@@ -11,6 +11,12 @@ continues to describe the upstream Pi package.
 
 ## [Unreleased]
 
+### Added
+- `docs/workhorses-benchmark-replication.md`: the original Workhorses
+  (Spec Gym 2) benchmark design, published result targets, and a four-arm
+  Pi/DSH baseline-versus-profiled replication plan, including the current
+  automation gaps in the DSH port and the public PostgreSQL 17 task.
+
 ### Changed
 - Repository workflow: verified changes are now committed and pushed to
   `origin` as a standing habit; `.agent-teams/` is ignored.

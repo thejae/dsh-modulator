@@ -13,7 +13,8 @@ The DSH port keeps the upstream engine and data vendored and replaces the Pi ada
 | `src/`, `profiles/`, `schema/`, `skills/` | Upstream (vendored) | Rule engine, profiles, profile schema, and skills. Synced from upstream; never edited for DSH behavior. |
 | `test/engine-*.test.mjs`, `test/profile-loader.test.mjs`, `test/spec-parser.test.mjs` | Upstream (vendored tests) | Engine-level tests for the vendored code. |
 | `plugin/` | Fork (DSH) | The DSH host-only bundle: manifest, Cordis patch, adapter, contract tools, skill loader, locale files, detail document, and tests. |
-| `extensions/`, `demo/`, `scripts/`, `docs/`, `examples/`, root `package.json`, and Pi-only tests under `test/` | Upstream Pi package | Reference only. The DSH plugin does not import or use these files. |
+| `extensions/`, `demo/`, `scripts/`, `examples/`, root `package.json`, and Pi-only tests under `test/` | Upstream Pi package | Reference only. The DSH plugin does not import or use these files. |
+| `docs/` | Mixed | Upstream Pi site pages plus the fork-owned `docs/workhorses-benchmark-replication.md` benchmark notes; the fork note is not synced from upstream. |
 | `AGENTS.md`, `README.md`, `CHANGELOG.md` | Fork | Fork workflow, documentation, and release history. `CHANGELOG.md` keeps the upstream 0.1.0 entry and tracks fork releases. |
 
 The root `package.json` still describes the upstream Pi package (`@pathguided/pi-modulator`) and is not the DSH plugin manifest. The DSH bundle manifest is [`plugin/package.json`](plugin/package.json) (`@local/dsh-modulator`, private, not published); its `version` is the fork version and its release history is in [`CHANGELOG.md`](CHANGELOG.md). Do not install the repository root as a DSH plugin.
@@ -222,6 +223,10 @@ At the time of writing, all 30 adapter/config/rule tests and all 34 engine tests
 Do not use the root `npm test` as a DSH check: it also runs `test/pi-integration.test.mjs`, `test/ab.test.mjs`, and `test/visualize-ab.test.mjs`, which exercise the upstream Pi package and scripts. `pi-integration` needs a global Pi install and can fail without one; that is not a DSH regression.
 
 The DSH detail page for the plugin is [`plugin/docs/DETAIL.md`](plugin/docs/DETAIL.md); porting decisions and mapping tables are in [`plugin/docs/porting-notes.md`](plugin/docs/porting-notes.md).
+
+The author's Spec Gym 2 benchmark design, published results, and a four-arm
+(Pi/DSH baseline and profiled) replication plan are in
+[`docs/workhorses-benchmark-replication.md`](docs/workhorses-benchmark-replication.md).
 
 ## Upstream sync
 

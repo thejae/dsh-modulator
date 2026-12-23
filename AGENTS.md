@@ -21,7 +21,8 @@ Read this file before changing the repository. For any DSH-specific work, also l
 | --- | --- | --- |
 | `src/`, `profiles/`, `schema/`, `skills/` | Upstream (vendored) | Sync-only. Never change these to add DSH behavior. |
 | `test/` | Upstream (engine tests) | Keep engine-level tests in sync. Do not bring Pi-only tests into DSH CI. |
-| `extensions/`, `demo/`, `scripts/`, `docs/`, `examples/`, `README.md`, `package.json` | Upstream Pi package | Reference only. Never import or copy the Pi adapter into the DSH plugin. The root manifest still describes the Pi package. |
+| `extensions/`, `demo/`, `scripts/`, `examples/`, `README.md`, `package.json` | Upstream Pi package | Reference only. Never import or copy the Pi adapter into the DSH plugin. The root manifest still describes the Pi package. |
+| `docs/` | Mixed | Upstream Pi site pages plus the fork-owned `docs/workhorses-benchmark-replication.md`. Do not sync or overwrite the fork note; keep upstream site pages read-only. |
 | `plugin/` | Fork (DSH) | New host-only DSH bundle: `package.json` (with `dsh.bundle.patch`), `cordis.patch.yml`, entry module exporting `apply(ctx, config)` + optional `inject` / `Config`, `locale/`, icon, docs, tests. |
 | `AGENTS.md`, `README.md`, `CHANGELOG.md` | Fork | Workflow, documentation, and release history. `CHANGELOG.md` keeps the upstream 0.1.0 entry and tracks fork releases; update it with every change. |
 
