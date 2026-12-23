@@ -7,6 +7,11 @@ extension and this fork's DSH plugin. They were compiled on 2026-12-23 from the
 paper, the [PathGuided Workhorses report](https://pathguided.com/reports/workhorses),
 and the artifacts in this repository.
 
+The execution plan for running the three shortlisted Neuralwatt models
+(DeepSeek V4.1 Flash, GLM-5.3 Flash, Qwen4 35B) and producing the
+author-comparison tables is in
+[`workhorses-benchmark-plan.md`](workhorses-benchmark-plan.md).
+
 > **Important reproducibility limit.** The 28 coding tasks, 14 review patches,
 > prompts, target-defect descriptions, and graders are private and were **not
 > released** (paper §4.1 and *Artifact Availability*). The author says this

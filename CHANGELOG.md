@@ -16,6 +16,10 @@ continues to describe the upstream Pi package.
   (Spec Gym 2) benchmark design, published result targets, and a four-arm
   Pi/DSH baseline-versus-profiled replication plan, including the current
   automation gaps in the DSH port and the public PostgreSQL 17 task.
+- `docs/workhorses-benchmark-plan.md`: execution plan for benchmarking the
+  deepseek-v4.1-flash, glm-5.3-flash, and qwen4-35b Neuralwatt routes with the
+  DSH plugin (plus optional Pi arms), including profiles, harness work, run
+  protocol, table formats against the author's results, and acceptance gates.
 
 ### Changed
 - Repository workflow: verified changes are now committed and pushed to

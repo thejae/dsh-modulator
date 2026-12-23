@@ -14,7 +14,7 @@ The DSH port keeps the upstream engine and data vendored and replaces the Pi ada
 | `test/engine-*.test.mjs`, `test/profile-loader.test.mjs`, `test/spec-parser.test.mjs` | Upstream (vendored tests) | Engine-level tests for the vendored code. |
 | `plugin/` | Fork (DSH) | The DSH host-only bundle: manifest, Cordis patch, adapter, contract tools, skill loader, locale files, detail document, and tests. |
 | `extensions/`, `demo/`, `scripts/`, `examples/`, root `package.json`, and Pi-only tests under `test/` | Upstream Pi package | Reference only. The DSH plugin does not import or use these files. |
-| `docs/` | Mixed | Upstream Pi site pages plus the fork-owned `docs/workhorses-benchmark-replication.md` benchmark notes; the fork note is not synced from upstream. |
+| `docs/` | Mixed | Upstream Pi site pages plus the fork-owned `docs/workhorses-*.md` benchmark notes; the fork notes are not synced from upstream. |
 | `AGENTS.md`, `README.md`, `CHANGELOG.md` | Fork | Fork workflow, documentation, and release history. `CHANGELOG.md` keeps the upstream 0.1.0 entry and tracks fork releases. |
 
 The root `package.json` still describes the upstream Pi package (`@pathguided/pi-modulator`) and is not the DSH plugin manifest. The DSH bundle manifest is [`plugin/package.json`](plugin/package.json) (`@local/dsh-modulator`, private, not published); its `version` is the fork version and its release history is in [`CHANGELOG.md`](CHANGELOG.md). Do not install the repository root as a DSH plugin.
@@ -227,6 +227,8 @@ The DSH detail page for the plugin is [`plugin/docs/DETAIL.md`](plugin/docs/DETA
 The author's Spec Gym 2 benchmark design, published results, and a four-arm
 (Pi/DSH baseline and profiled) replication plan are in
 [`docs/workhorses-benchmark-replication.md`](docs/workhorses-benchmark-replication.md).
+The execution plan for the three shortlisted Neuralwatt models is in
+[`docs/workhorses-benchmark-plan.md`](docs/workhorses-benchmark-plan.md).
 
 ## Upstream sync
 
