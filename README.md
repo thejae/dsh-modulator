@@ -34,7 +34,7 @@ The bundled skills (`modulator-spec`, `modulator-build`, `modulator-review`) are
 
 ## Upstream feature parity
 
-This table tracks the capability set from the author's initial `v0.1.0` release (the `d31263d` snapshot this fork started from) against the DSH integration after the `e3829ac` sync.
+This table tracks the capability set from the author's initial `v0.1.0` release (the `d31263d` snapshot this fork started from) against the DSH integration after the `1c3a497` sync.
 
 **17 of 21** initial capability areas are available for DSH today: 14 ported into `plugin/`, 1 adapted to DSH limits, 1 provided natively by DSH, and 1 rebuilt as the DSH benchmark harness. Four are not converted.
 
@@ -62,7 +62,7 @@ This table tracks the capability set from the author's initial `v0.1.0` release 
 | 20 | PostgreSQL 17 demonstration and replay tools | Not converted | `examples/pg17-sysver/` and its grader remain upstream Pi reference artifacts. |
 | 21 | Quick Pi demo and smoke test | Not converted | `demo/`, `scripts/`, and root `npm run` scripts are Pi-only references; DSH adapter and rule behavior is tested with `plugin/test/`. |
 
-Counts treat related sub-features as one capability area. The v2 engine, rule packs, CLI, and reference adapters added in the `e3829ac` sync (including the `modulator-rule` skill) are vendored reference material, not part of this initial-feature count.
+Counts treat related sub-features as one capability area. The v2 engine, rule packs, CLI/harness, and reference adapters added in the `e3829ac` sync and extended in `1c3a497` (including the `modulator-rule` skill) are vendored reference material, not part of this initial-feature count.
 
 ## Install
 
@@ -248,18 +248,18 @@ Run these from the repository root. They require Node.js 22.19.0 or newer (the r
 # Adapter, config, and per-rule tests (32 tests)
 node --test plugin/test/*.test.mjs
 
-# Vendored engine tests (208 tests)
+# Vendored engine tests (228 tests)
 node --test test/engine-ambient.test.mjs test/engine-build-review.test.mjs \
   test/profile-loader.test.mjs test/spec-parser.test.mjs \
   test/hygiene-syntax.test.mjs test/contracts.test.mjs \
   test/core-engine.test.mjs test/detectors-transforms.test.mjs \
-  test/packs.test.mjs test/replay-eval.test.mjs
+  test/packs.test.mjs test/replay-eval.test.mjs test/transforms.test.mjs
 
 # DSH benchmark harness tests (10 tests)
 node --test bench/test/*.test.mjs
 ```
 
-At the time of writing, all 32 adapter/config/rule tests, 208 engine tests, and 10 benchmark tests pass. The plugin tests use a fake DSH context in [`plugin/test/fake-dsh.mjs`](plugin/test/fake-dsh.mjs) and cover model-route mapping, per-agent isolation, attach-to-existing-agent lifecycle, command behavior, config validation, shadow mode, plugin unload cleanup, skill registration, DSH tool normalization, DSH error-wording adaptation, and each adapted runtime rule.
+At the time of writing, all 32 adapter/config/rule tests, 228 engine tests, and 10 benchmark tests pass. The plugin tests use a fake DSH context in [`plugin/test/fake-dsh.mjs`](plugin/test/fake-dsh.mjs) and cover model-route mapping, per-agent isolation, attach-to-existing-agent lifecycle, command behavior, config validation, shadow mode, plugin unload cleanup, skill registration, DSH tool normalization, DSH error-wording adaptation, and each adapted runtime rule.
 
 Do not use the root `npm test` as a DSH check: it also runs `test/pi-integration.test.mjs`, `test/ab.test.mjs`, and `test/visualize-ab.test.mjs`, which exercise the upstream Pi package and scripts. `pi-integration` needs a global Pi install and can fail without one; that is not a DSH regression.
 
@@ -277,8 +277,8 @@ runs paired baseline/profiled arms and `bench/report.mjs` aggregates results.
 
 This fork keeps upstream file content read-only and syncs only the vendored paths. Never take upstream's tree, use its default merge, or rebase `upstream/main` into this fork's `main`. After the vendor commit, record upstream ancestry with a tree-preserving `git merge -s ours upstream/main`. Never push to upstream.
 
-- **Upstream sync point:** `PathGuided/pi-modulator` @ `e3829ac6bdffe64480862f53c83e2e1397261a50` (2026-12-24). Update this line after every sync.
-- **Vendored paths:** `src/`, `profiles/`, `schema/`, `skills/`, and `packs/`, plus the engine-level tests (`test/engine-ambient.test.mjs`, `test/engine-build-review.test.mjs`, `test/profile-loader.test.mjs`, `test/spec-parser.test.mjs`, `test/hygiene-syntax.test.mjs`, `test/contracts.test.mjs`, `test/core-engine.test.mjs`, `test/detectors-transforms.test.mjs`, `test/packs.test.mjs`, `test/replay-eval.test.mjs`) and `test/fixtures/`. `test/pack-catalog.test.mjs`, `test/cli-adapters.test.mjs`, and `test/cli-distill.test.mjs` assert the upstream root manifest and stay upstream-only.
+- **Upstream sync point:** `PathGuided/pi-modulator` @ `1c3a4970b80a81f197480ffbf3adcd75fde9c5cf` (2026-12-24). Update this line after every sync.
+- **Vendored paths:** `src/`, `profiles/`, `schema/`, `skills/`, and `packs/`, plus the engine-level tests (`test/engine-ambient.test.mjs`, `test/engine-build-review.test.mjs`, `test/profile-loader.test.mjs`, `test/spec-parser.test.mjs`, `test/hygiene-syntax.test.mjs`, `test/contracts.test.mjs`, `test/core-engine.test.mjs`, `test/detectors-transforms.test.mjs`, `test/packs.test.mjs`, `test/replay-eval.test.mjs`, `test/transforms.test.mjs`) and `test/fixtures/`. `test/pack-catalog.test.mjs`, `test/cli-adapters.test.mjs`, and `test/cli-distill.test.mjs` assert the upstream root manifest and stay upstream-only; adapter/CLI-harness tests (`test/test-runs.test.mjs`, `test/session-commits.test.mjs`, `test/hangup.test.mjs`, `test/harness.test.mjs`) are also upstream-only.
 - **Local patches to vendored paths:** none. DSH differences belong in `plugin/`: tool-name and argument normalization, DSH wording of templates and errors, model-selector mapping, and the capability filter.
 - **After a sync:** update the sync point above, run the engine tests, and commit the vendored update on its own. Then record upstream ancestry with `git merge -s ours upstream/main` as a separate commit. Check `plugin/` compatibility whenever the engine API or profile schema changes.
 

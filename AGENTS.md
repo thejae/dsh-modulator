@@ -6,10 +6,10 @@ Read this file before changing the repository. For any DSH-specific work, also l
 
 ## Current state
 
-- Upstream sync point: `PathGuided/pi-modulator` @ `e3829ac6bdffe64480862f53c83e2e1397261a50` (2026-12-24). **Update this line after every sync.**
-- The vendored snapshot includes upstream's v2 engine, rule packs, CLI, and reference adapters (`src/core/`, `src/packs/`, `src/cli/`, `src/adapters/`). `plugin/` remains the fork-owned DSH adapter and does not use them.
+- Upstream sync point: `PathGuided/pi-modulator` @ `1c3a4970b80a81f197480ffbf3adcd75fde9c5cf` (2026-12-24). **Update this line after every sync.**
+- The vendored snapshot includes upstream's v2 engine, rule packs, CLI/harness, and reference adapters (`src/core/`, `src/packs/`, `src/cli/`, `src/harness/`, `src/adapters/`). `plugin/` remains the fork-owned DSH adapter and does not use them.
 - DSH plugin: implemented as a host-only bundle under `plugin/` (entry `plugin/index.js`, adapter `plugin/lib/`, Config, `/modulator` command, skills registration, locale/icon, docs, tests; `engines.dsh: >=0.3.0-rc.4`). Verify with:
-  `node --test test/engine-ambient.test.mjs test/engine-build-review.test.mjs test/profile-loader.test.mjs test/spec-parser.test.mjs test/hygiene-syntax.test.mjs test/contracts.test.mjs test/core-engine.test.mjs test/detectors-transforms.test.mjs test/packs.test.mjs test/replay-eval.test.mjs` and `node --test plugin/test/*.test.mjs`.
+  `node --test test/engine-ambient.test.mjs test/engine-build-review.test.mjs test/profile-loader.test.mjs test/spec-parser.test.mjs test/hygiene-syntax.test.mjs test/contracts.test.mjs test/core-engine.test.mjs test/detectors-transforms.test.mjs test/packs.test.mjs test/replay-eval.test.mjs test/transforms.test.mjs` and `node --test plugin/test/*.test.mjs`.
 - Locked decisions (2026-12-23, user-approved):
   1. Maintain as a layered fork: vendored upstream engine/data + a fork-owned DSH adapter. Do not evolve a Pi compatibility shim.
   2. DSH-native first; port a rule only when no DSH-native mechanism covers it.
@@ -29,7 +29,7 @@ Read this file before changing the repository. For any DSH-specific work, also l
 
 ## Non-negotiables
 
-- Never edit `src/`, `profiles/`, `schema/`, or `skills/` to implement DSH behavior. Put DSH differences in `plugin/`: tool-name/arg normalization, rule filtering, DSH wording of templates, model-selector mapping.
+- Never edit `src/`, `profiles/`, `schema/`, `skills/`, or `packs/` to implement DSH behavior. Put DSH differences in `plugin/`: tool-name/arg normalization, rule filtering, DSH wording of templates, model-selector mapping.
 - Never import `@earendil-works/pi-*` / `typebox` or copy `extensions/modulator.ts` into the DSH plugin.
 - Never use `tools/pre-execute` decision `ask`, and never call `ctx.userQuestions` for modulator decisions. A denial must be a normal tool error result for the model, not a user prompt.
 - The session log is the only source of truth. Do not append custom session event types (DSH refuses to reopen such sessions). Keep plugin state in memory (per agent) or in supported projection/storage services; expose telemetry through `/modulator status`.
@@ -105,7 +105,7 @@ git ls-tree --name-only upstream/main test/        # pick engine tests only
 git checkout upstream/main -- test/engine-ambient.test.mjs test/engine-build-review.test.mjs \
   test/profile-loader.test.mjs test/spec-parser.test.mjs test/hygiene-syntax.test.mjs \
   test/contracts.test.mjs test/core-engine.test.mjs test/detectors-transforms.test.mjs \
-  test/packs.test.mjs test/replay-eval.test.mjs test/fixtures
+  test/packs.test.mjs test/replay-eval.test.mjs test/transforms.test.mjs test/fixtures
 git show upstream/main:LICENSE > LICENSE-APACHE
 git show upstream/main:NOTICE > NOTICE
 ```
@@ -119,7 +119,7 @@ Then:
    node --test test/engine-ambient.test.mjs test/engine-build-review.test.mjs \
      test/profile-loader.test.mjs test/spec-parser.test.mjs test/hygiene-syntax.test.mjs \
      test/contracts.test.mjs test/core-engine.test.mjs test/detectors-transforms.test.mjs \
-     test/packs.test.mjs test/replay-eval.test.mjs
+     test/packs.test.mjs test/replay-eval.test.mjs test/transforms.test.mjs
    ```
 
 3. Commit the vendored update alone, e.g. `vendor: sync upstream <short-sha>`. Keep adapter changes in separate commits.
@@ -133,8 +133,9 @@ Notes:
 
 - Pi-only tests (`test/pi-integration.test.mjs`, `test/ab.test.mjs`, `test/visualize-ab.test.mjs`) exercise the Pi adapter/scripts. Do not treat their failure as a DSH regression; `pi-integration` needs a global Pi install.
 - `test/pack-catalog.test.mjs`, `test/cli-adapters.test.mjs`, and `test/cli-distill.test.mjs` are not synced: they assert the upstream root package manifest/exports (renamed to `@pathguided/modulator`), which the fork intentionally leaves as the old Pi reference manifest.
-- Upstream's `src/adapters/` (Pi, DSH, OpenCode) and `src/cli/` are vendored reference only. The fork's active DSH implementation is `plugin/`.
-- Rollback a bad sync with `git checkout <previous-sha> -- src profiles schema skills` (and the copied tests/fixtures); remove `packs/` if the previous snapshot predates it.
+- `test/transforms.test.mjs` is synced because it covers the pure v2 `store-and-reference` transform. `test/test-runs.test.mjs`, `test/session-commits.test.mjs`, `test/hangup.test.mjs`, and `test/harness.test.mjs` exercise the upstream Pi/DSH/OpenCode reference adapters or CLI harness and stay upstream-only.
+- Upstream's `src/adapters/` (Pi, DSH, OpenCode), `src/cli/`, and `src/harness/` are vendored reference only. The fork's active DSH implementation is `plugin/`.
+- Rollback a bad sync with `git checkout <previous-sha> -- src profiles schema skills packs` (and the copied tests/fixtures); remove `packs/` if the previous snapshot predates it.
 - Local patches to vendored paths: **none**. If one becomes unavoidable, keep it minimal, in its own commit, list it here, and re-apply after every sync. Prefer fixing it upstream.
 - Upstream profiles name Pi tools and Pi model selectors. Do not rewrite the JSON for DSH. Normalize tool names/arguments, map model selectors (provider/model aliases), reword model-facing templates, and skip unsupported rules inside `plugin/`.
 - Additive upstream rules/primitives should be picked up through the adapter's capability filter, not by editing profiles.
