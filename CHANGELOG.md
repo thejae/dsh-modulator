@@ -44,6 +44,24 @@ continues to describe the upstream Pi package.
 - Repository workflow: verified changes are now committed and pushed to
   `origin` as a standing habit; `.agent-teams/` is ignored.
 
+### Upstream
+- Synced the vendored upstream paths (`src/`, `profiles/`, `schema/`, `skills/`,
+  and new `packs/`) from `PathGuided/pi-modulator` `d31263d` to `e3829ac`
+  (37 commits). The snapshot adds the v2 rule-pack engine (`src/core/`,
+  `src/contracts/`, `src/detectors/`, `src/transforms/`, `src/packs/`), CLI,
+  eval/replay/distill modules, upstream reference adapters (Pi, DSH, OpenCode),
+  bundled rule packs, the `modulator-rule` skill, namespaced model IDs in
+  profile matching, and more specific hygiene syntax-checker failures.
+- Engine tests extended with the v2 suites (`contracts`, `core-engine`,
+  `detectors-transforms`, `packs`, `replay-eval`) and `test/fixtures/`; the
+  v1 engine tests were updated in place. The fork's `plugin/` adapter required
+  no changes and continues to register only the three v1 workflow skills; the
+  new v2 `modulator-rule` skill and upstream adapters are vendored reference
+  material.
+- Upstream relicensed from GPL-3.0-only to Apache-2.0 at `cb55835`. Added
+  upstream `LICENSE-APACHE` and `NOTICE` for the vendored code; the fork's DSH
+  plugin remains GPL-3.0-only.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added

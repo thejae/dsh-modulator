@@ -4,18 +4,20 @@
 
 ## Credits and provenance
 
-This repository is a fork of [`PathGuided/pi-modulator`](https://github.com/PathGuided/pi-modulator), created by **Ryan Mahoney** at **PathGuided AI Research Institute**. The rule engine, profiles, schema, and skills come from that project, which implements the approach described in the [PathGuided Workhorses paper](https://pathguided.com/papers/workhorses-guiding-low-cost-coding-agents-DRAFT.pdf). The fork preserves the original work's GPL-3.0-only license and attribution.
+This repository is a fork of [`PathGuided/pi-modulator`](https://github.com/PathGuided/pi-modulator), created by **Ryan Mahoney** at **PathGuided AI Research Institute**. The rule engine (v1 and v2), rule packs, profiles, schema, and skills come from that project, which implements the approach described in the [PathGuided Workhorses paper](https://pathguided.com/papers/workhorses-guiding-low-cost-coding-agents-DRAFT.pdf). Upstream relicensed its code from GPL-3.0-only to Apache-2.0 in December 2026 (upstream commit `cb55835`); the vendored upstream files are included under Apache-2.0 with upstream's attribution preserved in [`NOTICE`](NOTICE) and [`LICENSE-APACHE`](LICENSE-APACHE), while the fork's DSH adapter remains GPL-3.0-only.
 
 The DSH port keeps the upstream engine and data vendored and replaces the Pi adapter with a fork-owned adapter under `plugin/`:
 
 | Path | Owner | Role |
 | --- | --- | --- |
-| `src/`, `profiles/`, `schema/`, `skills/` | Upstream (vendored) | Rule engine, profiles, profile schema, and skills. Synced from upstream; never edited for DSH behavior. |
-| `test/engine-*.test.mjs`, `test/profile-loader.test.mjs`, `test/spec-parser.test.mjs` | Upstream (vendored tests) | Engine-level tests for the vendored code. |
+| `src/`, `profiles/`, `schema/`, `skills/`, `packs/` | Upstream (vendored) | v1 and v2 rule engine, rule packs, profiles, schemas, and skills. Synced from upstream; never edited for DSH behavior. |
+| `test/engine-*.test.mjs`, `test/profile-loader.test.mjs`, `test/spec-parser.test.mjs`, `test/hygiene-syntax.test.mjs`, and the v2 engine suites (`contracts`, `core-engine`, `detectors-transforms`, `packs`, `replay-eval`) plus `test/fixtures/` | Upstream (vendored tests) | Engine-level tests for the vendored code. `test/pack-catalog.test.mjs` stays upstream-only because it asserts the upstream root package manifest. |
 | `plugin/` | Fork (DSH) | The DSH host-only bundle: manifest, Cordis patch, adapter, contract tools, skill loader, locale files, detail document, and tests. |
 | `extensions/`, `demo/`, `scripts/`, `examples/`, root `package.json`, and Pi-only tests under `test/` | Upstream Pi package | Reference only. The DSH plugin does not import or use these files. |
 | `docs/` | Mixed | Upstream Pi site pages plus the fork-owned `docs/workhorses-*.md` benchmark notes; the fork notes are not synced from upstream. |
 | `AGENTS.md`, `README.md`, `CHANGELOG.md` | Fork | Fork workflow, documentation, and release history. `CHANGELOG.md` keeps the upstream 0.1.0 entry and tracks fork releases. |
+
+Upstream now also ships its own v2 engine, rule packs, CLI, and reference adapters (Pi, DSH, OpenCode) under `src/`. Those are vendored for reference only; the fork's active DSH integration is still `plugin/`.
 
 The root `package.json` still describes the upstream Pi package (`@pathguided/pi-modulator`) and is not the DSH plugin manifest. The DSH bundle manifest is [`plugin/package.json`](plugin/package.json) (`@local/dsh-modulator`, private, not published); its `version` is the fork version and its release history is in [`CHANGELOG.md`](CHANGELOG.md). Do not install the repository root as a DSH plugin.
 
@@ -243,4 +245,4 @@ The full sync procedure, commands, and workflow rules are in [`AGENTS.md`](AGENT
 
 ## License
 
-GPL-3.0-only. See [LICENSE](LICENSE). The original `pi-modulator` work is by Ryan Mahoney at PathGuided AI Research Institute; this fork's DSH adapter is distributed under the same license.
+GPL-3.0-only for the fork's DSH plugin. See [LICENSE](LICENSE). The vendored upstream engine, rule packs, profiles, schema, skills, tests, and documentation are Apache-2.0 (see [LICENSE-APACHE](LICENSE-APACHE) and [NOTICE](NOTICE)); the combined work is distributed under GPL-3.0-only. The original `pi-modulator` work is by Ryan Mahoney at PathGuided AI Research Institute.
