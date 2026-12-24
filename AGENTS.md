@@ -71,7 +71,13 @@ release log and follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## Upstream sync workflow
 
-Upstream is read-only. Never merge or rebase `upstream/main` into this fork's `main`; never push to upstream. Upstream and fork architectures diverge, so sync **only** the vendored paths.
+Upstream is read-only. Never push to upstream, and never rebase or force-push the fork's published `main`. Upstream and fork architectures diverge, so sync file content **only** by copying the vendored paths, never by taking upstream's tree. To keep the fork's ancestry current (so GitHub does not report `main` as commits behind), each sync also records the upstream tip with a history-only merge that keeps the fork tree:
+
+```sh
+git merge -s ours upstream/main
+```
+
+That merge must not change any files; it exists only to record ancestry. Never merge upstream with its default strategy or `-X ours`: that would pull upstream's root manifest, docs, and Pi-reference tree into the fork.
 
 One-time setup:
 
@@ -117,6 +123,11 @@ Then:
    ```
 
 3. Commit the vendored update alone, e.g. `vendor: sync upstream <short-sha>`. Keep adapter changes in separate commits.
+4. Record the upstream tip with a tree-preserving merge, commit it separately, and push:
+
+   ```sh
+   git merge -s ours upstream/main -m "chore: merge upstream <short-sha> history"
+   ```
 
 Notes:
 

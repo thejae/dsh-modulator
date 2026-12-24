@@ -43,6 +43,9 @@ continues to describe the upstream Pi package.
 - Report provenance lists each model's benchmark profile path and SHA-256.
 - Repository workflow: verified changes are now committed and pushed to
   `origin` as a standing habit; `.agent-teams/` is ignored.
+- Upstream syncs now record the upstream tip with a tree-preserving merge
+  (`git merge -s ours upstream/main`) so GitHub no longer reports the fork as
+  commits behind, while file content still comes only from the vendored paths.
 
 ### Upstream
 - Synced the vendored upstream paths (`src/`, `profiles/`, `schema/`, `skills/`,
