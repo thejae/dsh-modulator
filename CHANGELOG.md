@@ -34,6 +34,9 @@ continues to describe the upstream Pi package.
   protocol, table formats against the author's results, and acceptance gates.
 
 ### Changed
+- `engines.dsh` is now `>=0.3.0-rc.4` instead of `^0.3.0-rc.4`: the minimum
+  supported DSH release is unchanged, but there is no longer an upper bound
+  that would reject 0.4.0 and later.
 - `--review-repair` applies only to the `dsh-profiled` arm: coding tasks in
   the `dsh-baseline` arm run a single build phase with the plugin disabled and
   never run review or repair.

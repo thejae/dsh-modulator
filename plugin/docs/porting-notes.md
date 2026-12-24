@@ -154,9 +154,9 @@ validates row config through `~standard.validate`; DSH's `Config.listConfigs`
 projection can report `unsupported` for such a non-Schemastery schema, which
 does not affect runtime validation.
 
-`plugin/package.json` declares `engines.dsh: ^0.3.0-rc.4` (the verified running
-DSH release with its prerelease suffix) so DSH install/activation rejects
-unverified DSH versions instead of loading an untested bundle.
+`plugin/package.json` declares `engines.dsh: >=0.3.0-rc.4` (the minimum
+verified DSH release with its prerelease suffix) so DSH install/activation
+rejects older DSH versions while accepting newer ones.
 
 ## Per-agent state and lifecycle
 

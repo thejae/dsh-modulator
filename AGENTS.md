@@ -7,7 +7,7 @@ Read this file before changing the repository. For any DSH-specific work, also l
 ## Current state
 
 - Upstream sync point: `PathGuided/pi-modulator` @ `d31263d7a660e54ec23bf531061bad9edbed71a3` (2026-12-23). **Update this line after every sync.**
-- DSH plugin: implemented as a host-only bundle under `plugin/` (entry `plugin/index.js`, adapter `plugin/lib/`, Config, `/modulator` command, skills registration, locale/icon, docs, tests; `engines.dsh: ^0.3.0-rc.4`). Verify with:
+- DSH plugin: implemented as a host-only bundle under `plugin/` (entry `plugin/index.js`, adapter `plugin/lib/`, Config, `/modulator` command, skills registration, locale/icon, docs, tests; `engines.dsh: >=0.3.0-rc.4`). Verify with:
   `node --test test/engine-ambient.test.mjs test/engine-build-review.test.mjs test/profile-loader.test.mjs test/spec-parser.test.mjs` and `node --test plugin/test/*.test.mjs`.
 - Locked decisions (2026-12-23, user-approved):
   1. Maintain as a layered fork: vendored upstream engine/data + a fork-owned DSH adapter. Do not evolve a Pi compatibility shim.

@@ -52,7 +52,7 @@ The bundle's [`plugin/cordis.patch.yml`](plugin/cordis.patch.yml) inserts one pl
 
 Config fields omitted from the row use the defaults listed under [Configuration](#configuration).
 
-The bundle declares `engines.dsh: ^0.3.0-rc.4` in [`plugin/package.json`](plugin/package.json), the verified DSH release line. DSH refuses to install or activate the bundle on versions outside that range.
+The bundle declares `engines.dsh: >=0.3.0-rc.4` in [`plugin/package.json`](plugin/package.json), the minimum verified DSH release. DSH refuses to install or activate the bundle on older versions; newer versions are accepted.
 
 If the model does not match the loaded profile, no modulation is applied to that agent. Thinking level and the base tool set are owned by your DSH agent preset, not by this plugin; see [Limitations](#limitations).
 
