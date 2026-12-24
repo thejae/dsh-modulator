@@ -32,6 +32,38 @@ In the `build` role the agent additionally gets the profile's Turn-0 build contr
 
 The bundled skills (`modulator-spec`, `modulator-build`, `modulator-review`) are instruction workflows that live in the DSH skill catalog. See [Skills](#skills) for how they interact with roles.
 
+## Upstream feature parity
+
+This table tracks the capability set from the author's initial `v0.1.0` release (the `d31263d` snapshot this fork started from) against the DSH integration after the `e3829ac` sync.
+
+**17 of 21** initial capability areas are available for DSH today: 14 ported into `plugin/`, 1 adapted to DSH limits, 1 provided natively by DSH, and 1 rebuilt as the DSH benchmark harness. Four are not converted.
+
+| # | Initial upstream capability | DSH status | Implementation / caveat |
+| --- | --- | --- | --- |
+| 1 | Declarative profile engine and schema safety (rule primitives, SHA-256 pin, no arbitrary code or regex) | Ported | Vendored `src/` engine runs per agent through `plugin/lib/adapter.js`; profiles validate against `schema/profile.schema.json`. |
+| 2 | Bundled `deepseek-official-v2` profile | Ported | Ships unchanged in `profiles/`; DSH `deepseek-official` and `deepseek-account` routes map to the profile's `deepseek` provider at match time. |
+| 3 | Bundled `deepseek-isoquant-v2` profile | Ported | Ships unchanged in `profiles/`; matches DSH selections under the `isoquant` provider. |
+| 4 | External profiles (local path / HTTPS, SHA-256 pin, offline cache) | Ported | `profileSource`, `profileSha256`, and `offline` config plus `/modulator load`; cache lives under `<DSH_HOME>/modulator-cache`. |
+| 5 | Ambient habit guards (edit anchor, missing path, shell patching, serial lookups, parallelize, partial write) | Ported | Engine runs in `tools/pre-execute` and `tools/post-execute`; notes are appended only when non-empty and hard blocks use `{ kind: 'deny' }`. |
+| 6 | Pre-commit hygiene, green checkpoint, stuck-repair pivot, cold-diff audit | Ported | Engine rules and completion gates. Stuck-repair and cold-diff are not enabled by the bundled profiles; external profiles can use them. |
+| 7 | Overlapping multi-hunk edit merge | Not converted | Requires rewriting pending `edit` arguments, which DSH forbids; the anchor/excerpt part of `edit_ergonomics` still runs. |
+| 8 | Read widening (`runtime_plumbing`) | Ported, adapted | Emits a post-result note instead of widening the pending `read` call; engine primitive not used by the bundled profiles. |
+| 9 | Turn-0 rule prompts and Turn-1 environment facts | Ported | Static `systemPrompt.section` (`modulator:rules`) and one-shot `systemPrompt.context` (`modulator:env-facts`). |
+| 10 | Thinking-level cap and discovery tool activation | DSH-native | Left to the DSH agent preset (reasoning effort and base tools); the plugin does not set thinking or toggle `grep`/`find`/`ls`. |
+| 11 | Spec, build, and review skills | Ported | Three skills registered with `ctx.skills.register`; Pi `/skill:` wording is rewritten to DSH syntax in memory. |
+| 12 | Build contract (matrix, Done-Done gates, `modulator_artifact`, `modulator_complete_build`) | Ported | Pre-edit gate blocks production edits; refusals are normal failed tool results and acceptance calls `concludeTurn()`. |
+| 13 | Review contract (env facts, inspection/verdict gates, `modulator_complete_review`) | Ported | Review env facts, inspection/parallel nudges, and verdict gates run in the `review` role. |
+| 14 | Settle nudge (`agent_before_settle`) | Ported | `agent/turn-stopping` calls the engine and delivers the nudge via `agent.steer()`. |
+| 15 | `/modulator` command set | Ported | `status`, `load`, `spec`, `build`, `review`, `ambient`, and `off` via `ctx.commands.register`. |
+| 16 | Pi CLI flags and environment variables | Ported | Mechanism changed: `Config` fields (`profileSource`, `profileSha256`, `role`, `shadow`, `offline`, `specPath`) and per-session `/modulator` arguments replace Pi flags and env vars. |
+| 17 | Shadow mode and telemetry | Ported | `shadow` config records would-have-fired events; per-agent in-memory counters are shown by `/modulator status`. |
+| 18 | Baseline-versus-profiled A/B comparison runner | Rebuilt for DSH | `bench/ab-dsh.mjs` runs isolated-worktree baseline/profiled arms, review-repair, graders, and cost/metrics capture; `bench/report.mjs` writes `summary.json` and `summary.md`. |
+| 19 | Offline HTML report and proof-bundle generator | Not converted | The DSH harness currently produces JSON/Markdown summaries, not `report.html` or a `proof-bundle.zip`. |
+| 20 | PostgreSQL 17 demonstration and replay tools | Not converted | `examples/pg17-sysver/` and its grader remain upstream Pi reference artifacts. |
+| 21 | Quick Pi demo and smoke test | Not converted | `demo/`, `scripts/`, and root `npm run` scripts are Pi-only references; DSH adapter and rule behavior is tested with `plugin/test/`. |
+
+Counts treat related sub-features as one capability area. The v2 engine, rule packs, CLI, and reference adapters added in the `e3829ac` sync (including the `modulator-rule` skill) are vendored reference material, not part of this initial-feature count.
+
 ## Install
 
 The bundle targets DSH's host bundle API (a package with `dsh.bundle.patch`). It is not published to npm; install it from a checkout of this repository.
@@ -73,6 +105,7 @@ Because a local directory install links the checkout, a profile recomposition pi
 | `shadow` | boolean | `false` | Record would-have-fired telemetry without injecting prompt sections, context, notes, denies, or steering. Contract tools remain registered so the session can still exercise them. |
 | `role` | string | `ambient` | Initial role for new agents: `ambient`, `build`, `review`, or `off`. Change an existing agent's role with `/modulator`. |
 | `offline` | boolean | `false` | For remote `https://` profiles, use only the local verified cache and do not fetch. |
+| `specPath` | string or null | `null` | Optional `spec.md` file loaded into each active agent; relative paths resolve from the agent's working directory. `/modulator spec` overrides it for that agent, and a configured spec that fails to load fails closed. |
 
 Unknown keys and invalid values fail config validation at activation. Invalid profile JSON, schema errors, unknown bundled ids, and SHA-256 mismatches fail closed: the affected agent gets no engine, prompt section, context, contract tools, denies, or notes until a valid profile is loaded. `/modulator status` reports the profile error.
 
@@ -199,7 +232,7 @@ Telemetry is in memory per agent (`denies`, `notesInjected`, `turnsStarted`, `ac
 
 ## Limitations
 
-- **Not verified in a live DSH installation.** Adapter and rule tests run against a minimal fake DSH context (`plugin/test/fake-dsh.mjs`), and the contract tools' parameter and output schemas were checked against the DSH checkout's JSON Schema validators. The bundle was not installed into a live DSH profile or visually previewed during development; verify the Plugin Manager entry and run `/modulator status` after installing.
+- **Not visually previewed in the DSH Plugin Manager.** Adapter and rule tests run against a minimal fake DSH context (`plugin/test/fake-dsh.mjs`), the contract tools' schemas were checked against the DSH checkout's JSON Schema validators, and the benchmark harness runs the bundle in headless DSH sessions. The Plugin Manager entry and detail page were not visually previewed during development; verify after installing.
 - **Argument rewriting is unavailable.** Rules that require rewriting the pending tool call are dropped or converted to notes, as described under [Rule compatibility](#rule-compatibility).
 - **Thinking level and base tools are not controlled here.** Use a DSH agent preset to choose reasoning effort (for example `max`) and the base file tools (`read`, `edit`, `write`, `apply_patch`, `bash`, `glob`, `grep`) that build and review agents should have. The plugin only adds its contract tools on top of that preset.
 - **Skills are instructions, not role switches.** Invoke `/modulator build` or `/modulator review` for the contract tools and gates, and the matching skill for the workflow instructions.
@@ -212,15 +245,21 @@ Telemetry is in memory per agent (`denies`, `notesInjected`, `turnsStarted`, `ac
 Run these from the repository root. They require Node.js 22.19.0 or newer (the root `engines` field):
 
 ```sh
-# Adapter, config, and per-rule tests (30 tests)
+# Adapter, config, and per-rule tests (32 tests)
 node --test plugin/test/*.test.mjs
 
-# Vendored engine tests (34 tests)
+# Vendored engine tests (208 tests)
 node --test test/engine-ambient.test.mjs test/engine-build-review.test.mjs \
-  test/profile-loader.test.mjs test/spec-parser.test.mjs
+  test/profile-loader.test.mjs test/spec-parser.test.mjs \
+  test/hygiene-syntax.test.mjs test/contracts.test.mjs \
+  test/core-engine.test.mjs test/detectors-transforms.test.mjs \
+  test/packs.test.mjs test/replay-eval.test.mjs
+
+# DSH benchmark harness tests (10 tests)
+node --test bench/test/*.test.mjs
 ```
 
-At the time of writing, all 30 adapter/config/rule tests and all 34 engine tests pass. The plugin tests use a fake DSH context in [`plugin/test/fake-dsh.mjs`](plugin/test/fake-dsh.mjs) and cover model-route mapping, per-agent isolation, attach-to-existing-agent lifecycle, command behavior, config validation, shadow mode, plugin unload cleanup, skill registration, DSH tool normalization, DSH error-wording adaptation, and each adapted runtime rule.
+At the time of writing, all 32 adapter/config/rule tests, 208 engine tests, and 10 benchmark tests pass. The plugin tests use a fake DSH context in [`plugin/test/fake-dsh.mjs`](plugin/test/fake-dsh.mjs) and cover model-route mapping, per-agent isolation, attach-to-existing-agent lifecycle, command behavior, config validation, shadow mode, plugin unload cleanup, skill registration, DSH tool normalization, DSH error-wording adaptation, and each adapted runtime rule.
 
 Do not use the root `npm test` as a DSH check: it also runs `test/pi-integration.test.mjs`, `test/ab.test.mjs`, and `test/visualize-ab.test.mjs`, which exercise the upstream Pi package and scripts. `pi-integration` needs a global Pi install and can fail without one; that is not a DSH regression.
 
@@ -231,15 +270,17 @@ The author's Spec Gym 2 benchmark design, published results, and a four-arm
 [`docs/workhorses-benchmark-replication.md`](docs/workhorses-benchmark-replication.md).
 The execution plan for the three shortlisted Neuralwatt models is in
 [`docs/workhorses-benchmark-plan.md`](docs/workhorses-benchmark-plan.md).
+The DSH headless harness is in [`bench/`](bench/README.md): `bench/ab-dsh.mjs`
+runs paired baseline/profiled arms and `bench/report.mjs` aggregates results.
 
 ## Upstream sync
 
-This fork keeps upstream files read-only. Sync only the vendored paths, never merge or rebase `upstream/main` into this fork's `main`, and never push to upstream.
+This fork keeps upstream file content read-only and syncs only the vendored paths. Never take upstream's tree, use its default merge, or rebase `upstream/main` into this fork's `main`. After the vendor commit, record upstream ancestry with a tree-preserving `git merge -s ours upstream/main`. Never push to upstream.
 
-- **Upstream sync point:** `PathGuided/pi-modulator` @ `d31263d7a660e54ec23bf531061bad9edbed71a3` (2026-12-23). Update this line after every sync.
-- **Vendored paths:** `src/`, `profiles/`, `schema/`, `skills/`, and the engine-level tests (`test/engine-ambient.test.mjs`, `test/engine-build-review.test.mjs`, `test/profile-loader.test.mjs`, `test/spec-parser.test.mjs`).
+- **Upstream sync point:** `PathGuided/pi-modulator` @ `e3829ac6bdffe64480862f53c83e2e1397261a50` (2026-12-24). Update this line after every sync.
+- **Vendored paths:** `src/`, `profiles/`, `schema/`, `skills/`, and `packs/`, plus the engine-level tests (`test/engine-ambient.test.mjs`, `test/engine-build-review.test.mjs`, `test/profile-loader.test.mjs`, `test/spec-parser.test.mjs`, `test/hygiene-syntax.test.mjs`, `test/contracts.test.mjs`, `test/core-engine.test.mjs`, `test/detectors-transforms.test.mjs`, `test/packs.test.mjs`, `test/replay-eval.test.mjs`) and `test/fixtures/`. `test/pack-catalog.test.mjs`, `test/cli-adapters.test.mjs`, and `test/cli-distill.test.mjs` assert the upstream root manifest and stay upstream-only.
 - **Local patches to vendored paths:** none. DSH differences belong in `plugin/`: tool-name and argument normalization, DSH wording of templates and errors, model-selector mapping, and the capability filter.
-- **After a sync:** update the sync point above, run the engine tests, and commit the vendored update on its own. Check `plugin/` compatibility whenever the engine API or profile schema changes.
+- **After a sync:** update the sync point above, run the engine tests, and commit the vendored update on its own. Then record upstream ancestry with `git merge -s ours upstream/main` as a separate commit. Check `plugin/` compatibility whenever the engine API or profile schema changes.
 
 The full sync procedure, commands, and workflow rules are in [`AGENTS.md`](AGENTS.md). Pi-only tests and upstream package files remain upstream references; their failures are not DSH regressions.
 

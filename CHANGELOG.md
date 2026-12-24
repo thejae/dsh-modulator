@@ -46,6 +46,10 @@ continues to describe the upstream Pi package.
 - Upstream syncs now record the upstream tip with a tree-preserving merge
   (`git merge -s ours upstream/main`) so GitHub no longer reports the fork as
   commits behind, while file content still comes only from the vendored paths.
+- README now includes an initial-upstream feature-parity table (17 of 21
+  capability areas available for DSH, with the four gaps listed), documents
+  `Config.specPath`, and reflects the `e3829ac` sync point and test/benchmark
+  layout.
 
 ### Upstream
 - Synced the vendored upstream paths (`src/`, `profiles/`, `schema/`, `skills/`,
