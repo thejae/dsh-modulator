@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-modulator",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "description": "Declarative workspace-discipline profiles for DSH agents: batching, edit and hygiene guards, build/review task contracts, and settle nudges.",
   "license": "GPL-3.0-only",

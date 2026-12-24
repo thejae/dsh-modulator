@@ -9,6 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The fork version is `plugin/package.json`'s `version`; the root `package.json`
 continues to describe the upstream Pi package.
 
+## [0.3.1] - 2026-12-24
+
+### Fixed
+- Vendored v1 `junior-protocol` now drops the markdown table header row above
+  the separator regardless of its column labels when validating a
+  Requirements-to-Test Matrix, and the missing-requirement certification error
+  names `verified_requirements`. This affects the DSH plugin's build/review
+  gates.
+
+### Upstream
+- Synced the vendored upstream paths (`src/`, `profiles/`, `schema/`,
+  `skills/`, and `packs/`) from `PathGuided/pi-modulator` `e3829ac` to
+  `1c3a497` (42 commits). The snapshot adds the experimental headless harness
+  and saved-session continuation, stack auto-detection and bounded shell/test
+  rules in rule packs, expected-command exit-status checks, review self-review
+  and unread-diff handling, Windows/PowerShell and pnpm/npm-exec adapter
+  fixes, and the shell-command helper. Upstream remains Apache-2.0; the
+  `LICENSE-APACHE` and `NOTICE` files are unchanged.
+- Engine tests extended with the pure `test/transforms.test.mjs` suite and
+  updated fixtures (228 engine tests pass). Upstream Pi/DSH/OpenCode adapter
+  and CLI-harness tests remain upstream-only reference coverage; the fork's
+  `plugin/` adapter still uses the v1 engine and required no changes.
+
 ## [0.3.0] - 2026-12-24
 
 ### Added
