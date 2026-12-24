@@ -2,7 +2,7 @@
 name: modulator-build
 description: Implement a feature or fix against a spec.md (or inline task) using parallel file discovery, a pre-edit Requirements-to-Test Matrix on medium/hard specs, native file edits, verification commands, and modulator_complete_build. Invoke via /skill:modulator-build.
 disable-model-invocation: true
-license: GPL-3.0-only
+license: Apache-2.0
 ---
 
 # Modulator Build

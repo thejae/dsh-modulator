@@ -56,8 +56,6 @@ export function matchesModel(profile, provider, modelId) {
     const idx = normModel.indexOf('/');
     normProvider = normModel.slice(0, idx);
     normModel = stripThinkingSuffix(normModel.slice(idx + 1));
-  } else if (normProvider && normModel.startsWith(`${normProvider}/`)) {
-    normModel = stripThinkingSuffix(normModel.slice(normProvider.length + 1));
   }
 
   if (!normProvider || !normModel) return false;
@@ -78,7 +76,9 @@ export function matchesModel(profile, provider, modelId) {
     }
   }
 
-  return targets.has(candidate);
+  // A namespace may itself equal the provider. Preserve the literal pair,
+  // then allow callers that supplied a fully qualified selector as modelId.
+  return targets.has(candidate) || (normModel.startsWith(`${normProvider}/`) && targets.has(normModel));
 }
 
 function normalizeExpectedSha256(expectedSha256) {

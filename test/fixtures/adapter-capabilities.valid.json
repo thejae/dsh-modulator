@@ -1,0 +1,56 @@
+{
+  "schema_version": "pathguided-modulator-adapter-capabilities/v2",
+  "adapter_id": "pi",
+  "adapter_version": "2.0.0",
+  "display_name": "Pi Coding Agent Adapter",
+  "capabilities": {
+    "tell": true,
+    "change_input": true,
+    "change_output": true,
+    "refuse_call": true,
+    "refuse_finish": true,
+    "isolated_review": true,
+    "cancel_observation": true
+  },
+  "storage": {
+    "artifact_dir_outside_checkout": true,
+    "local_records_default": true
+  },
+  "budgets": {
+    "start": {
+      "max_bytes": 8192,
+      "max_tokens": 2000,
+      "max_messages": 8,
+      "stable_prefix": true
+    },
+    "mid_session": {
+      "max_messages_per_turn": 2,
+      "max_bytes_per_turn": 4096,
+      "default_cooldown_turns": 5,
+      "append_at_turn_tail": true
+    },
+    "retries": {
+      "max_tool_refusals_per_session": 5,
+      "max_finish_refusals_per_session": 3,
+      "max_refusals_per_unresolved_state": 1,
+      "max_review_passes_per_session": 1,
+      "max_review_depth": 1
+    },
+    "parent_task_limits": {
+      "max_elapsed_ms": 2700000,
+      "max_spend_usd": 5.0,
+      "charge_reviews_and_retries": true
+    }
+  },
+  "conflict_resolution": {
+    "action_precedence": ["refuse", "change", "review", "tell"],
+    "combine_finish_refusals": true,
+    "finish_refusals_before_review": true,
+    "max_changes_per_target": 1,
+    "pack_precedence": ["team", "stack", "universal"],
+    "tie_breaker": "stable_rule_id",
+    "message_cap_exempts_refusal": true,
+    "message_cap_exempts_obligation_arming": true,
+    "fail_closed_on_missing_capability": true
+  }
+}

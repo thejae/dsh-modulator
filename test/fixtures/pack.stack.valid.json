@@ -1,0 +1,74 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-typescript",
+  "layer": "stack",
+  "version": "1.0.0",
+  "owner": "pathguided",
+  "digest": "sha256:5994515e4b9e6ef345297e2842d3342ef1865f93fecdc3d1e913bab643e7420f",
+  "description": "TypeScript on Node stack pack fixture overriding a universal rule and adding a typecheck obligation.",
+  "rules": [
+    {
+      "id": "batch-calls",
+      "pack": "stack",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "model": {
+          "exclude": [
+            "claude-opus-*",
+            "gpt-5*"
+          ]
+        },
+        "detector": "single_call_streak",
+        "params": {
+          "min": 5
+        }
+      },
+      "do": {
+        "tell": "Batch independent TypeScript file reads and checks into a single turn."
+      },
+      "expect": {
+        "detector": "batched_turn",
+        "within_turns": 3
+      },
+      "limit": {
+        "per_session": 2
+      },
+      "tags": [
+        "typescript",
+        "efficiency"
+      ]
+    },
+    {
+      "id": "ts-typecheck-after-edit",
+      "pack": "stack",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit",
+          "write"
+        ],
+        "path": [
+          "src/**/*.ts",
+          "test/**/*.ts"
+        ],
+        "detector": "edit_applied"
+      },
+      "do": {
+        "tell": "Run TypeScript typechecking before finishing."
+      },
+      "expect": {
+        "detector": "typecheck_passed",
+        "within_turns": 8
+      },
+      "if_ignored": {
+        "refuse": "Run tsc --noEmit and resolve all TypeScript errors before finishing."
+      },
+      "tags": [
+        "typescript",
+        "verification"
+      ]
+    }
+  ]
+}

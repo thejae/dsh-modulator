@@ -62,9 +62,9 @@ const STATUS_SET = new Set(['active', 'experimental', 'deprecated']);
 
 const RE_PROFILE_ID = /^[a-z0-9][a-z0-9._-]{1,63}$/;
 const RE_SEMVER = /^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$/;
-const RE_SELECTOR = /^[a-z0-9._-]+\/[a-zA-Z0-9._:-]+$/;
+const RE_SELECTOR = /^[a-z0-9._-]+\/[a-zA-Z0-9._:-]+(?:\/[a-zA-Z0-9._:-]+)*$/;
 const RE_PROVIDER = /^[a-z0-9._-]+$/;
-const RE_MODEL_ID = /^[a-zA-Z0-9._:-]+$/;
+const RE_MODEL_ID = /^[a-zA-Z0-9._:-]+(?:\/[a-zA-Z0-9._:-]+)*$/;
 const RE_RULE_ID = /^[a-z][a-z0-9_]{1,63}$/;
 const RE_TEMPLATE_KEY = /^[a-z][a-z0-9_]{0,63}$/;
 const RE_SECTION_ID = /^[a-z][a-z0-9_-]{1,63}$/;

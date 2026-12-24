@@ -1,0 +1,2368 @@
+#!/usr/bin/env node
+// Pure-ESM CLI for PathGuided Modulator (`modulator`, alias `pi-modulator`).
+// Subcommands:
+//   detectors  — List all trusted detectors with events, params schema, expect support, and facts.
+//   transforms — List all built-in transforms with targets and params schema.
+//   facts      — List all built-in `{fact}` template placeholders and descriptions.
+//   rule       — Scaffold, validate, and digest `.modulator/` rule packs (init|validate|digest).
+//   distill    — Local distillation workflow (mine|draft|trial|decide).
+//   explain    — Show active, overridden, disabled, and rejected rules with origins.
+//   trust      — Manage `.modulator/` repository pack SHA-256 approvals (approve|revoke|list|check).
+//   replay     — Replay an event trace, Pi JSONL transcript, or PG17 report through the v2 engine.
+//   scorecard  — Compute per-rule funnel & cost scorecard from local JSONL/JSON records.
+//   records    — Privacy data-flow disclosure, explicit retention pruning, and opt-in redacted export.
+
+import {
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
+import { basename, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+import { canonicalizeRepoPath, checkStoreFile, isPathInsideDir, writeFileAtomic } from '../packs/local-files.mjs';
+import { buildPiAdapterCapabilities } from '../adapters/pi/index.mjs';
+import { buildDshAdapterCapabilities, checkoutRoot } from '../adapters/dsh/index.mjs';
+import { buildOpenCodeAdapterCapabilities } from '../adapters/opencode/index.mjs';
+import {
+  SCHEMA_VERSIONS,
+  checkRuleCapabilities,
+  computePackDigest,
+  validateEvent,
+  validateRecord,
+  validateRule,
+  validateRulePack,
+} from '../contracts/index.mjs';
+import { createEngine } from '../core/index.mjs';
+import { createDefaultRegistry } from '../detectors/index.mjs';
+import {
+  SILENT_TRIAL_VERDICTS,
+  buildReviewDossier,
+  decideRuleLifecycle,
+  draftRule,
+  lintRuleGeneralizability,
+  mineTranscriptFiles,
+  renderReviewDossierMarkdown,
+  runSilentTrial,
+} from '../distill/index.mjs';
+import {
+  PAIRED_VERDICTS,
+  computeScorecard,
+  renderScorecardMarkdown,
+  renderScorecardText,
+} from '../eval/index.mjs';
+import {
+  DEFAULT_BUNDLED_PACKS_DIR,
+  MODULATOR_CONFIG_FILE,
+  MODULATOR_DIR_NAME,
+  MODULATOR_PACK_FILE,
+  assertPackNoPrivilegeExpansion,
+  createRecordStore,
+  createTrustStore,
+  defaultRecordsDir,
+  defaultStateDir,
+  discoverPacks,
+  enginePackOptions,
+  formatExplain,
+  loadPackFile,
+  loadRepoModulatorDir,
+  resolvePacks,
+} from '../packs/index.mjs';
+import {
+  importPg17Report,
+  importPiJsonl,
+  replayTrace,
+  verifyReplayDeterminism,
+} from '../replay/index.mjs';
+
+const HELP_TEXT = `modulator — PathGuided Modulator CLI (alias: pi-modulator)
+
+Usage:
+  modulator <command> [subcommand] [options]
+
+Commands:
+  detectors [options]
+      List every trusted detector in the default registry with supported events, params schema,
+      expectation support, and provided facts.
+      Options:
+        --json                 Emit structured JSON output
+
+  transforms [options]
+      List every built-in transformation with targets and params schema.
+      Options:
+        --json                 Emit structured JSON output
+
+  facts [options]
+      List every built-in {fact} template placeholder name, provider, and description.
+      Options:
+        --json                 Emit structured JSON output
+
+  rule <init|validate|digest> [options]
+      Scaffold, validate, and digest declarative .modulator/ team rule packs.
+      Subcommands:
+        init                   Scaffold .modulator/pack.json (with canonical SHA-256 digest)
+                               and .modulator/config.json if absent
+        validate <path>        Validate a pack against schema, trusted registry, adapter
+                               capabilities, privilege boundary, generalizability lint, and
+                               canonical SHA-256 digest
+        digest <path>          Compute canonical SHA-256 digest (use --write to stamp into file)
+      Options:
+        --adapter <pi|dsh|opencode> Target adapter capability profile for rule validate (default: pi)
+        --repo <path>          Repository path (default: cwd for init; optional context for validate)
+        --id <pack-id>         Pack ID slug for rule init
+        --force                Allow rule init to overwrite existing .modulator/pack.json
+        --write                Atomically stamp computed SHA-256 digest into pack JSON
+        --json                 Emit structured JSON output
+
+  distill <mine|draft|trial|decide> [options]
+      Local rule distillation workflow: mine recurring failures, draft a team rule + dossier,
+      run a Stage 1 zero-interference silent trial, and compute a keep/revise/drop decision.
+      Subcommands:
+        mine <transcripts...>  Cluster recurring failures and misses with bounded evidence turns
+        draft <transcripts...> Mine and draft a schema-valid team rule pack + Markdown dossier
+        trial                  Run Stage 1 zero-interference silent trial against recorded events
+        decide                 Compute structured keep / revise / drop / not_enough_runs verdict
+      Options:
+        --min-occurrences <n>  Minimum occurrences per mined cluster (default: 2)
+        --cluster <index|key>  Target cluster index (0-based), cluster_id, error_signature, or detector
+        --pack-id <id>         Override drafted team pack ID slug
+        --repo <path>          Repository path for pack context / active pack discovery
+        --pack-out <path>      Write validated drafted team pack JSON atomically to path
+        --dossier-out <path>   Write plain-English Markdown review dossier to path
+        --model-runner <path>  Optional ESM module exporting a model callback for drafting
+        --rule <pack.json>     Candidate rule pack (or rule JSON) path for distill trial
+        --rule-id <id>         Rule ID to select when --rule pack contains multiple rules
+        --events <path>        v2 events JSON/JSONL, Pi JSONL, or PG17 report for distill trial
+        --labels <json>        Per-record false-positive boolean map ({ "<record_id>": true|false })
+        --records-out <path>   Write silent observer InterventionRecords JSONL for checkpoint screening
+        --events-out <path>    Write normalized v2 ModulatorEvents JSONL for checkpoint screening
+        --run <label|index>    Select a specific run from a multi-run PG17 report (distill trial)
+        --silent <json>        Silent trial JSON report for distill decide (required)
+        --screen <json>        Optional Stage 2 checkpoint screen JSON report for distill decide
+        --paired <json>        Stage 3 paired full-run JSON report (requires --screen)
+        --out <path>           Write JSON report to local file (distill mine / distill trial)
+        --stack <a,b>          Comma-separated stack packs for distill trial (repeatable)
+        --pack <path>          Explicit extra rule pack JSON path for distill trial (repeatable)
+        --no-universal         Exclude bundled universal pack during distill trial
+        --packs-dir <path>     Override bundled packs directory
+        --trust-store <path>   Override trust store file path
+        --state-dir <path>     Override out-of-repo state directory
+        --json                 Emit structured JSON output
+
+  explain [options]
+      Show resolved active, overridden, disabled, and rejected rules with pack origins.
+      Options:
+        --adapter <pi|dsh|opencode> Target adapter capability profile (default: pi)
+        --repo <path>          Repository path (default: cwd for Pi, Git root for headless adapters)
+        --model <id>           Filter by model after headless adapter activation checks
+        --stack <a,b>          Comma-separated stack packs (repeatable)
+        --pack <path>          Explicit extra rule pack JSON path (repeatable)
+        --no-universal         Exclude bundled universal pack
+        --packs-dir <path>     Override bundled packs directory
+        --full-digest          Show full SHA-256 digests
+        --trust-store <path>   Override trust store file path
+        --state-dir <path>     Override out-of-repo state directory
+        --json                 Emit structured JSON output
+
+  trust <approve|revoke|list|check> [options]
+      Manage repository .modulator/ pack SHA-256 approvals (fail-closed by default).
+      Subcommands:
+        approve [pack-id|path] Approve discovered .modulator/ pack(s) for --repo
+        revoke <pack-id>       Revoke approval for a pack in --repo (or --all)
+        list                   List stored approvals (filter with --repo, --include-revoked)
+        check                  Verify .modulator/ team packs in --repo (exit 1 if unapproved)
+      Options:
+        --repo <path>          Repository path (default: cwd)
+        --pack-id <id>         Target pack ID
+        --pack <path>          Explicit pack JSON file path
+        --reason <text>        Reason for revocation
+        --approved-by <name>   Approver identity (default: cli)
+        --include-revoked      Include revoked entries in list
+        --all                  Revoke all approved packs for --repo
+        --trust-store <path>   Override trust store file path
+        --state-dir <path>     Override out-of-repo state directory
+        --json                 Emit structured JSON output
+
+  replay <input-path> [options]
+      Deterministically replay a v2 event trace, Pi JSONL transcript, or PG17 HTML/JSON report
+      through the real v2 decision engine.
+      Options:
+        --repo <path>          Repository path for pack discovery (optional)
+        --stack <a,b>          Comma-separated stack packs (repeatable)
+        --pack <path>          Explicit rule pack JSON path (repeatable)
+        --no-universal         Exclude bundled universal pack
+        --packs-dir <path>     Override bundled packs directory
+        --run <label|index>    Select a specific run from a multi-run PG17 report
+        --verify-determinism   Run replay twice and assert byte-for-byte digest identity
+        --scorecard            Include per-rule scorecard in output
+        --out <path>           Write replayed InterventionRecords JSONL to local file
+        --trust-store <path>   Override trust store file path
+        --state-dir <path>     Override out-of-repo state directory
+        --json                 Emit structured JSON output
+
+  scorecard [records-path] [options]
+      Compute per-rule funnel, response, byte, and cost scorecard from InterventionRecords.
+      Reads a JSONL file, JSON file, directory of session JSONL files, or local record store.
+      Options:
+        --records-dir <path>   Read from local records directory when no path is given
+        --state-dir <path>     Override out-of-repo state directory
+        --markdown             Render Markdown tables
+        --show-zero-suppressions Include zero-count suppression rows
+        --json                 Emit structured JSON output
+
+  records <data-flow|prune|export> [options]
+      Inspect local storage vs provider inference boundaries, prune records, or export with opt-in.
+      Prune and export operate on the whole records directory across repositories.
+      --repo checks the storage location only. Use --session to narrow an export.
+      Subcommands:
+        data-flow              Show local storage vs model-provider inference boundary disclosure
+        prune                  Explicitly prune stored records (--max-age-days and/or --max-records)
+        export                 Explicitly opt-in export (--opt-in required) with secret redaction
+      Options:
+        --repo <path>          Repository path (default: cwd)
+        --state-dir <path>     Override out-of-repo state directory
+        --records-dir <path>   Override MODULATOR_RECORDS_DIR / PI_MODULATOR_RECORDS_DIR or default
+        --local-only           Report local-only mode in data-flow
+        --provider <name>      Configured model provider name for data-flow
+        --model <id>           Configured model ID for data-flow
+        --mode <active|silent|off> Run mode for data-flow (default: active)
+        --max-age-days <n>     Prune records older than N days
+        --max-records <n>      Retain at most N newest records
+        --opt-in               Required explicit opt-in flag for records export
+        --out <path>           Local output file path for records export
+        --session <id>         Filter export to a single session ID
+        --format <jsonl|json>  Export format (default: jsonl)
+        --no-redact            Disable secret redaction on export (still local-only)
+        --keep-file-excerpts   Keep file/rewrite excerpts on redacted export
+        --json                 Emit structured JSON output
+`;
+
+const BOOLEAN_FLAGS = new Set([
+  'help', 'json', 'no-universal', 'full-digest', 'include-revoked', 'all', 'verify-determinism',
+  'scorecard', 'markdown', 'show-zero-suppressions', 'local-only', 'opt-in', 'no-redact', 'keep-file-excerpts',
+  'force', 'write',
+]);
+
+const ADAPTER_CAPABILITY_BUILDERS = Object.freeze({
+  pi: buildPiAdapterCapabilities,
+  dsh: buildDshAdapterCapabilities,
+  opencode: buildOpenCodeAdapterCapabilities,
+});
+const SUPPORTED_ADAPTERS = Object.freeze(Object.keys(ADAPTER_CAPABILITY_BUILDERS));
+
+function resolveAdapterCapabilities(adapterName = 'pi') {
+  const capabilities = ADAPTER_CAPABILITY_BUILDERS[adapterName]();
+  return {
+    id: adapterName,
+    adapter_id: capabilities.adapter_id,
+    display_name: capabilities.display_name,
+    capabilities,
+  };
+}
+
+function formatAdapterSummaryLines(adapter) {
+  const capEntries = Object.entries(adapter.capabilities.capabilities);
+  const supported = capEntries.filter(([, enabled]) => enabled === true).map(([name]) => name);
+  const unsupported = capEntries.filter(([, enabled]) => enabled !== true).map(([name]) => name);
+  return [
+    `Adapter: ${adapter.id} (${adapter.display_name})`,
+    `Capabilities: supported=[${supported.join(', ') || 'none'}] unsupported=[${unsupported.join(', ') || 'none'}]`,
+  ];
+}
+
+// A typo in a filter must never broaden approval, export or deletion.
+const packFlags = ['stack', 'pack', 'no-universal', 'packs-dir', 'trust-store'];
+const recordFlags = ['records-dir', 'local-only', 'provider', 'model', 'mode'];
+const commands = {
+  detectors: [1],
+  transforms: [1],
+  facts: [1],
+  explain: [1, ...packFlags, 'full-digest', 'model', 'adapter'],
+  replay: [2, ...packFlags, 'run', 'verify-determinism', 'scorecard', 'out'],
+  scorecard: [2, 'records-dir', 'markdown', 'show-zero-suppressions'],
+  'trust approve': [3, 'trust-store', 'pack', 'pack-id', 'approved-by'],
+  'trust check': [3, 'trust-store', 'pack', 'pack-id'],
+  'trust revoke': [3, 'trust-store', 'pack-id', 'reason', 'approved-by', 'all'],
+  'trust list': [2, 'trust-store', 'include-revoked'],
+  'records data-flow': [2, ...recordFlags, 'opt-in'],
+  'records prune': [2, 'records-dir', 'max-age-days', 'max-records'],
+  'records export': [2, ...recordFlags, 'opt-in', 'out', 'session', 'format', 'no-redact', 'keep-file-excerpts'],
+  'rule init': [2, 'id', 'force'],
+  'rule validate': [3, 'adapter'],
+  'rule digest': [3, 'write'],
+  'distill mine': [Infinity, 'min-occurrences', 'out'],
+  'distill draft': [Infinity, 'cluster', 'pack-id', 'pack-out', 'dossier-out', 'model-runner', 'min-occurrences'],
+  'distill trial': [2, 'rule', 'rule-id', 'events', 'labels', 'out', 'records-out', 'events-out', 'run', ...packFlags],
+  'distill decide': [2, 'silent', 'screen', 'paired'],
+};
+const commonFlags = ['help', 'json', 'repo', 'state-dir'];
+const options = Object.fromEntries([...commonFlags, ...Object.values(commands).flatMap(([, ...names]) => names)]
+  .map(name => [name, {
+    type: BOOLEAN_FLAGS.has(name) ? 'boolean' : 'string',
+    multiple: name === 'stack' || name === 'pack',
+    ...(name === 'help' ? { short: 'h' } : {}),
+  }]));
+
+function parseCliArgs(argv) {
+  const { positionals, values: flags, tokens } = parseArgs({ args: argv, options, allowPositionals: true, tokens: true });
+  const seenFlags = new Set();
+  const [command, sub, target] = positionals;
+  const key = ['trust', 'records', 'rule', 'distill'].includes(command) ? `${command} ${sub}` : command;
+  if (flags.help || !Object.hasOwn(commands, key)) return { positionals, flags, seenFlags };
+
+  const [count, ...allowed] = commands[key];
+  if (positionals.length > count) throw new Error(`Unexpected argument for ${key}: ${positionals[count]}`);
+  for (const { kind, name, value } of tokens) {
+    if (kind !== 'option') continue;
+    if (!commonFlags.includes(name) && !allowed.includes(name)) throw new Error(`Invalid option for ${key}: --${name}`);
+    if (!options[name].multiple && seenFlags.has(name)) throw new Error(`Duplicate option --${name}`);
+    if (typeof value === 'string' && !value.trim()) throw new Error(`Flag --${name} requires a non-empty value`);
+    seenFlags.add(name);
+  }
+
+  if (command === 'trust' && [target, flags.pack, flags['pack-id'], flags.all].filter(Boolean).length > 1) {
+    throw new Error('Choose one trust target by ID, path or --all');
+  }
+  if (command === 'trust' && target !== undefined && !target.trim()) throw new Error('Empty trust target');
+  if (flags.format && !['json', 'jsonl'].includes(flags.format)) throw new Error('Expected --format json or jsonl');
+  if (flags.mode && !['active', 'silent', 'off'].includes(flags.mode)) throw new Error('Invalid --mode');
+  if (flags.adapter !== undefined && !Object.hasOwn(ADAPTER_CAPABILITY_BUILDERS, flags.adapter)) {
+    throw new Error(
+      `Unknown --adapter "${flags.adapter}". Expected one of: ${SUPPORTED_ADAPTERS.join(', ')}`,
+    );
+  }
+  return { positionals, flags, seenFlags };
+}
+
+function parseStacks(rawStacks) {
+  const list = [];
+  const items = Array.isArray(rawStacks) ? rawStacks : rawStacks ? [rawStacks] : [];
+  for (const item of items) {
+    for (const part of String(item).split(',')) {
+      const trimmed = part.trim();
+      if (trimmed) list.push(trimmed);
+    }
+  }
+  return [...new Set(list)];
+}
+
+function resolveStateDir(flags) {
+  if (typeof flags['state-dir'] === 'string' && flags['state-dir'].trim()) {
+    return resolve(flags['state-dir'].trim());
+  }
+  if (typeof process.env.MODULATOR_STATE_DIR === 'string' && process.env.MODULATOR_STATE_DIR.trim()) {
+    return resolve(process.env.MODULATOR_STATE_DIR.trim());
+  }
+  if (typeof process.env.PI_MODULATOR_STATE_DIR === 'string' && process.env.PI_MODULATOR_STATE_DIR.trim()) {
+    return resolve(process.env.PI_MODULATOR_STATE_DIR.trim());
+  }
+  return defaultStateDir();
+}
+
+function resolveTrustStorePath(flags) {
+  if (typeof flags['trust-store'] === 'string' && flags['trust-store'].trim()) {
+    return resolve(flags['trust-store'].trim());
+  }
+  if (typeof process.env.MODULATOR_TRUST_STORE === 'string' && process.env.MODULATOR_TRUST_STORE.trim()) {
+    return resolve(process.env.MODULATOR_TRUST_STORE.trim());
+  }
+  if (typeof process.env.PI_MODULATOR_TRUST_STORE === 'string' && process.env.PI_MODULATOR_TRUST_STORE.trim()) {
+    return resolve(process.env.PI_MODULATOR_TRUST_STORE.trim());
+  }
+  return undefined;
+}
+
+function makeTrustStore(flags) {
+  const stateDir = resolveStateDir(flags);
+  const storePath = resolveTrustStorePath(flags);
+  return createTrustStore({ storePath, stateDir });
+}
+
+function resolveRecordsDir(flags, stateDir) {
+  const dir =
+    flags['records-dir'] ??
+    process.env.MODULATOR_RECORDS_DIR?.trim() ??
+    process.env.PI_MODULATOR_RECORDS_DIR?.trim();
+  return dir ? resolve(dir) : defaultRecordsDir(stateDir);
+}
+
+function makeRecordStore(flags, repoPath) {
+  const stateDir = resolveStateDir(flags);
+  const recordsDir = resolveRecordsDir(flags, stateDir);
+  return createRecordStore({
+    stateDir,
+    recordsDir,
+    repoPath,
+    localOnly: Boolean(flags['local-only']),
+    provider: typeof flags.provider === 'string' ? flags.provider : null,
+    model: typeof flags.model === 'string' ? flags.model : null,
+    mode: typeof flags.mode === 'string' ? flags.mode : 'active',
+  });
+}
+
+function cmdExplain(flags, io) {
+  const adapter = resolveAdapterCapabilities(flags.adapter);
+  const headless = adapter.id !== 'pi';
+  const repoPath = flags.repo ? resolve(flags.repo) : headless ? checkoutRoot(process.cwd()) : process.cwd();
+  const stacks = parseStacks(flags.stack);
+  const extraPackPaths = (flags.pack ?? []).map((p) => resolve(p));
+  const includeUniversal = flags['no-universal'] ? false : undefined;
+  const packsDir = flags['packs-dir'] ? resolve(flags['packs-dir']) : DEFAULT_BUNDLED_PACKS_DIR;
+  const model = typeof flags.model === 'string' && flags.model.trim() ? flags.model.trim() : null;
+
+  const registry = createDefaultRegistry();
+  const trustStore = makeTrustStore(flags);
+  const capabilities = adapter.capabilities;
+
+  const discovered = discoverPacks({
+    packsDir,
+    repoPath,
+    stacks,
+    includeUniversal,
+    extraPackPaths,
+    registry,
+    includeFailedTeamPacks: true,
+  });
+
+  const resolution = resolvePacks(discovered.packs, {
+    registry,
+    capabilities,
+    trustStore,
+    repoPath,
+    interactive: false,
+    disabledRules: discovered.config?.disabled_rules ?? [],
+    disabledRulesSource: discovered.config_path ? '.modulator/config.json' : 'config',
+    model,
+    // Both headless plugins check enabled rules at startup before the model is known.
+    checkCapabilitiesBeforeModel: headless,
+    repoBudgets: discovered.config?.budgets ?? null,
+  });
+
+  const combinedErrors = [...discovered.errors, ...resolution.errors.filter((e) => !discovered.errors.includes(e))];
+  const seenIssueKeys = new Set();
+  const combinedIssues = [];
+  for (const iss of [...(discovered.issues ?? []), ...(resolution.issues ?? [])]) {
+    const key = `${iss?.code ?? ''}\0${iss?.path ?? ''}\0${iss?.rule_id ?? ''}\0${iss?.message ?? ''}`;
+    if (seenIssueKeys.has(key)) continue;
+    seenIssueKeys.add(key);
+    combinedIssues.push(iss);
+  }
+  const ok = discovered.ok && resolution.ok;
+
+  if (flags.json) {
+    io.stdout(
+      `${JSON.stringify(
+        {
+          ok,
+          adapter: {
+            id: adapter.id,
+            adapter_id: adapter.adapter_id,
+            display_name: adapter.display_name,
+            capabilities: adapter.capabilities.capabilities,
+          },
+          repo_path: discovered.repo_path,
+          config_path: discovered.config_path,
+          explain: resolution.explainReport,
+          warnings: resolution.structuredWarnings,
+          errors: combinedErrors,
+          issues: combinedIssues,
+        },
+        null,
+        2,
+      )}\n`,
+    );
+  } else {
+    const report = resolution.explainReport;
+    const reasons = new Set(report.grouped.rejected.map(r => r.reason));
+    const formatted = formatExplain({
+      ...report, errors: report.errors.filter(error => !reasons.has(error)),
+    }, { fullDigest: Boolean(flags['full-digest']) });
+    const adapterLines = formatAdapterSummaryLines(adapter);
+    const capIssues = combinedIssues.filter(i => i.code === 'UNSUPPORTED_CAPABILITY');
+    if (capIssues.length) {
+      adapterLines.push(`Capability Rejections (UNSUPPORTED_CAPABILITY, ${capIssues.length}): see Rejected Rules`);
+    }
+    const firstNewline = formatted.indexOf('\n');
+    const withAdapter = firstNewline >= 0
+      ? `${formatted.slice(0, firstNewline + 1)}${adapterLines.join('\n')}\n${formatted.slice(firstNewline + 1)}`
+      : `${adapterLines.join('\n')}\n${formatted}`;
+    io.stdout(withAdapter);
+    if (discovered.errors.length > 0) {
+      io.stderr(`Discovery errors:\n- ${discovered.errors.join('\n- ')}\n`);
+    }
+  }
+
+  return ok ? 0 : 1;
+}
+
+function cmdTrust(positionals, flags, seenFlags, io) {
+  const sub = positionals[0];
+  if (!sub || !['approve', 'revoke', 'list', 'check'].includes(sub)) {
+    io.stderr('Usage: modulator trust <approve|revoke|list|check> [options]\n');
+    return 2;
+  }
+
+  const repoPath = resolve(flags.repo ?? process.cwd());
+  const trustStore = makeTrustStore(flags);
+  const registry = createDefaultRegistry();
+
+  if (sub === 'list') {
+    const filterRepo = seenFlags.has('repo') ? repoPath : undefined;
+    const entries = trustStore.list({
+      repoPath: filterRepo,
+      includeRevoked: Boolean(flags['include-revoked']),
+    });
+    if (flags.json) {
+      io.stdout(`${JSON.stringify({ store_path: trustStore.storePath, entries }, null, 2)}\n`);
+      return 0;
+    }
+    if (entries.length === 0) {
+      io.stdout(`No trust store entries (${trustStore.storePath}).\n`);
+      return 0;
+    }
+    io.stdout(`Trust Store (${trustStore.storePath}):\n`);
+    for (const e of entries) {
+      io.stdout(`  - [${e.status}] ${e.pack_id} @ ${e.repo_path} (${e.digest})\n`);
+    }
+    return 0;
+  }
+
+  if (sub === 'revoke') {
+    if (flags.all) {
+      const existing = trustStore.list({ repoPath, includeRevoked: false });
+      const results = existing.map((e) =>
+        trustStore.revoke({
+          repoPath,
+          packId: e.pack_id,
+          reason: flags.reason ?? 'Revoked by CLI',
+          revokedBy: flags['approved-by'] ?? 'cli',
+        }),
+      );
+      if (flags.json) {
+        io.stdout(`${JSON.stringify({ ok: true, revoked_count: results.filter((r) => r.revoked).length, results }, null, 2)}\n`);
+      } else {
+        io.stdout(`Revoked ${results.filter((r) => r.revoked).length} pack approval(s) for ${repoPath}.\n`);
+      }
+      return 0;
+    }
+
+    const packId = flags['pack-id'] ?? positionals[1];
+    if (!packId) {
+      io.stderr('Usage: modulator trust revoke <pack-id> [--repo <path>] [--reason <text>]\n');
+      return 2;
+    }
+    const res = trustStore.revoke({
+      repoPath,
+      packId,
+      reason: flags.reason ?? 'Revoked by CLI',
+      revokedBy: flags['approved-by'] ?? 'cli',
+    });
+    if (flags.json) {
+      io.stdout(`${JSON.stringify({ ok: res.revoked, ...res }, null, 2)}\n`);
+    } else if (res.revoked) {
+      io.stdout(`Revoked approval for pack "${packId}" in ${res.entry.repo_path} (${res.entry.digest}).\n`);
+    } else {
+      io.stderr(`No approval found for pack "${packId}" in ${repoPath}.\n`);
+    }
+    return res.revoked ? 0 : 1;
+  }
+
+  // Load candidate team packs for `approve` and `check`
+  const explicitPackPaths = (flags.pack ?? []).map((p) => resolve(p));
+  const targetArg = positionals[1] ?? null;
+  let candidates = [];
+  const loadErrors = [];
+
+  if (explicitPackPaths.length > 0) {
+    for (const p of explicitPackPaths) {
+      const loaded = loadPackFile(p, {
+        expectedLayer: 'team',
+        sourceKind: 'repo_team',
+        repoPath,
+        allowShorthandRules: p.endsWith('rules.json'),
+        registry,
+      });
+      if (loaded.ok && loaded.loaded) candidates.push(loaded.loaded);
+      else loadErrors.push(...loaded.errors);
+    }
+  } else if (targetArg && (targetArg.endsWith('.json') || existsSync(resolve(targetArg)))) {
+    const abs = resolve(targetArg);
+    const loaded = loadPackFile(abs, {
+      expectedLayer: 'team',
+      sourceKind: 'repo_team',
+      repoPath,
+      allowShorthandRules: abs.endsWith('rules.json'),
+      registry,
+    });
+    if (loaded.ok && loaded.loaded) candidates.push(loaded.loaded);
+    else loadErrors.push(...loaded.errors);
+  } else {
+    const repoMod = loadRepoModulatorDir(repoPath, {
+      registry,
+      includeFailedTeamPacks: true,
+    });
+    candidates = repoMod.packs;
+    loadErrors.push(...repoMod.errors);
+    const filterId = flags['pack-id'] ?? targetArg;
+    if (filterId) {
+      candidates = candidates.filter((c) => c.pack_id === filterId);
+      if (!candidates.length) loadErrors.push(`No team pack with ID "${filterId}" in ${repoPath}.`);
+    }
+  }
+
+  if (sub === 'approve') {
+    if (loadErrors.length > 0) {
+      if (flags.json) {
+        io.stdout(`${JSON.stringify({ ok: false, errors: loadErrors }, null, 2)}\n`);
+      } else {
+        io.stderr(`Refused to approve invalid team pack:\n- ${loadErrors.join('\n- ')}\n`);
+      }
+      return 1;
+    }
+    if (candidates.length === 0) {
+      const msg = `No .modulator/ team pack found in ${repoPath}.`;
+      if (flags.json) io.stdout(`${JSON.stringify({ ok: false, errors: [msg] }, null, 2)}\n`);
+      else io.stderr(`${msg}\n`);
+      return 1;
+    }
+    const approved = [];
+    for (const item of candidates) {
+      const res = trustStore.approve({
+        repoPath,
+        pack: item.pack,
+        sourcePath: item.source_path,
+        approvedBy: flags['approved-by'] ?? 'cli',
+      });
+      approved.push(res);
+    }
+    if (flags.json) {
+      io.stdout(`${JSON.stringify({ ok: true, store_path: trustStore.storePath, approved }, null, 2)}\n`);
+    } else {
+      for (const a of approved) {
+        const tag = a.renewed ? 'renewed' : 'approved';
+        io.stdout(
+          `${tag}: ${a.entry.pack_id} @ ${a.entry.repo_path} (${a.entry.digest})\n`,
+        );
+      }
+    }
+    return 0;
+  }
+
+  // sub === 'check'
+  const checks = candidates.map((item) =>
+    trustStore.check({
+      repoPath,
+      pack: item.pack,
+      sourcePath: item.source_path,
+      interactive: false,
+    }),
+  );
+  const allApproved = loadErrors.length === 0 && checks.every((c) => c.approved);
+  if (flags.json) {
+    io.stdout(
+      `${JSON.stringify(
+        {
+          ok: allApproved,
+          repo_path: repoPath,
+          store_path: trustStore.storePath,
+          checks: checks.map((c) => ({
+            pack_id: c.pack_id,
+            status: c.status,
+            approved: c.approved,
+            digest: c.digest,
+            previous_digest: c.previous_digest,
+            reason: c.reason ?? null,
+          })),
+          errors: loadErrors,
+        },
+        null,
+        2,
+      )}\n`,
+    );
+  } else {
+    if (checks.length === 0 && loadErrors.length === 0) {
+      io.stdout(`No .modulator/ team packs found in ${repoPath}.\n`);
+    }
+    for (const c of checks) {
+      io.stdout(`  - [${c.status}] ${c.pack_id} (${c.digest})${c.reason ? ` — ${c.reason}` : ''}\n`);
+    }
+    if (loadErrors.length > 0) {
+      io.stderr(`Pack load errors:\n- ${loadErrors.join('\n- ')}\n`);
+    }
+  }
+  return allApproved ? 0 : 1;
+}
+
+function selectPg17Runs(imported, flags) {
+  let selectedRuns = imported.runs;
+  if (flags.run !== undefined) {
+    const target = String(flags.run).trim();
+    selectedRuns = imported.runs.filter(
+      (r, idx) =>
+        String(idx) === target ||
+        r.session_id === target ||
+        r.arm === target ||
+        r.label === target ||
+        r.metadata?.arm === target ||
+        r.metadata?.label === target,
+    );
+    if (selectedRuns.length === 0) {
+      const available = imported.runs
+        .map((r, i) => `${i}:${r.label ?? r.arm ?? r.session_id}`)
+        .join(', ');
+      throw new Error(`No PG17 run matched --run "${target}". Available: ${available}`);
+    }
+  }
+  return {
+    sourceFormat: 'pg17-report',
+    runs: selectedRuns.map((r) => ({
+      label: r.label ?? r.session_id,
+      events: r.events,
+      warnings: r.warnings ?? [],
+      metadata: r.metadata ?? {},
+    })),
+  };
+}
+
+function loadReplayEventsFromFile(inputPath, flags) {
+  const absPath = resolve(inputPath);
+  const raw = readFileSync(absPath, 'utf8');
+  const trimmed = raw.trim();
+
+  // 1. HTML PG17 report
+  if (absPath.endsWith('.html') || trimmed.startsWith('<')) {
+    return selectPg17Runs(importPg17Report(raw), flags);
+  }
+
+  // 2. JSON array of v2 events, { events: [...] }, or raw PG17 JSON report
+  if (trimmed.startsWith('[') || (trimmed.startsWith('{') && !absPath.endsWith('.jsonl'))) {
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      parsed = null;
+    }
+    if (parsed !== null) {
+      if (Array.isArray(parsed)) {
+        return {
+          sourceFormat: 'v2-events-json',
+          runs: [{ label: absPath, events: parsed, warnings: [], metadata: {} }],
+        };
+      }
+      if (Array.isArray(parsed.events)) {
+        return {
+          sourceFormat: 'v2-events-json',
+          runs: [{ label: absPath, events: parsed.events, warnings: [], metadata: {} }],
+        };
+      }
+      if (Array.isArray(parsed.runs)) {
+        return selectPg17Runs(importPg17Report(parsed), flags);
+      }
+    }
+  }
+
+  // 3. JSONL: distinguish v2 ModulatorEvent JSONL vs Pi --mode json transcript JSONL
+  const nonEmptyLines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  if (nonEmptyLines.length > 0) {
+    let first = null;
+    try {
+      first = JSON.parse(nonEmptyLines[0]);
+    } catch {
+      first = null;
+    }
+    if (first && first.schema_version === SCHEMA_VERSIONS.EVENT) {
+      const events = nonEmptyLines.map((line, idx) => {
+        const ev = JSON.parse(line);
+        const check = validateEvent(ev);
+        if (!check.ok) {
+          throw new Error(`Invalid v2 event at line ${idx + 1}: ${check.errors.join('; ')}`);
+        }
+        return ev;
+      });
+      return {
+        sourceFormat: 'v2-events-jsonl',
+        runs: [{ label: absPath, events, warnings: [], metadata: {} }],
+      };
+    }
+  }
+
+  // Preserve incomplete Pi transcripts, but don't turn arbitrary text or
+  // records from another schema into a synthetic successful replay.
+  const hasPiEvent = nonEmptyLines.some(line => {
+    try {
+      const item = JSON.parse(line);
+      return item?.type === 'message_end' && typeof item.message?.role === 'string';
+    } catch {
+      return false;
+    }
+  });
+  if (!hasPiEvent) throw new Error('Unrecognized replay input. Expected v2 events, Pi JSONL or a PG17 report.');
+  const imported = importPiJsonl(raw);
+  return {
+    sourceFormat: 'pi-events-jsonl',
+    runs: [
+      {
+        label: imported.session_id,
+        events: imported.events,
+        warnings: imported.warnings ?? [],
+        metadata: imported.metadata ?? {},
+      },
+    ],
+  };
+}
+
+function cmdReplay(positionals, flags, seenFlags, io) {
+  const inputPath = positionals[0];
+  if (!inputPath) {
+    io.stderr('Usage: modulator replay <input-path> [options]\n');
+    return 2;
+  }
+
+  const repoPath = seenFlags.has('repo') ? resolve(flags.repo) : null;
+  const stacks = parseStacks(flags.stack);
+  const extraPackPaths = (flags.pack ?? []).map((p) => resolve(p));
+  const includeUniversal = flags['no-universal'] ? false : undefined;
+  const packsDir = flags['packs-dir'] ? resolve(flags['packs-dir']) : DEFAULT_BUNDLED_PACKS_DIR;
+
+  const registry = createDefaultRegistry();
+  const trustStore = makeTrustStore(flags);
+  const capabilities = buildPiAdapterCapabilities();
+
+  const discovered = discoverPacks({
+    packsDir,
+    repoPath,
+    stacks,
+    includeUniversal,
+    extraPackPaths,
+    registry,
+    includeFailedTeamPacks: true,
+  });
+  const resolution = resolvePacks(discovered.packs, {
+    registry,
+    capabilities,
+    trustStore,
+    repoPath,
+    interactive: false,
+    disabledRules: discovered.config?.disabled_rules ?? [],
+    repoBudgets: discovered.config?.budgets ?? null,
+  });
+
+  if (!discovered.ok || !resolution.ok) {
+    const errors = [...new Set([...discovered.errors, ...resolution.errors])];
+    if (flags.json) {
+      io.stdout(`${JSON.stringify({ ok: false, errors, warnings: resolution.warnings }, null, 2)}\n`);
+    } else {
+      io.stderr(`Pack resolution failed:\n- ${errors.join('\n- ')}\n`);
+    }
+    return 1;
+  }
+
+  const effectiveCaps = {
+    ...capabilities,
+    budgets: resolution.effectiveBudgets.effective,
+  };
+  const packOptions = enginePackOptions(discovered, resolution);
+
+  const loadedInput = loadReplayEventsFromFile(inputPath, flags);
+  if (!loadedInput.runs.length || loadedInput.runs.some(run => !run.events.length)) {
+    throw new Error('Replay requires at least one event per run.');
+  }
+  if (flags.run !== undefined && loadedInput.sourceFormat !== 'pg17-report') {
+    throw new Error('--run requires a PG17 report.');
+  }
+  const runResults = [];
+  const allRecords = [];
+
+  for (const run of loadedInput.runs) {
+    const makeFreshEngine = () =>
+      createEngine({
+        ...packOptions,
+        registry,
+        capabilities: effectiveCaps,
+        mode: 'replay',
+      });
+
+    let replayResult;
+    let deterministic = null;
+    if (flags['verify-determinism']) {
+      const det = verifyReplayDeterminism({
+        events: run.events,
+        createEngine: makeFreshEngine,
+        runs: 2,
+      });
+      deterministic = det.deterministic;
+      replayResult = det.result ?? det.baseline;
+      if (!det.deterministic) {
+        throw new Error(`Replay determinism check failed for ${run.label}: digests ${det.digests.join(' vs ')}`);
+      }
+    } else {
+      replayResult = replayTrace({
+        events: run.events,
+        engine: makeFreshEngine(),
+      });
+    }
+
+    allRecords.push(...replayResult.records);
+    runResults.push({
+      label: run.label,
+      event_count: replayResult.event_count,
+      session_ids: replayResult.session_ids,
+      decisions_count: replayResult.decisions.length,
+      selected_actions_count: replayResult.records.filter((r) => r.decision?.status === 'selected').length,
+      records_count: replayResult.records.length,
+      digest: replayResult.digest,
+      deterministic,
+      trace: replayResult.trace,
+      import_warnings: run.warnings,
+    });
+  }
+
+  const scorecard = flags.scorecard ? computeScorecard(allRecords) : null;
+
+  if (typeof flags.out === 'string' && flags.out.trim()) {
+    const outPath = resolve(flags.out.trim());
+    checkStoreFile(outPath);
+    if (canonicalizeRepoPath(outPath) === canonicalizeRepoPath(inputPath) ||
+        isPathInsideDir(outPath, resolveRecordsDir(flags, resolveStateDir(flags)))) {
+      throw new Error('Choose a replay destination separate from the input and the live record store.');
+    }
+    const body = allRecords.map((r) => JSON.stringify(r)).join('\n') + (allRecords.length ? '\n' : '');
+    writeFileAtomic(outPath, body);
+  }
+
+  if (flags.json) {
+    io.stdout(
+      `${JSON.stringify(
+        {
+          ok: true,
+          source_format: loadedInput.sourceFormat,
+          warnings: resolution.warnings,
+          runs: runResults,
+          records_count: allRecords.length,
+          ...(scorecard ? { scorecard } : {}),
+        },
+        null,
+        2,
+      )}\n`,
+    );
+  } else {
+    io.stdout(`Modulator Replay (${loadedInput.sourceFormat})\n`);
+    for (const r of runResults) {
+      const detStr = r.deterministic === true ? ' [deterministic]' : '';
+      const incStr = r.trace.incomplete ? ` [incomplete: ${r.trace.incomplete_reasons.join(', ')}]` : '';
+      io.stdout(
+        `  - ${r.label}: ${r.event_count} events, ${r.selected_actions_count} proposed actions, ${r.records_count} records, digest=${r.digest.slice(0, 19)}...${detStr}${incStr}\n`,
+      );
+    }
+    if (resolution.warnings.length > 0) {
+      io.stdout(`Warnings:\n${resolution.warnings.map((w) => `  ! ${w}`).join('\n')}\n`);
+    }
+    if (scorecard) {
+      io.stdout('\n');
+      io.stdout(renderScorecardText(scorecard));
+    }
+  }
+
+  return 0;
+}
+
+function readRecordsFromPath(targetPath) {
+  const abs = resolve(targetPath);
+  const st = statSync(abs);
+
+  if (st.isDirectory()) {
+    const files = readdirSync(abs)
+      .filter((f) => f.endsWith('.jsonl'))
+      .sort()
+      .map((f) => join(abs, f));
+    const records = [];
+    for (const file of files) {
+      records.push(...readRecordsFromPath(file));
+    }
+    return records;
+  }
+
+  const raw = readFileSync(abs, 'utf8').trim();
+  if (!raw) return [];
+
+  if (abs.endsWith('.json') && !abs.endsWith('.jsonl')) {
+    const parsed = JSON.parse(raw);
+    const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.records) ? parsed.records : null;
+    if (!arr) throw new Error(`${abs}: expected JSON array or { records: [...] }`);
+    return arr;
+  }
+
+  const records = [];
+  for (const [idx, line] of raw.split(/\r?\n/).entries()) {
+    if (!line.trim()) continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch (err) {
+      throw new Error(`Invalid JSON at ${abs}:${idx + 1}: ${err.message}`);
+    }
+    const check = validateRecord(parsed);
+    if (!check.ok) {
+      throw new Error(`Invalid record at ${abs}:${idx + 1}: ${check.errors.join('; ')}`);
+    }
+    records.push(parsed);
+  }
+  return records;
+}
+
+function cmdScorecard(positionals, flags, io) {
+  let records;
+  if (positionals[0]) {
+    records = readRecordsFromPath(positionals[0]);
+  } else {
+    const repoPath = resolve(flags.repo ?? process.cwd());
+    const store = makeRecordStore(flags, repoPath);
+    records = store.readAll();
+  }
+
+  const scorecard = computeScorecard(records);
+  const showZeroSuppressions = Boolean(flags['show-zero-suppressions']);
+
+  if (flags.json) {
+    io.stdout(`${JSON.stringify(scorecard, null, 2)}\n`);
+  } else if (flags.markdown) {
+    io.stdout(renderScorecardMarkdown(scorecard, { showZeroSuppressions }));
+  } else {
+    io.stdout(renderScorecardText(scorecard, { showZeroSuppressions }));
+  }
+  return 0;
+}
+
+function cmdRecords(positionals, flags, io) {
+  const sub = positionals[0];
+  if (!sub || !['data-flow', 'prune', 'export'].includes(sub)) {
+    io.stderr('Usage: modulator records <data-flow|prune|export> [options]\n');
+    return 2;
+  }
+
+  const repoPath = resolve(flags.repo ?? process.cwd());
+  const store = makeRecordStore(flags, repoPath);
+
+  if (sub === 'data-flow') {
+    const info = store.describeDataFlow({
+      localOnly: Boolean(flags['local-only']),
+      provider: typeof flags.provider === 'string' ? flags.provider : null,
+      model: typeof flags.model === 'string' ? flags.model : null,
+      mode: typeof flags.mode === 'string' ? flags.mode : 'active',
+      exportOptIn: Boolean(flags['opt-in']),
+    });
+    if (flags.json) {
+      io.stdout(`${JSON.stringify(info, null, 2)}\n`);
+    } else {
+      const lines = [
+        'Modulator Data-Flow & Privacy Disclosure',
+        `Mode: ${info.mode} (local_only=${info.local_only})`,
+        '',
+        'Local Storage (strictly on disk, outside repo checkout):',
+        `  state_dir: ${info.local_storage.state_dir}`,
+        `  records_dir: ${info.local_storage.records_dir}`,
+        `  outside_repo_checkout: ${info.local_storage.outside_repo_checkout}`,
+        `  network_telemetry: ${info.local_storage.network_telemetry}`,
+        `  export_policy: ${info.local_storage.export_policy}`,
+        '',
+        'Model Provider Inference (distinct from local storage):',
+        `  provider: ${info.model_provider_inference.provider}`,
+        `  sends_to_configured_provider: ${info.model_provider_inference.sends_to_configured_provider}`,
+        ...(info.model_provider_inference.content_reaching_provider.length > 0
+          ? [`  content_reaching_provider: ${info.model_provider_inference.content_reaching_provider.join('; ')}`]
+          : []),
+        `  note: ${info.model_provider_inference.note}`,
+        '',
+        'Redaction & Replay:',
+        `  ${info.redaction_and_replay.disclosure}`,
+      ];
+      io.stdout(`${lines.join('\n')}\n`);
+    }
+    return 0;
+  }
+
+  if (sub === 'prune') {
+    const maxAgeDays = flags['max-age-days'] !== undefined ? Number(flags['max-age-days']) : null;
+    const maxRecords = flags['max-records'] !== undefined ? Number(flags['max-records']) : null;
+    if (maxAgeDays === null && maxRecords === null) {
+      io.stderr('Usage: modulator records prune --max-age-days <n> [--max-records <n>]\n');
+      return 2;
+    }
+    const res = store.prune({ maxAgeDays, maxRecords });
+    if (flags.json) {
+      io.stdout(`${JSON.stringify({ ok: true, ...res }, null, 2)}\n`);
+    } else {
+      io.stdout(
+        `Pruned ${res.removed_count} record(s); retained ${res.retained_count} record(s).` +
+          (res.cutoff_timestamp ? ` (cutoff: ${res.cutoff_timestamp})` : '') +
+          '\n',
+      );
+    }
+    return 0;
+  }
+
+  // sub === 'export'
+  const optIn = Boolean(flags['opt-in']);
+  const outputPath = flags.out ?? null;
+  const sessionId = typeof flags.session === 'string' && flags.session.trim() ? flags.session.trim() : null;
+  const redact = !flags['no-redact'];
+  const stripFileExcerpts = !flags['keep-file-excerpts'];
+  const format = flags.format === 'json' ? 'json' : 'jsonl';
+
+  const res = store.exportRecords({
+    optIn,
+    outputPath,
+    sessionId,
+    redact,
+    stripFileExcerpts,
+    format,
+  });
+
+  if (flags.json) {
+    io.stdout(`${JSON.stringify({ ok: true, manifest: res.manifest, record_count: res.records.length }, null, 2)}\n`);
+  } else {
+    io.stdout(
+      `Exported ${res.manifest.record_count} record(s)` +
+        (res.manifest.output_path ? ` to ${res.manifest.output_path}` : ' (in-memory; pass --out <path> to write file)') +
+        `\nredacted=${res.manifest.redacted}, replayable=${res.manifest.replayable}\n` +
+        `${res.manifest.replay_disclosure}\n`,
+    );
+  }
+  return 0;
+}
+
+const RE_SLUG = /^[a-z0-9][a-z0-9._-]{1,63}$/;
+
+const BUILTIN_FACT_DESCRIPTIONS = Object.freeze({
+  current: 'Bounded excerpt of the current file section around a failed edit (provided by edit_did_not_match).',
+  facts: 'Compact start-of-session repository and environment facts captured by the adapter.',
+  file: 'Path of a truncated or syntactically incomplete written file (provided by file_incomplete).',
+  nearby: 'Nearby directory entries around a missing file or path (provided by path_not_found).',
+  parse_error: 'Bounded syntax or parse error detail for an incomplete write (provided by file_incomplete).',
+  problems: 'Working-tree Git hygiene problems observed by the adapter (provided by diff_unclean).',
+  regressed: 'Summary of previously passing checks that regressed (provided by tests_regressed_twice).',
+  review_brief: 'Bounded review scope and diff summary supplied by the adapter at review start.',
+  share: 'Formatted percentage share of session budget consumed (provided by budget_ahead_of_progress).',
+});
+
+function isPlainObject(val) {
+  if (val === null || typeof val !== 'object' || Array.isArray(val)) return false;
+  const proto = Object.getPrototypeOf(val);
+  return proto === Object.prototype || proto === null;
+}
+
+function slugifyRepoPackId(repoPath) {
+  const base = basename(repoPath)
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^[^a-z0-9]+|[-._]+$/g, '');
+  const prefix = base && /^[a-z0-9]/.test(base) ? base.slice(0, 48) : 'repo';
+  const candidate = `${prefix}-team`.slice(0, 64);
+  return RE_SLUG.test(candidate) ? candidate : 'repo-team';
+}
+
+function writePrivateFile(path, content) {
+  checkStoreFile(path);
+  writeFileAtomic(path, content);
+}
+
+function stampPackDigest(pack, digest) {
+  const stamped = {};
+  let inserted = false;
+  for (const [k, v] of Object.entries(pack)) {
+    if (k === 'digest') {
+      stamped.digest = digest;
+      inserted = true;
+    } else {
+      stamped[k] = v;
+      if (k === 'owner' && !Object.hasOwn(pack, 'digest') && !inserted) {
+        stamped.digest = digest;
+        inserted = true;
+      }
+    }
+  }
+  if (!inserted) stamped.digest = digest;
+  return stamped;
+}
+
+function formatParamSchemaSummary(params) {
+  const entries = Object.entries(params ?? {});
+  if (entries.length === 0) return 'none';
+  return entries
+    .map(([key, spec]) => {
+      const parts = [spec.type];
+      if (spec.min !== undefined || spec.max !== undefined) {
+        parts.push(`[${spec.min ?? '-inf'}..${spec.max ?? 'inf'}]`);
+      }
+      if (Array.isArray(spec.values)) {
+        parts.push(`(${spec.values.join('|')})`);
+      }
+      if (spec.required) parts.push('required');
+      return `${key}: ${parts.join(' ')}`;
+    })
+    .join(', ');
+}
+
+function parsePositiveIntFlag(raw, flagName) {
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 1) {
+    throw new Error(`${flagName} must be a positive integer (got ${JSON.stringify(raw)})`);
+  }
+  return n;
+}
+
+function readJsonFileStrict(filePath, label = 'JSON file') {
+  const abs = resolve(filePath);
+  if (!existsSync(abs)) {
+    throw new Error(`${label} not found: ${abs}`);
+  }
+  const raw = readFileSync(abs, 'utf8');
+  try {
+    return { path: abs, value: JSON.parse(raw) };
+  } catch (err) {
+    throw new Error(`Invalid JSON in ${abs}: ${err.message}`);
+  }
+}
+
+// Validate the entire set before invoking a runner or replacing even the first file.
+function checkDistillOutputs(flags, names, inputs, discovery = null) {
+  const reserved = [
+    ...inputs, makeTrustStore(flags).storePath, discovery?.config_path,
+    ...(discovery?.packs ?? []).map(item => item.source_path),
+  ].filter(Boolean).map(canonicalizeRepoPath);
+  const recordsDir = resolveRecordsDir(flags, resolveStateDir(flags));
+  const outputs = {};
+  for (const name of names) {
+    if (!flags[name]) continue;
+    const path = resolve(flags[name]);
+    checkStoreFile(path);
+    const canonical = canonicalizeRepoPath(path);
+    if (reserved.includes(canonical)) {
+      throw new Error(`Refusing to overwrite an input, store or another output: ${path}`);
+    }
+    if (isPathInsideDir(path, recordsDir)) {
+      throw new Error('Choose an output destination separate from the live record store.');
+    }
+    outputs[name] = path;
+    reserved.push(canonical);
+  }
+  return outputs;
+}
+
+function cmdDetectors(flags, io) {
+  const registry = createDefaultRegistry();
+  const detectors = registry.listDetectors().map((name) => {
+    const det = registry.getDetector(name);
+    return {
+      name: det.name,
+      description: det.description,
+      events: det.events ? [...det.events] : ['start', 'tool_call', 'tool_result', 'finish'],
+      supports_expect: det.supportsExpect,
+      params: det.params,
+      provides_facts: [...det.providesFacts],
+    };
+  });
+
+  if (flags.json) {
+    io.stdout(`${JSON.stringify({ ok: true, count: detectors.length, detectors }, null, 2)}\n`);
+    return 0;
+  }
+
+  io.stdout(`Trusted Detectors (${detectors.length}):\n`);
+  for (const det of detectors) {
+    const factsStr = det.provides_facts.length ? ` | facts: ${det.provides_facts.map((f) => `{${f}}`).join(', ')}` : '';
+    const paramsStr = Object.keys(det.params).length ? ` | params: ${formatParamSchemaSummary(det.params)}` : '';
+    io.stdout(
+      `  - ${det.name} [events: ${det.events.join(', ')} | expect: ${det.supports_expect ? 'yes' : 'no'}${paramsStr}${factsStr}]\n`,
+    );
+    if (det.description) {
+      io.stdout(`      ${det.description}\n`);
+    }
+  }
+  return 0;
+}
+
+function cmdTransforms(flags, io) {
+  const registry = createDefaultRegistry();
+  const transforms = registry.listTransforms().map((name) => {
+    const tr = registry.getTransform(name);
+    return {
+      name: tr.name,
+      description: tr.description,
+      targets: [...tr.targets],
+      params: tr.params,
+    };
+  });
+
+  if (flags.json) {
+    io.stdout(`${JSON.stringify({ ok: true, count: transforms.length, transforms }, null, 2)}\n`);
+    return 0;
+  }
+
+  io.stdout(`Built-in Transforms (${transforms.length}):\n`);
+  for (const tr of transforms) {
+    io.stdout(
+      `  - ${tr.name} [targets: ${tr.targets.join(', ')} | params: ${formatParamSchemaSummary(tr.params)}]\n`,
+    );
+    if (tr.description) {
+      io.stdout(`      ${tr.description}\n`);
+    }
+  }
+  return 0;
+}
+
+function cmdFacts(flags, io) {
+  const registry = createDefaultRegistry();
+  const providersByFact = new Map();
+  for (const detName of registry.listDetectors()) {
+    const det = registry.getDetector(detName);
+    for (const factName of det.providesFacts) {
+      let list = providersByFact.get(factName);
+      if (!list) {
+        list = [];
+        providersByFact.set(factName, list);
+      }
+      list.push(`detector:${detName}`);
+    }
+  }
+
+  const facts = registry.listFacts().map((name) => {
+    const providers = providersByFact.get(name);
+    return {
+      name,
+      placeholder: `{${name}}`,
+      description: BUILTIN_FACT_DESCRIPTIONS[name] ?? 'Registered template fact placeholder.',
+      provided_by: providers ? [...providers].sort() : ['adapter'],
+    };
+  });
+
+  if (flags.json) {
+    io.stdout(`${JSON.stringify({ ok: true, count: facts.length, facts }, null, 2)}\n`);
+    return 0;
+  }
+
+  io.stdout(`Built-in Facts (${facts.length}):\n`);
+  for (const fact of facts) {
+    io.stdout(`  - ${fact.placeholder} [${fact.provided_by.join(', ')}] — ${fact.description}\n`);
+  }
+  return 0;
+}
+
+function buildStarterTeamPack(packId) {
+  const pack = {
+    schema_version: SCHEMA_VERSIONS.RULE_PACK,
+    pack_id: packId,
+    layer: 'team',
+    version: '0.1.0',
+    owner: 'team',
+    description:
+      'Repository-local example. Review and measure the rules before approving this pack by ID.',
+    rules: [
+      {
+        id: 'migration-needs-rollback',
+        pack: 'team',
+        description:
+          'Remind the team to check rollback. A follow-up command alone cannot prove rollback passed.',
+        when: {
+          event: 'tool_result',
+          role: 'build',
+          tool: ['edit', 'write'],
+          path: 'db/migrations/**',
+          detector: 'edit_applied',
+        },
+        do: {
+          tell: 'Verify rollback for this migration in a disposable test database before finishing.',
+        },
+        expect: {
+          detector: 'executed',
+          within_turns: 3,
+        },
+        limit: {
+          per_session: 1,
+        },
+        tags: ['team', 'database', 'migration'],
+      },
+    ],
+  };
+  return stampPackDigest(pack, computePackDigest(pack));
+}
+
+function cmdRuleInit(flags, io) {
+  const repoPath = resolve(flags.repo ?? process.cwd());
+  if (!existsSync(repoPath) || !statSync(repoPath).isDirectory()) {
+    throw new Error(`Repository directory does not exist: ${repoPath}`);
+  }
+
+  let packId;
+  if (flags.id !== undefined) {
+    if (!RE_SLUG.test(flags.id)) {
+      throw new Error(
+        `Invalid --id "${flags.id}": expected slug matching ^[a-z0-9][a-z0-9._-]{1,63}$`,
+      );
+    }
+    packId = flags.id;
+  } else {
+    packId = slugifyRepoPackId(repoPath);
+  }
+
+  const modulatorDir = join(repoPath, MODULATOR_DIR_NAME);
+  const packPath = join(modulatorDir, MODULATOR_PACK_FILE);
+  const configPath = join(modulatorDir, MODULATOR_CONFIG_FILE);
+
+  if (!isPathInsideDir(packPath, repoPath) || !isPathInsideDir(configPath, repoPath)) {
+    throw new Error(`Refused to write outside repository path: ${repoPath}`);
+  }
+
+  const existingPackStat = lstatSync(packPath, { throwIfNoEntry: false });
+  if (existingPackStat && !flags.force) {
+    const msg = `Refusing to overwrite existing ${packPath}. Pass --force to overwrite.`;
+    if (flags.json) {
+      io.stdout(`${JSON.stringify({ ok: false, error: msg, pack_path: packPath }, null, 2)}\n`);
+    } else {
+      io.stderr(`${msg}\n`);
+    }
+    return 1;
+  }
+
+  const pack = buildStarterTeamPack(packId);
+  writePrivateFile(packPath, `${JSON.stringify(pack, null, 2)}\n`);
+
+  let configCreated = false;
+  const existingConfigStat = lstatSync(configPath, { throwIfNoEntry: false });
+  if (!existingConfigStat) {
+    const starterConfig = {
+      schema_version: 'pathguided-modulator-config/v2',
+      stacks: [],
+      disabled_rules: [],
+    };
+    writePrivateFile(configPath, `${JSON.stringify(starterConfig, null, 2)}\n`);
+    configCreated = true;
+  }
+
+  if (flags.json) {
+    io.stdout(
+      `${JSON.stringify(
+        {
+          ok: true,
+          repo_path: repoPath,
+          pack_id: pack.pack_id,
+          digest: pack.digest,
+          pack_path: packPath,
+          config_path: configPath,
+          pack_overwritten: Boolean(existingPackStat),
+          config_created: configCreated,
+        },
+        null,
+        2,
+      )}\n`,
+    );
+  } else {
+    io.stdout(`${existingPackStat ? 'Overwrote' : 'Created'} ${packPath} (pack_id=${pack.pack_id}, digest=${pack.digest})\n`);
+    if (configCreated) {
+      io.stdout(`Created ${configPath}\n`);
+    } else {
+      io.stdout(`Kept existing ${configPath}\n`);
+    }
+    io.stdout(
+      `Review and measure the pack in ${repoPath}. After editing, run rule digest --write and rule validate on ${packPath}.\n` +
+      `After reviewing the digest, use modulator trust approve --pack-id ${packId} with --repo set to the repository path above.\n`,
+    );
+  }
+  return 0;
+}
+
+function cmdRuleValidate(positionals, flags, seenFlags, io) {
+  const targetPath = positionals[0];
+  if (!targetPath) {
+    io.stderr('Usage: modulator rule validate <path> [--adapter <pi|dsh|opencode>] [--repo <path>] [--json]\n');
+    return 2;
+  }
+
+  const adapter = resolveAdapterCapabilities(flags.adapter);
+  const repoPath = seenFlags.has('repo') ? resolve(flags.repo) : null;
+  const packPath = repoPath ? resolve(repoPath, targetPath) : resolve(targetPath);
+
+  const { value: pack } = readJsonFileStrict(packPath, 'Rule pack file');
+  const registry = createDefaultRegistry();
+  const capabilities = adapter.capabilities;
+
+  const security = assertPackNoPrivilegeExpansion(pack);
+  const schemaAndRegistry = validateRulePack(pack, {
+    registry,
+    requireDetectorImpl: true,
+    requireTransformImpl: true,
+    verifyDigest: true,
+  });
+
+  const computedDigest = isPlainObject(pack) ? computePackDigest(pack) : null;
+  const declaredDigest = isPlainObject(pack) && typeof pack.digest === 'string' ? pack.digest : null;
+  const digestIssues = [];
+  if (isPlainObject(pack) && !Object.hasOwn(pack, 'digest')) {
+    digestIssues.push({
+      code: 'MISSING_DIGEST',
+      path: 'pack.digest',
+      message: `pack.digest: missing canonical SHA-256 digest (computed ${computedDigest}); run "modulator rule digest ${targetPath} --write"`,
+    });
+  }
+  const digestMatched = Boolean(computedDigest && declaredDigest === computedDigest);
+
+  // Per-rule adapter capability check, generalizability lint, and exact rule-level diagnostics.
+  const ruleDiagnostics = [];
+  const capabilityErrors = [];
+  const capabilityIssues = [];
+  const lintErrors = [];
+  const lintWarnings = [];
+  const lintIssues = [];
+  const rulesList = isPlainObject(pack) && Array.isArray(pack.rules) ? pack.rules : [];
+  const packDisabledSet = isPlainObject(pack) && Array.isArray(pack.disabled_rules)
+    ? new Set(pack.disabled_rules)
+    : new Set();
+
+  for (let idx = 0; idx < rulesList.length; idx += 1) {
+    const rule = rulesList[idx];
+    const ruleId = isPlainObject(rule) && typeof rule.id === 'string' && rule.id.trim()
+      ? rule.id
+      : `<rules[${idx}]>`;
+    const ruleDisabled =
+      isPlainObject(rule) &&
+      (rule.enabled === false || (typeof rule.id === 'string' && packDisabledSet.has(rule.id)));
+    const capCheck = checkRuleCapabilities(rule, capabilities);
+    const mappedCapIssues = ruleDisabled ? [] : capCheck.issues.map((iss, capIdx) => ({
+      ...iss,
+      severity: 'error',
+      adapter: adapter.id,
+      capability: capCheck.missing[capIdx],
+      rule_id: ruleId,
+    }));
+    for (const ci of mappedCapIssues) {
+      capabilityIssues.push(ci);
+      capabilityErrors.push(ci.message);
+    }
+
+    const lint = lintRuleGeneralizability(rule);
+    const rulePrefix = `pack.rules[${idx}]`;
+
+    const relatedSchemaIssues = schemaAndRegistry.issues.filter(
+      (iss) => iss.rule_id === ruleId || iss.path === rulePrefix || iss.path.startsWith(`${rulePrefix}.`),
+    );
+    const relatedSecurityIssues = security.issues.filter(
+      (iss) => iss.path === rulePrefix || iss.path.startsWith(`${rulePrefix}.`),
+    );
+    const mappedLintIssues = lint.issues.map((iss) => ({
+      code: iss.code,
+      severity: iss.severity,
+      path: `${rulePrefix}.${iss.field}`,
+      field: iss.field,
+      rule_id: ruleId,
+      message: `${rulePrefix} (${ruleId}) ${iss.message}`,
+    }));
+
+    for (const li of mappedLintIssues) {
+      lintIssues.push(li);
+      if (li.severity === 'error') lintErrors.push(li.message);
+      else lintWarnings.push(li.message);
+    }
+
+    const rErrors = [
+      ...relatedSecurityIssues.map((i) => i.message),
+      ...relatedSchemaIssues.map((i) => i.message),
+      ...mappedCapIssues.map((i) => i.message),
+      ...mappedLintIssues.filter((i) => i.severity === 'error').map((i) => i.message),
+    ];
+    const rWarnings = mappedLintIssues.filter((i) => i.severity === 'warning').map((i) => i.message);
+
+    ruleDiagnostics.push({
+      rule_id: ruleId,
+      index: idx,
+      ok: rErrors.length === 0,
+      disabled: ruleDisabled,
+      required_capabilities: capCheck.required,
+      missing_capabilities: capCheck.missing,
+      errors: rErrors,
+      warnings: rWarnings,
+      issues: [
+        ...relatedSecurityIssues.map((i) => ({ ...i, severity: 'error', rule_id: ruleId })),
+        ...relatedSchemaIssues.map((i) => ({ ...i, severity: 'error', rule_id: ruleId })),
+        ...mappedCapIssues,
+        ...mappedLintIssues,
+      ],
+    });
+  }
+
+  // Optional repository context checks (--repo): validate `.modulator/config.json` and same-layer collisions.
+  const repoErrors = [];
+  const repoIssues = [];
+  if (repoPath) {
+    const repoMod = loadRepoModulatorDir(repoPath, { registry });
+    repoErrors.push(...repoMod.errors);
+    repoIssues.push(...repoMod.issues);
+    const canonicalValidated = canonicalizeRepoPath(packPath);
+    const packRuleIds = new Set(
+      rulesList.filter((r) => isPlainObject(r) && typeof r.id === 'string').map((r) => r.id),
+    );
+    for (const sibling of repoMod.packs) {
+      if (canonicalizeRepoPath(sibling.source_path) === canonicalValidated) continue;
+      if (isPlainObject(pack) && pack.layer === sibling.layer) {
+        for (const sr of sibling.pack.rules ?? []) {
+          if (packRuleIds.has(sr.id)) {
+            const msg = `pack.rules (${sr.id}): same-layer collision with "${sibling.pack_id}" (${sibling.source_path})`;
+            repoIssues.push({ code: 'DUPLICATE_RULE_ID', path: 'pack.rules', rule_id: sr.id, message: msg });
+            repoErrors.push(msg);
+          }
+        }
+      }
+    }
+  }
+
+  const allErrors = [
+    ...security.errors,
+    ...schemaAndRegistry.errors,
+    ...capabilityErrors,
+    ...digestIssues.map((i) => i.message),
+    ...lintErrors,
+    ...repoErrors,
+  ];
+  const allIssues = [
+    ...security.issues,
+    ...schemaAndRegistry.issues,
+    ...capabilityIssues,
+    ...digestIssues,
+    ...lintIssues,
+    ...repoIssues,
+  ];
+  const capabilitiesOk = capabilityIssues.length === 0;
+  const lintAllOk = lintErrors.length === 0;
+  const repoContextOk = repoErrors.length === 0;
+  const ok = security.ok && schemaAndRegistry.ok && capabilitiesOk && digestMatched && lintAllOk && repoContextOk;
+
+  if (flags.json) {
+    io.stdout(
+      `${JSON.stringify(
+        {
+          ok,
+          adapter: {
+            id: adapter.id,
+            adapter_id: adapter.adapter_id,
+            display_name: adapter.display_name,
+            capabilities: adapter.capabilities.capabilities,
+          },
+          path: packPath,
+          pack_id: isPlainObject(pack) ? (pack.pack_id ?? null) : null,
+          layer: isPlainObject(pack) ? (pack.layer ?? null) : null,
+          version: isPlainObject(pack) ? (pack.version ?? null) : null,
+          rules_count: rulesList.length,
+          digest: {
+            declared: declaredDigest,
+            computed: computedDigest,
+            matched: digestMatched,
+          },
+          checks: {
+            schema_and_registry: schemaAndRegistry.ok,
+            adapter_capabilities: capabilitiesOk,
+            privilege_boundary: security.ok,
+            generalizability_lint: lintAllOk,
+            digest: digestMatched,
+            ...(repoPath ? { repo_context: repoContextOk } : {}),
+          },
+          errors: allErrors,
+          warnings: lintWarnings,
+          issues: allIssues,
+          rule_diagnostics: ruleDiagnostics,
+        },
+        null,
+        2,
+      )}\n`,
+    );
+  } else {
+    const statusLabel = ok ? 'VALID' : 'INVALID';
+    const header = isPlainObject(pack) && pack.pack_id
+      ? `${pack.pack_id}@${pack.version ?? '?'} [${pack.layer ?? '?'}]`
+      : packPath;
+    io.stdout(`${statusLabel}: ${header} (${rulesList.length} rule(s))\n`);
+    io.stdout(`  adapter: ${adapter.id} (${adapter.display_name})\n`);
+    io.stdout(`  digest: ${digestMatched ? `OK (${computedDigest})` : `MISMATCH/MISSING (declared=${declaredDigest ?? 'none'}, computed=${computedDigest ?? 'n/a'})`}\n`);
+    if (allErrors.length > 0) {
+      io.stderr(`Validation errors (${allErrors.length}):\n`);
+      for (const err of allErrors) {
+        io.stderr(`  - ${err}\n`);
+      }
+    }
+    if (lintWarnings.length > 0) {
+      io.stdout(`Warnings (${lintWarnings.length}):\n`);
+      for (const warn of lintWarnings) {
+        io.stdout(`  ! ${warn}\n`);
+      }
+    }
+  }
+
+  return ok ? 0 : 1;
+}
+
+function cmdRuleDigest(positionals, flags, seenFlags, io) {
+  const targetPath = positionals[0];
+  if (!targetPath) {
+    io.stderr('Usage: modulator rule digest <path> [--write] [--json]\n');
+    return 2;
+  }
+
+  const repoPath = seenFlags.has('repo') ? resolve(flags.repo) : null;
+  const packPath = repoPath ? resolve(repoPath, targetPath) : resolve(targetPath);
+  const { value: pack } = readJsonFileStrict(packPath, 'Rule pack file');
+  if (!isPlainObject(pack)) {
+    throw new Error(`Expected a JSON object in ${packPath}`);
+  }
+
+  const digest = computePackDigest(pack);
+  const previousDigest = typeof pack.digest === 'string' ? pack.digest : null;
+  const changed = previousDigest !== digest;
+  let written = false;
+
+  if (flags.write) {
+    const updated = stampPackDigest(pack, digest);
+    writePrivateFile(packPath, `${JSON.stringify(updated, null, 2)}\n`);
+    written = true;
+  }
+
+  if (flags.json) {
+    io.stdout(
+      `${JSON.stringify(
+        {
+          ok: true,
+          path: packPath,
+          pack_id: pack.pack_id ?? null,
+          digest,
+          previous_digest: previousDigest,
+          changed,
+          written,
+        },
+        null,
+        2,
+      )}\n`,
+    );
+  } else {
+    const status = written
+      ? (changed ? 'stamped' : 'unchanged (re-written)')
+      : (changed ? 'differs from file' : 'matches file');
+    io.stdout(`${digest}  ${packPath} (${status})\n`);
+  }
+  return 0;
+}
+
+function cmdRule(positionals, flags, seenFlags, io) {
+  const sub = positionals[0];
+  if (!sub || !['init', 'validate', 'digest'].includes(sub)) {
+    io.stderr('Usage: modulator rule <init|validate|digest> [options]\n');
+    return 2;
+  }
+  if (sub === 'init') return cmdRuleInit(flags, io);
+  if (sub === 'validate') return cmdRuleValidate(positionals.slice(1), flags, seenFlags, io);
+  return cmdRuleDigest(positionals.slice(1), flags, seenFlags, io);
+}
+
+function cmdDistillMine(transcriptArgs, flags, io) {
+  if (transcriptArgs.length === 0) {
+    io.stderr('Usage: modulator distill mine <transcripts...> [--min-occurrences <n>] [--out <path>] [--json]\n');
+    return 2;
+  }
+
+  const minOccurrences = flags['min-occurrences'] !== undefined
+    ? parsePositiveIntFlag(flags['min-occurrences'], '--min-occurrences')
+    : 2;
+
+  const filePaths = transcriptArgs.map((p) => {
+    const abs = resolve(p);
+    if (!existsSync(abs)) {
+      throw new Error(`Transcript file not found: ${abs}`);
+    }
+    return abs;
+  });
+
+  const result = mineTranscriptFiles(filePaths, { minOccurrences });
+
+  const { out: outPath } = checkDistillOutputs(flags, ['out'], filePaths);
+  if (outPath) {
+    writePrivateFile(outPath, `${JSON.stringify(result, null, 2)}\n`);
+  }
+
+  if (flags.json) {
+    io.stdout(`${JSON.stringify({ ok: true, ...result, ...(outPath ? { out: outPath } : {}) }, null, 2)}\n`);
+    return 0;
+  }
+
+  io.stdout(
+    `Distill Mine: ${result.clusters.length} cluster(s) from ${result.total_sources} source(s), ${result.total_sessions} session(s), ${result.total_events} event(s), ${result.total_records} record(s) (min_occurrences=${minOccurrences})\n`,
+  );
+  if (result.clusters.length === 0) {
+    io.stdout(
+      `  No recurring failure clusters met min_occurrences=${minOccurrences}` +
+        (result.filtered_out_clusters > 0
+          ? ` (${result.filtered_out_clusters} singleton/below-threshold cluster(s) filtered out; try --min-occurrences 1).`
+          : '.') +
+        '\n',
+    );
+  } else {
+    result.clusters.forEach((c, idx) => {
+      io.stdout(
+        `  [${idx}] ${c.cluster_id} (${c.kind}) — ${c.occurrence_count} occurrence(s) across ${c.session_count} session(s)\n`,
+      );
+      io.stdout(`      summary: ${c.summary}\n`);
+      io.stdout(
+        `      event=${c.event_type}, role=${c.role}, detector=${c.detector ?? 'none'}, expect=${c.recommended_expect_detector ?? 'none'}${c.path_pattern ? `, path=${c.path_pattern}` : ''}\n`,
+      );
+      for (const ev of c.citations.slice(0, 3)) {
+        io.stdout(
+          `      evidence: session=${ev.session_id} turn=${ev.turn} seq=${ev.seq} tool=${ev.tool ?? '-'} path=${ev.path ?? '-'} — ${ev.excerpt}\n`,
+        );
+      }
+    });
+  }
+  if (outPath) {
+    io.stdout(`Wrote mined clusters JSON to ${outPath}\n`);
+  }
+  return 0;
+}
+
+function selectMinedCluster(clusters, selector) {
+  if (selector === undefined || selector === null) {
+    return { index: 0, cluster: clusters[0] };
+  }
+  const raw = String(selector).trim();
+  if (/^\d+$/.test(raw)) {
+    const idx = Number(raw);
+    if (idx < 0 || idx >= clusters.length) {
+      throw new Error(
+        `--cluster index ${idx} is out of range (found ${clusters.length} cluster(s): 0..${clusters.length - 1})`,
+      );
+    }
+    return { index: idx, cluster: clusters[idx] };
+  }
+  const idx = clusters.findIndex(
+    (c) => c.cluster_id === raw || c.error_signature === raw || c.detector === raw,
+  );
+  if (idx < 0) {
+    const available = clusters.map((c, i) => `[${i}] ${c.cluster_id} (${c.error_signature})`).join(', ');
+    throw new Error(`No mined cluster matched --cluster "${raw}". Available: ${available}`);
+  }
+  return { index: idx, cluster: clusters[idx] };
+}
+
+async function loadModelRunnerCallback(modulePath) {
+  const abs = resolve(modulePath);
+  if (!existsSync(abs)) {
+    throw new Error(`Model runner module not found: ${abs}`);
+  }
+  const mod = await import(pathToFileURL(abs).href);
+  const fn = [mod.default, mod.draftModel, mod.runModel, mod.run].find((v) => typeof v === 'function');
+  if (!fn) {
+    throw new Error(
+      `Model runner module ${abs} must export a default function (or named export draftModel, runModel, or run).`,
+    );
+  }
+  return fn;
+}
+
+async function cmdDistillDraft(transcriptArgs, flags, seenFlags, io) {
+  if (transcriptArgs.length === 0) {
+    io.stderr(
+      'Usage: modulator distill draft <transcripts...> [--cluster <index|key>] [--pack-id <id>] [--repo <path>] [--pack-out <path>] [--dossier-out <path>] [--model-runner <module-path>] [--json]\n',
+    );
+    return 2;
+  }
+
+  const minOccurrences = flags['min-occurrences'] !== undefined
+    ? parsePositiveIntFlag(flags['min-occurrences'], '--min-occurrences')
+    : 2;
+
+  const filePaths = transcriptArgs.map((p) => {
+    const abs = resolve(p);
+    if (!existsSync(abs)) {
+      throw new Error(`Transcript file not found: ${abs}`);
+    }
+    return abs;
+  });
+
+  if (flags['pack-id'] !== undefined && !RE_SLUG.test(flags['pack-id'])) {
+    throw new Error(
+      `Invalid --pack-id "${flags['pack-id']}": expected slug matching ^[a-z0-9][a-z0-9._-]{1,63}$`,
+    );
+  }
+
+  const registry = createDefaultRegistry();
+  const capabilities = buildPiAdapterCapabilities();
+  const mined = mineTranscriptFiles(filePaths, { registry, minOccurrences });
+
+  if (mined.clusters.length === 0) {
+    const hint = mined.filtered_out_clusters > 0
+      ? ` (${mined.filtered_out_clusters} cluster(s) were below --min-occurrences ${minOccurrences}; try --min-occurrences 1)`
+      : '';
+    throw new Error(`No recurring failure clusters found to draft from${hint}.`);
+  }
+
+  const { index: selectedIndex, cluster } = selectMinedCluster(mined.clusters, flags.cluster);
+  const repoPath = seenFlags.has('repo') ? resolve(flags.repo) : null;
+  const discovered = discoverPacks({ repoPath, registry });
+  if (!discovered.ok) throw new Error(`Pack discovery failed:\n- ${discovered.errors.join('\n- ')}`);
+  const existingPacks = discovered.packs.map(p => p.pack);
+  const existingPack = discovered.packs.find(p =>
+    p.source_kind === 'repo_team' && basename(p.source_path) === MODULATOR_PACK_FILE)?.pack ?? null;
+
+  const outputs = checkDistillOutputs(flags, ['pack-out', 'dossier-out'], [...filePaths, flags['model-runner']], discovered);
+  const packOutPath = outputs['pack-out'] ?? null;
+  const dossierOutPath = outputs['dossier-out'] ?? null;
+  const modelCallback = flags['model-runner'] ? await loadModelRunnerCallback(flags['model-runner']) : null;
+
+  const packMeta = {};
+  if (flags['pack-id']) {
+    packMeta.pack_id = flags['pack-id'];
+  } else if (repoPath && !existingPack) {
+    packMeta.pack_id = slugifyRepoPackId(repoPath);
+  }
+
+  const draft = await draftRule({
+    cluster,
+    model: modelCallback,
+    packMeta,
+    existingPack,
+    registry,
+    capabilities,
+    fallbackToTemplate: false,
+  });
+
+  const dossier = draft.rule
+    ? buildReviewDossier({
+        cluster,
+        draft,
+        registry,
+        existingPacks,
+      })
+    : null;
+  const dossierMarkdown = dossier ? renderReviewDossierMarkdown(dossier) : null;
+
+  if (packOutPath && draft.ok && draft.pack) {
+    writePrivateFile(packOutPath, `${JSON.stringify(draft.pack, null, 2)}\n`);
+  }
+  if (dossierOutPath && dossierMarkdown) {
+    writePrivateFile(dossierOutPath, `${dossierMarkdown}\n`);
+  }
+
+  if (flags.json) {
+    io.stdout(
+      `${JSON.stringify(
+        {
+          ok: draft.ok,
+          cluster_index: selectedIndex,
+          cluster,
+          draft,
+          dossier,
+          dossier_markdown: dossierMarkdown,
+          pack_out: draft.ok ? packOutPath : null,
+          dossier_out: dossierMarkdown ? dossierOutPath : null,
+        },
+        null,
+        2,
+      )}\n`,
+    );
+  } else if (!draft.ok) {
+    io.stderr(
+      `Draft failed validation/lint (${draft.source}, attempts=${draft.attempts}):\n- ${draft.errors.join('\n- ')}\n`,
+    );
+  } else {
+    io.stdout(
+      `Drafted rule "${draft.rule.id}" in pack "${draft.pack.pack_id}@${draft.pack.version}" (${draft.source})\n`,
+    );
+    io.stdout(`  cluster: [${selectedIndex}] ${cluster.cluster_id} (${cluster.occurrence_count} occurrence(s) across ${cluster.session_count} session(s))\n`);
+    io.stdout(`  digest:  ${draft.digest}\n`);
+    io.stdout(`  checks:  schema/registry=PASS, security=PASS, lint=PASS\n`);
+    if (packOutPath) io.stdout(`  pack:    ${packOutPath}\n`);
+    if (dossierOutPath) io.stdout(`  dossier: ${dossierOutPath}\n`);
+    else if (dossierMarkdown) {
+      io.stdout('\n');
+      io.stdout(`${dossierMarkdown}\n`);
+    }
+  }
+
+  return draft.ok ? 0 : 1;
+}
+
+function loadCandidateRuleForTrial(ruleFilePath, ruleIdFlag, registry, capabilities) {
+  const { path: absPath, value: parsed } = readJsonFileStrict(ruleFilePath, 'Candidate rule/pack file');
+  if (!isPlainObject(parsed)) {
+    throw new Error(`Expected a v2 RulePack or RuleDefinition JSON object in ${absPath}`);
+  }
+
+  const security = assertPackNoPrivilegeExpansion(
+    Array.isArray(parsed.rules) ? parsed : { rules: [parsed] },
+  );
+  if (!security.ok) {
+    throw new Error(`Candidate rule rejected by security boundary:\n- ${security.errors.join('\n- ')}`);
+  }
+
+  if (parsed.schema_version === SCHEMA_VERSIONS.RULE_PACK || Array.isArray(parsed.rules)) {
+    const packCheck = validateRulePack(parsed, {
+      registry,
+      capabilities,
+      requireDetectorImpl: true,
+      requireTransformImpl: true,
+      verifyDigest: true,
+    });
+    if (!packCheck.ok) {
+      throw new Error(`Candidate pack failed validation:\n- ${packCheck.errors.join('\n- ')}`);
+    }
+    if (parsed.rules.length === 0) {
+      throw new Error(`Candidate pack "${parsed.pack_id}" in ${absPath} contains no rules.`);
+    }
+
+    let selected;
+    if (ruleIdFlag) {
+      selected = parsed.rules.find((r) => r.id === ruleIdFlag);
+      if (!selected) {
+        const available = parsed.rules.map((r) => r.id).join(', ');
+        throw new Error(`Rule "${ruleIdFlag}" not found in ${absPath}. Available: ${available}`);
+      }
+    } else if (parsed.rules.length === 1) {
+      selected = parsed.rules[0];
+    } else {
+      const available = parsed.rules.map((r) => r.id).join(', ');
+      throw new Error(`Pack ${absPath} contains ${parsed.rules.length} rules; pass --rule-id <id>. Available: ${available}`);
+    }
+
+    return {
+      ruleId: selected.id,
+      candidateRule: {
+        rule: structuredClone(selected),
+        pack_id: parsed.pack_id,
+        pack_version: parsed.version,
+        pack_layer: parsed.layer,
+        pack_digest: computePackDigest(parsed),
+      },
+      sourcePath: absPath,
+    };
+  }
+
+  if (typeof parsed.id === 'string' && isPlainObject(parsed.when) && isPlainObject(parsed.do)) {
+    if (ruleIdFlag && parsed.id !== ruleIdFlag) {
+      throw new Error(`--rule-id "${ruleIdFlag}" does not match standalone rule ID "${parsed.id}" in ${absPath}`);
+    }
+    const ruleCheck = validateRule(parsed, {
+      registry,
+      capabilities,
+      requireDetectorImpl: true,
+      requireTransformImpl: true,
+    });
+    if (!ruleCheck.ok) {
+      throw new Error(`Candidate rule failed validation:\n- ${ruleCheck.errors.join('\n- ')}`);
+    }
+    return {
+      ruleId: parsed.id,
+      candidateRule: structuredClone(parsed),
+      sourcePath: absPath,
+    };
+  }
+
+  throw new Error(`Unrecognized rule file format in ${absPath}: expected v2 RulePack or RuleDefinition JSON.`);
+}
+
+function loadFalsePositiveLabels(labelsPath) {
+  const { path: absPath, value: raw } = readJsonFileStrict(labelsPath, 'Audit labels JSON');
+  if (!isPlainObject(raw)) {
+    throw new Error(`Expected a JSON object mapping record_id -> boolean in ${absPath}`);
+  }
+  const mapObj = Object.hasOwn(raw, 'labels') ? raw.labels : raw;
+  if (!isPlainObject(mapObj)) {
+    throw new Error(`Expected "labels" to be a plain JSON object mapping record_id -> boolean in ${absPath}`);
+  }
+  const normalized = Object.create(null);
+  for (const [recordId, verdict] of Object.entries(mapObj)) {
+    if (!recordId.trim()) {
+      throw new Error(`Invalid empty record_id key in ${absPath}`);
+    }
+    if (typeof verdict !== 'boolean') {
+      throw new Error(
+        `Invalid false-positive classification for "${recordId}" in ${absPath}: expected boolean (true = false positive, false = valid trigger), got ${typeof verdict}`,
+      );
+    }
+    normalized[recordId] = verdict;
+  }
+  return {
+    path: absPath,
+    classifier: (record) => (Object.hasOwn(normalized, record.record_id) ? normalized[record.record_id] : undefined),
+  };
+}
+
+function cmdDistillTrial(flags, seenFlags, io) {
+  if (!flags.rule || !flags.events) {
+    io.stderr(
+      'Usage: modulator distill trial --rule <pack.json> [--rule-id <id>] --events <path> [--labels <json>] [--repo <path>] [--out <path>] [--records-out <path>] [--events-out <path>] [--json]\n',
+    );
+    return 2;
+  }
+
+  const registry = createDefaultRegistry();
+  const capabilities = buildPiAdapterCapabilities();
+  const trustStore = makeTrustStore(flags);
+
+  const candidate = loadCandidateRuleForTrial(flags.rule, flags['rule-id'], registry, capabilities);
+  const loadedLabels = flags.labels ? loadFalsePositiveLabels(flags.labels) : null;
+
+  const repoPath = seenFlags.has('repo') ? resolve(flags.repo) : null;
+  const stacks = parseStacks(flags.stack);
+  const extraPackPaths = (flags.pack ?? []).map((p) => resolve(p));
+  const includeUniversal = flags['no-universal'] ? false : undefined;
+  const packsDir = flags['packs-dir'] ? resolve(flags['packs-dir']) : DEFAULT_BUNDLED_PACKS_DIR;
+
+  const discovered = discoverPacks({
+    packsDir,
+    repoPath,
+    stacks,
+    includeUniversal,
+    extraPackPaths,
+    registry,
+    includeFailedTeamPacks: true,
+  });
+  const resolution = resolvePacks(discovered.packs, {
+    registry,
+    capabilities,
+    trustStore,
+    repoPath,
+    interactive: false,
+    disabledRules: discovered.config?.disabled_rules ?? [],
+    repoBudgets: discovered.config?.budgets ?? null,
+  });
+  if (!discovered.ok || !resolution.ok) {
+    const errors = [...new Set([...discovered.errors, ...resolution.errors])];
+    throw new Error(`Active pack resolution failed:\n- ${errors.join('\n- ')}`);
+  }
+
+  const effectiveCaps = {
+    ...capabilities,
+    budgets: resolution.effectiveBudgets.effective,
+  };
+  const packOptions = enginePackOptions(discovered, resolution);
+  const loadedInput = loadReplayEventsFromFile(flags.events, flags);
+  if (flags.run !== undefined && loadedInput.sourceFormat !== 'pg17-report') {
+    throw new Error('--run requires a PG17 report.');
+  }
+  const events = loadedInput.runs.flatMap((r) => r.events);
+  if (events.length === 0) {
+    throw new Error('distill trial requires at least one event.');
+  }
+
+  const trial = runSilentTrial({
+    events,
+    candidateRule: candidate.candidateRule,
+    activePacks: packOptions.packs,
+    approvedTeamDigests: packOptions.approvedTeamDigests,
+    disabledRules: [...new Set([...packOptions.disabledRules, candidate.ruleId])],
+    registry,
+    capabilities: effectiveCaps,
+    ...(loadedLabels ? { falsePositiveClassifier: loadedLabels.classifier } : {}),
+  });
+
+  const proposedActionsCount = trial.observer_records.filter((r) => r.decision?.status === 'selected').length;
+  const report = {
+    ok: trial.non_interference.ok,
+    source_format: loadedInput.sourceFormat,
+    proposed_actions_count: proposedActionsCount,
+    ...trial,
+  };
+
+  const outputs = checkDistillOutputs(flags, ['records-out', 'events-out', 'out'],
+    [candidate.sourcePath, flags.events, loadedLabels?.path], discovered);
+  const recordsOutPath = outputs['records-out'];
+  const eventsOutPath = outputs['events-out'];
+  const outPath = outputs.out;
+  if (recordsOutPath) {
+    const body = trial.observer_records.map((r) => JSON.stringify(r)).join('\n') + (trial.observer_records.length ? '\n' : '');
+    writePrivateFile(recordsOutPath, body);
+    report.records_out = recordsOutPath;
+  }
+
+  if (eventsOutPath) {
+    const body = events.map((e) => JSON.stringify(e)).join('\n') + (events.length ? '\n' : '');
+    writePrivateFile(eventsOutPath, body);
+    report.events_out = eventsOutPath;
+  }
+
+  if (outPath) {
+    writePrivateFile(outPath, `${JSON.stringify(report, null, 2)}\n`);
+    report.out = outPath;
+  }
+
+  if (flags.json) {
+    io.stdout(`${JSON.stringify(report, null, 2)}\n`);
+  } else {
+    const m = trial.metrics;
+    io.stdout(`Silent Trial: rule="${trial.rule_id}" (${loadedInput.sourceFormat})\n`);
+    io.stdout(`  verdict:          ${trial.verdict} (passed=${trial.passed})\n`);
+    io.stdout(`  non_interference: ${trial.non_interference.ok ? 'PASS (0 mismatches)' : `FAIL (${trial.non_interference.mismatches.length} mismatch(es))`}\n`);
+    io.stdout(`  sessions:         ${m.triggered_sessions}/${m.total_sessions} triggered (${(m.trigger_rate * 100).toFixed(1)}%)\n`);
+    io.stdout(`  opportunities:    ${m.opportunities} | proposed_actions: ${proposedActionsCount}\n`);
+    io.stdout(
+      `  responses:        within_window=${m.within_window}, late_pass=${m.late_pass}, miss=${m.misses}, incomplete=${m.incomplete}, unknown=${m.unknown}, unmeasured=${m.unmeasured}, none=${m.none}\n`,
+    );
+    if (m.audited_sample_count > 0 || trial.audit_sample_ids.length > 0) {
+      io.stdout(
+        `  audit:            ${m.audited_sample_count}/${trial.audit_sample_ids.length} classified${m.false_positive_rate != null ? ` (false_positive_rate=${(m.false_positive_rate * 100).toFixed(1)}%)` : ''}\n`,
+      );
+    }
+    if (trial.reasons.length > 0) {
+      io.stdout(`  reasons:\n${trial.reasons.map((r) => `    - ${r}`).join('\n')}\n`);
+    }
+    if (outPath) {
+      io.stdout(`Wrote silent trial JSON to ${outPath}\n`);
+    }
+    if (recordsOutPath) {
+      io.stdout(`Wrote observer records JSONL to ${recordsOutPath}\n`);
+    }
+    if (eventsOutPath) {
+      io.stdout(`Wrote normalized events JSONL to ${eventsOutPath}\n`);
+    }
+  }
+
+  return trial.non_interference.ok ? 0 : 1;
+}
+
+function cmdDistillDecide(flags, io) {
+  if (!flags.silent) {
+    io.stderr(
+      'Usage: modulator distill decide --silent <json> [--screen <json>] [--paired <json>] [--json]\n',
+    );
+    return 2;
+  }
+
+  const silentRaw = readJsonFileStrict(flags.silent, 'Silent trial JSON').value;
+  const silentTrial = isPlainObject(silentRaw?.silent_trial) ? silentRaw.silent_trial : silentRaw;
+  if (!isPlainObject(silentTrial) || typeof silentTrial.rule_id !== 'string' || !RE_SLUG.test(silentTrial.rule_id) ||
+      !Object.values(SILENT_TRIAL_VERDICTS).includes(silentTrial.verdict) ||
+      silentTrial.passed !== (silentTrial.verdict === SILENT_TRIAL_VERDICTS.ADVANCE)) {
+    throw new Error('Expected a silent trial report with a rule ID, verdict and matching passed flag.');
+  }
+  if (silentTrial.passed && (silentTrial.non_interference?.ok !== true ||
+      ['non_interference', 'false_positive', 'observability', 'headroom'].some(key => silentTrial.gates?.[key] !== true))) {
+    throw new Error('Advancing requires a complete silent trial with all gates passed.');
+  }
+  if (flags.paired && !flags.screen) throw new Error('--paired requires --screen for the same rule.');
+
+  let checkpointScreen = null;
+  if (flags.screen) {
+    const screenRaw = readJsonFileStrict(flags.screen, 'Checkpoint screen JSON').value;
+    checkpointScreen = isPlainObject(screenRaw?.checkpoint_screen) ? screenRaw.checkpoint_screen : screenRaw;
+    if (!isPlainObject(checkpointScreen) || checkpointScreen.rule_id !== silentTrial.rule_id ||
+        !['pass', 'fail', 'inconclusive'].includes(checkpointScreen.verdict) ||
+        checkpointScreen.passed !== (checkpointScreen.verdict === 'pass') ||
+        (checkpointScreen.passed && (checkpointScreen.new_tool_errors !== 0 ||
+          !Number.isFinite(checkpointScreen.conversion_lift) || checkpointScreen.conversion_lift <= 0))) {
+      throw new Error('Expected a checkpoint screen with a consistent outcome for the same rule.');
+    }
+  }
+
+  let pairedAnalysis = null;
+  if (flags.paired) {
+    const pairedRaw = readJsonFileStrict(flags.paired, 'Paired analysis JSON').value;
+    pairedAnalysis = isPlainObject(pairedRaw?.primary_comparison)
+      ? pairedRaw.primary_comparison
+      : isPlainObject(pairedRaw?.paired_analysis)
+        ? pairedRaw.paired_analysis
+        : pairedRaw;
+    if (!isPlainObject(pairedAnalysis) || pairedAnalysis.candidate_rule_id !== silentTrial.rule_id ||
+        !Object.values(PAIRED_VERDICTS).includes(pairedAnalysis.verdict)) {
+      throw new Error('Expected a paired analysis with a verdict for the same rule.');
+    }
+  }
+
+  const decision = decideRuleLifecycle({
+    silentTrial,
+    checkpointScreen,
+    pairedAnalysis,
+  });
+
+  if (flags.json) {
+    io.stdout(`${JSON.stringify({ ok: true, ...decision }, null, 2)}\n`);
+  } else {
+    io.stdout(`Distill Decision: rule="${decision.rule_id}"\n`);
+    io.stdout(`  recommendation: ${decision.recommendation}\n`);
+    io.stdout(`  stage_reached:  ${decision.stage_reached}\n`);
+    if (decision.reasons.length > 0) {
+      io.stdout(`  reasons:\n${decision.reasons.map((r) => `    - ${r}`).join('\n')}\n`);
+    }
+    if (decision.next_actions.length > 0) {
+      io.stdout(`  next_actions:\n${decision.next_actions.map((a) => `    - ${a}`).join('\n')}\n`);
+    }
+  }
+  return 0;
+}
+
+async function cmdDistill(positionals, flags, seenFlags, io) {
+  const sub = positionals[0];
+  if (!sub || !['mine', 'draft', 'trial', 'decide'].includes(sub)) {
+    io.stderr('Usage: modulator distill <mine|draft|trial|decide> [options]\n');
+    return 2;
+  }
+  if (sub === 'mine') return cmdDistillMine(positionals.slice(1), flags, io);
+  if (sub === 'draft') return cmdDistillDraft(positionals.slice(1), flags, seenFlags, io);
+  if (sub === 'trial') return cmdDistillTrial(flags, seenFlags, io);
+  return cmdDistillDecide(flags, io);
+}
+
+/**
+ * Execute the Pi Modulator v2 CLI programmatically or from argv.
+ *
+ * @param {string[]} argv Arguments after `node src/cli/modulator.mjs`
+ * @param {{ stdout?: (s: string) => void, stderr?: (s: string) => void }} [io]
+ * @returns {Promise<number>} Process exit code
+ */
+export async function runCli(argv = process.argv.slice(2), io = {}) {
+  const out = {
+    stdout: typeof io.stdout === 'function' ? io.stdout : (s) => process.stdout.write(s),
+    stderr: typeof io.stderr === 'function' ? io.stderr : (s) => process.stderr.write(s),
+  };
+
+  let parsed;
+  try {
+    parsed = parseCliArgs(argv);
+  } catch (err) {
+    out.stderr(`Error: ${err.message}\n`);
+    return 2;
+  }
+
+  const { positionals, flags, seenFlags } = parsed;
+  const [command, ...rest] = positionals;
+
+  if (!command || flags.help || command === 'help') {
+    out.stdout(HELP_TEXT);
+    return 0;
+  }
+
+  try {
+    if (command === 'detectors') return cmdDetectors(flags, out);
+    if (command === 'transforms') return cmdTransforms(flags, out);
+    if (command === 'facts') return cmdFacts(flags, out);
+    if (command === 'rule') return cmdRule(rest, flags, seenFlags, out);
+    if (command === 'distill') return await cmdDistill(rest, flags, seenFlags, out);
+    if (command === 'explain') return cmdExplain(flags, out);
+    if (command === 'trust') return cmdTrust(rest, flags, seenFlags, out);
+    if (command === 'replay') return cmdReplay(rest, flags, seenFlags, out);
+    if (command === 'scorecard') return cmdScorecard(rest, flags, out);
+    if (command === 'records') return cmdRecords(rest, flags, out);
+
+    out.stderr(`Unknown command "${command}". Run "modulator --help" for usage.\n`);
+    return 2;
+  } catch (err) {
+    if (flags.json) {
+      out.stdout(`${JSON.stringify({ ok: false, error: err?.message ?? String(err) }, null, 2)}\n`);
+    } else {
+      out.stderr(`Error: ${err?.message ?? String(err)}\n`);
+    }
+    return 1;
+  }
+}
+
+// Some Node 23 and early 24 releases predate import.meta.main.
+if (import.meta.main ?? (process.argv[1] && existsSync(process.argv[1]) &&
+    realpathSync(process.argv[1]) === fileURLToPath(import.meta.url))) {
+  const code = await runCli(process.argv.slice(2));
+  process.exitCode = code;
+}

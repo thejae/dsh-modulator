@@ -1,0 +1,589 @@
+// Isolated same-model Review execution for Pi Modulator v2.
+// Materializes a real isolated git worktree (or frozen snapshot) strictly outside
+// the builder checkout. The runner must confine its tools to the supplied
+// workspace and honor the abort signal. This is not an OS sandbox.
+// Enforces non-recursiveness, review pass caps, parent-task time/spend ceilings,
+// explicit opt-out, cancellation, and guaranteed worktree cleanup.
+
+import { execFileSync } from 'node:child_process';
+import {
+  cpSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readlinkSync,
+  realpathSync,
+  rmSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import {
+  FINDING_SEVERITY_SET,
+  REVIEW_OUTCOME_VERDICT_SET,
+} from '../../contracts/index.mjs';
+import {
+  captureGitObservation,
+  isPathOutsideCheckout,
+} from './observations.mjs';
+
+const DEFAULT_GIT_TIMEOUT_MS = 10_000;
+const DEFAULT_GIT_MAX_BUFFER = 8 * 1024 * 1024;
+
+function runGit(cwd, args, options = {}) {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: options.binary ? 'buffer' : 'utf8',
+    timeout: options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS,
+    maxBuffer: options.maxBuffer ?? DEFAULT_GIT_MAX_BUFFER,
+    input: options.input,
+    stdio: [options.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+  });
+}
+
+function sanitizeSegment(value, fallback = 'session') {
+  const cleaned = String(value ?? '').replace(/[^A-Za-z0-9._-]/g, '_');
+  return cleaned.length > 0 ? cleaned.slice(0, 64) : fallback;
+}
+
+/**
+ * Create a parent base directory strictly outside `checkoutDir` for isolated review workspaces.
+ */
+export function resolveExternalBaseDir(scratchDir, checkoutDir, label = 'review') {
+  const candidate = scratchDir
+    ? resolve(scratchDir, label)
+    : join(tmpdir(), `pi-modulator-${label}`);
+  if (!isPathOutsideCheckout(candidate, checkoutDir)) {
+    throw new Error(
+      `Isolated ${label} directory "${candidate}" must be strictly outside repository checkout "${resolve(checkoutDir)}"`,
+    );
+  }
+  mkdirSync(candidate, { recursive: true });
+  return candidate;
+}
+
+// Keep relative links local to the copy. Reject dangling links as well as
+// links to the builder or other external files before any probes can run.
+function validateWorkspaceLinks(root, dir = root) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      validateWorkspaceLinks(root, path);
+    } else if (entry.isSymbolicLink()) {
+      const target = readlinkSync(path);
+      if (isAbsolute(target) || isPathOutsideCheckout(realpathSync.native(path), root)) {
+        throw new Error('Review symlink leaves isolated workspace: ' + relative(root, path));
+      }
+    }
+  }
+}
+
+export function createIsolatedWorkspace({
+  cwd,
+  scratchDir = null,
+  sessionId = 'session',
+  preferWorktree = true,
+  timeoutMs = DEFAULT_GIT_TIMEOUT_MS,
+}) {
+  const absCwd = realpathSync.native(cwd);
+  const observation = captureGitObservation(absCwd, { timeoutMs });
+  const git = observation.git;
+  if (!git && observation.missing === 'git_status_failed') {
+    throw new Error('Cannot enumerate builder changes');
+  }
+  const root = git
+    ? runGit(absCwd, ['rev-parse', '--show-toplevel'], { timeoutMs }).replace(/\n$/, '')
+    : absCwd;
+  const baseDir = resolveExternalBaseDir(scratchDir, root, 'reviews');
+  const containerPath = mkdtempSync(join(baseDir, sanitizeSegment(sessionId) + '-'));
+  const cleanup = () => rmSync(containerPath, { recursive: true, force: true });
+  try {
+    const useGit = Boolean(preferWorktree && git?.head_sha);
+    const workspace = join(containerPath, useGit ? 'worktree' : 'snapshot');
+    if (useGit) {
+      // A linked worktree on the builder shares refs, hooks and config. Fetch
+      // just the base commit into a private repository owned by this review.
+      const repo = join(containerPath, 'repo.git');
+      runGit(containerPath, ['init', '--bare', '--template=', repo], { timeoutMs });
+      runGit(repo, ['fetch', '--no-tags', '--depth=1', root, git.head_sha], { timeoutMs });
+      runGit(repo, ['worktree', 'add', '--detach', workspace, git.head_sha], { timeoutMs });
+      const patch = runGit(root, [
+        'diff', '--no-ext-diff', '--no-textconv', '--binary', git.head_sha, '--',
+      ], { timeoutMs, binary: true });
+      if (patch.length) {
+        runGit(workspace, ['apply', '--whitespace=nowarn'], { timeoutMs, input: patch });
+      }
+
+      for (const path of git.untracked_files) {
+        const src = resolve(root, path);
+        const dest = resolve(workspace, path);
+        const stat = lstatSync(src);
+        if ((!stat.isFile() && !stat.isSymbolicLink()) || !isPathOutsideCheckout(dest, root) ||
+            isPathOutsideCheckout(dirname(dest), workspace)) {
+          throw new Error('Cannot safely mirror untracked path: ' + path);
+        }
+        mkdirSync(dirname(dest), { recursive: true });
+        cpSync(src, dest, { verbatimSymlinks: true, force: false, errorOnExist: true });
+      }
+    } else {
+      cpSync(root, workspace, {
+        recursive: true,
+        verbatimSymlinks: true,
+        filter(src) {
+          if (relative(root, src).split(sep).includes('.git')) return false;
+          const stat = lstatSync(src);
+          return stat.isDirectory() || stat.isFile() || stat.isSymbolicLink();
+        },
+      });
+    }
+    validateWorkspaceLinks(workspace);
+    return {
+      kind: useGit ? 'git_worktree' : 'snapshot',
+      workspacePath: join(workspace, relative(root, absCwd)),
+      containerPath,
+      gitDirty: git?.dirty,
+      headSha: git?.head_sha ?? null,
+      diffSha256: git?.diff_sha256 ?? null,
+      cleanup,
+    };
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+}
+
+function normalizeUsage(usage, fallbackElapsedMs) {
+  if (!usage || typeof usage !== 'object') {
+    return {
+      elapsed_ms: Math.max(0, Math.floor(fallbackElapsedMs)),
+    };
+  }
+  const out = {};
+  usage = {
+    input_tokens: usage.input,
+    output_tokens: usage.output,
+    cache_read_tokens: usage.cacheRead,
+    cache_write_tokens: usage.cacheWrite,
+    spend_usd: usage.cost?.total,
+    ...usage,
+  };
+  for (const field of ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens', 'elapsed_ms']) {
+    if (Object.hasOwn(usage, field)) {
+      const val = usage[field];
+      if (val === null) out[field] = null;
+      else if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+        out[field] = Math.floor(val);
+      }
+    }
+  }
+  if (!Object.hasOwn(out, 'elapsed_ms')) {
+    out.elapsed_ms = Math.max(0, Math.floor(fallbackElapsedMs));
+  }
+  if (Object.hasOwn(usage, 'spend_usd')) {
+    if (usage.spend_usd === null) out.spend_usd = null;
+    else if (typeof usage.spend_usd === 'number' && Number.isFinite(usage.spend_usd) && usage.spend_usd >= 0) {
+      out.spend_usd = usage.spend_usd;
+    }
+  }
+  return out;
+}
+
+function normalizeFindings(rawFindings) {
+  if (!Array.isArray(rawFindings)) return [];
+  const findings = [];
+  for (let i = 0; i < rawFindings.length; i++) {
+    const f = rawFindings[i];
+    if (!f || typeof f !== 'object') continue;
+    const rawSev = typeof f.severity === 'string' ? f.severity.toLowerCase() : '';
+    const severity = FINDING_SEVERITY_SET.has(rawSev)
+      ? rawSev
+      : rawSev === 'high'
+        ? 'blocking'
+        : rawSev === 'med' || rawSev === 'medium'
+          ? 'minor'
+          : 'advisory';
+    const summary = typeof f.summary === 'string' && f.summary.trim()
+      ? f.summary.trim().slice(0, 4000)
+      : typeof f.title === 'string' && f.title.trim()
+        ? f.title.trim().slice(0, 4000)
+        : `Finding ${i + 1}`;
+    const entry = {
+      ...(typeof f.id === 'string' && f.id.trim() ? { id: f.id.trim().slice(0, 128) } : {}),
+      severity,
+      summary,
+      ...(typeof f.path === 'string' && f.path.length <= 4096 ? { path: f.path } : {}),
+      ...(typeof f.line === 'number' && Number.isSafeInteger(f.line) && f.line >= 1 ? { line: f.line } : {}),
+    };
+    findings.push(entry);
+  }
+  return findings;
+}
+
+/**
+ * Build a concise repair prompt from a structured `review_result` for returning
+ * findings to the builder session.
+ */
+export function formatReviewFindingsForBuilder(reviewResult) {
+  if (!reviewResult) return '';
+  if (reviewResult.verdict === 'pass') return '';
+  const lines = [];
+  if (reviewResult.verdict === 'needs-fix') {
+    lines.push(
+      `[modulator review: needs-fix] Reviewer (${reviewResult.reviewer_session_id}) found issues to repair before finishing:`,
+    );
+    for (const f of reviewResult.findings ?? []) {
+      const loc = f.path ? ` (${f.path}${f.line ? `:${f.line}` : ''})` : '';
+      lines.push(`- [${f.severity}]${f.id ? ` ${f.id}` : ''}${loc}: ${f.summary}`);
+    }
+    if (reviewResult.summary) {
+      lines.push(`Summary: ${reviewResult.summary}`);
+    }
+    lines.push('Fix the findings above, re-verify your changes, and attempt completion again.');
+    return lines.join('\n');
+  }
+  lines.push(
+    `[modulator review: ${reviewResult.verdict}] Isolated review did not pass (${reviewResult.error ?? reviewResult.summary ?? 'no detail'}).`,
+  );
+  lines.push('Do not treat an incomplete or failed review as a pass; inspect and resolve before retrying.');
+  return lines.join('\n');
+}
+
+function makeReviewerSessionId(parentSessionId, passNumber) {
+  const safeParent = sanitizeSegment(parentSessionId, 'session').slice(0, 96);
+  return `${safeParent}-review-${passNumber}`.slice(0, 128);
+}
+
+/**
+ * Execute an isolated same-model review with strict budget, non-recursiveness,
+ * cancellation, timeout, and guaranteed worktree cleanup.
+ */
+export async function runIsolatedReview({
+  cwd,
+  scratchDir = null,
+  parentSessionId,
+  model,
+  reviewDepth = 0,
+  maxReviewDepth = 1,
+  currentReviewPasses = 0,
+  maxReviewPasses = 1,
+  allowReviewCalls = true,
+  prompt = '',
+  reviewBrief = null,
+  budgetLimits = {},
+  spentMs = 0,
+  spentUsd = 0,
+  reviewTimeoutMs = null,
+  signal = null,
+  preferWorktree = true,
+  clock = () => Date.now(),
+  reviewRunner = null,
+}) {
+  if (!allowReviewCalls) {
+    return {
+      ok: false,
+      delivered: false,
+      optOut: true,
+      failure_reason: 'Additional review calls disabled by configuration',
+      review_result: null,
+      elapsed_ms: 0,
+      spend_usd: 0,
+      isolationKind: null,
+      workspacePath: null,
+    };
+  }
+
+  if (reviewDepth >= maxReviewDepth) {
+    return {
+      ok: false,
+      delivered: false,
+      failure_reason: `Recursive review blocked (review_depth=${reviewDepth} >= max_review_depth=${maxReviewDepth})`,
+      review_result: null,
+      elapsed_ms: 0,
+      spend_usd: 0,
+      isolationKind: null,
+      workspacePath: null,
+    };
+  }
+
+  if (currentReviewPasses >= maxReviewPasses) {
+    return {
+      ok: false,
+      delivered: false,
+      failure_reason: `Review pass limit exhausted (${currentReviewPasses}/${maxReviewPasses})`,
+      review_result: null,
+      elapsed_ms: 0,
+      spend_usd: 0,
+      isolationKind: null,
+      workspacePath: null,
+    };
+  }
+
+  const maxSpendUsd = budgetLimits?.max_spend_usd ?? null;
+  if (typeof maxSpendUsd === 'number' && Number.isFinite(maxSpendUsd) && spentUsd >= maxSpendUsd) {
+    return {
+      ok: false,
+      delivered: false,
+      failure_reason: `Parent task spend budget exhausted ($${spentUsd.toFixed(4)} >= $${maxSpendUsd.toFixed(4)})`,
+      review_result: null,
+      elapsed_ms: 0,
+      spend_usd: 0,
+      isolationKind: null,
+      workspacePath: null,
+    };
+  }
+
+  const maxElapsedMs = budgetLimits?.max_elapsed_ms ?? null;
+  const remainingBudgetMs =
+    typeof maxElapsedMs === 'number' && Number.isFinite(maxElapsedMs)
+      ? maxElapsedMs - spentMs
+      : null;
+  if (remainingBudgetMs !== null && remainingBudgetMs <= 0) {
+    return {
+      ok: false,
+      delivered: false,
+      failure_reason: `Parent task time budget exhausted (${spentMs}ms >= ${maxElapsedMs}ms)`,
+      review_result: null,
+      elapsed_ms: 0,
+      spend_usd: 0,
+      isolationKind: null,
+      workspacePath: null,
+    };
+  }
+
+  if (typeof reviewRunner !== 'function') {
+    return {
+      ok: false,
+      delivered: false,
+      failure_reason: 'No isolated review runner configured on Pi adapter',
+      review_result: null,
+      elapsed_ms: 0,
+      spend_usd: 0,
+      isolationKind: null,
+      workspacePath: null,
+    };
+  }
+
+  const reviewerSessionId = makeReviewerSessionId(parentSessionId, currentReviewPasses + 1);
+
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      delivered: false,
+      failure_reason: 'Review cancelled before launch',
+      review_result: {
+        reviewer_session_id: reviewerSessionId,
+        verdict: 'cancelled',
+        findings: [],
+        summary: 'Review cancelled before launch.',
+        error: 'Cancelled before launch',
+        usage: { elapsed_ms: 0 },
+      },
+      elapsed_ms: 0,
+      spend_usd: 0,
+      isolationKind: null,
+      workspacePath: null,
+    };
+  }
+
+  const startedAt = clock();
+  const elapsed = () => Math.max(0, Math.floor(clock() - startedAt));
+  let workspace;
+  try {
+    workspace = createIsolatedWorkspace({
+      cwd,
+      scratchDir,
+      sessionId: reviewerSessionId,
+      preferWorktree,
+    });
+  } catch (err) {
+    const setupMs = elapsed();
+    return {
+      ok: false,
+      delivered: false,
+      failure_reason: `Failed to create isolated review workspace: ${String(err?.message ?? err)}`.slice(0, 1000),
+      review_result: {
+        reviewer_session_id: reviewerSessionId,
+        verdict: 'failed',
+        findings: [],
+        summary: 'Isolated review workspace setup failed.',
+        error: String(err?.message ?? err).slice(0, 2000),
+        usage: { elapsed_ms: setupMs },
+      },
+      elapsed_ms: setupMs,
+      spend_usd: 0,
+      isolationKind: null,
+      workspacePath: null,
+    };
+  }
+
+  const setupMs = elapsed();
+  const effectiveTimeoutMs = [remainingBudgetMs === null ? null : Math.max(0, remainingBudgetMs - setupMs), reviewTimeoutMs]
+    .filter((v) => typeof v === 'number' && Number.isFinite(v) && v >= 0)
+    .reduce((acc, v) => (acc === null ? v : Math.min(acc, v)), null);
+
+  const controller = new AbortController();
+  let timedOut = false;
+  let cancelled = false;
+  let timer = null;
+
+  const onParentAbort = () => {
+    cancelled = true;
+    controller.abort(signal?.reason ?? new Error('Review cancelled'));
+  };
+  if (signal) {
+    signal.addEventListener('abort', onParentAbort, { once: true });
+  }
+
+  const timeoutPromise = new Promise((_, reject) => {
+    if (effectiveTimeoutMs !== null) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        const err = new Error(`Review timed out after ${effectiveTimeoutMs}ms`);
+        err.code = 'REVIEW_TIMEOUT';
+        controller.abort(err);
+        reject(err);
+      }, effectiveTimeoutMs);
+    }
+  });
+
+  const abortPromise = new Promise((_, reject) => {
+    controller.signal.addEventListener(
+      'abort',
+      () => {
+        if (timedOut) return;
+        const err = new Error('Review cancelled');
+        err.code = 'REVIEW_CANCELLED';
+        reject(err);
+      },
+      { once: true },
+    );
+  });
+
+  try {
+    if (effectiveTimeoutMs === 0) {
+      timedOut = true;
+      throw new Error('Review time budget exhausted during workspace setup');
+    }
+    const runnerPromise = Promise.resolve().then(() =>
+      reviewRunner({
+        reviewerSessionId,
+        parentSessionId,
+        model,
+        role: 'review',
+        reviewDepth: reviewDepth + 1,
+        workspacePath: workspace.workspacePath,
+        isolationKind: workspace.kind,
+        headSha: workspace.headSha,
+        diffSha256: workspace.diffSha256,
+        prompt,
+        reviewBrief,
+        maxElapsedMs: effectiveTimeoutMs,
+        maxSpendUsd:
+          typeof maxSpendUsd === 'number' && Number.isFinite(maxSpendUsd)
+            ? Math.max(0, maxSpendUsd - spentUsd)
+            : null,
+        signal: controller.signal,
+      }),
+    );
+    // Prevent unhandled rejection if timeout/abort settles the race first.
+    runnerPromise.catch(() => {});
+
+    const rawResult = await Promise.race([runnerPromise, timeoutPromise, abortPromise]);
+    const elapsedMs = elapsed();
+    const usage = normalizeUsage(rawResult?.usage, elapsedMs - setupMs);
+    usage.elapsed_ms = Math.max(elapsedMs, setupMs + (usage.elapsed_ms ?? 0));
+    const spendUsd = typeof usage.spend_usd === 'number' ? usage.spend_usd : 0;
+
+    let failure;
+    let verdict = 'failed';
+    if (effectiveTimeoutMs !== null && usage.elapsed_ms - setupMs > effectiveTimeoutMs) {
+      verdict = 'timeout';
+      failure = 'Review exceeded the time budget';
+    } else if (maxSpendUsd !== null && spentUsd + spendUsd > maxSpendUsd) {
+      failure = 'Review exceeded the parent spend budget';
+    } else if (!REVIEW_OUTCOME_VERDICT_SET.has(rawResult?.verdict) ||
+               (rawResult.verdict === 'pass' && (!Array.isArray(rawResult.findings) || rawResult.error))) {
+      failure = 'Reviewer returned an invalid or missing verdict';
+    }
+    if (!failure && rawResult.verdict === 'pass' && workspace.gitDirty !== undefined) {
+      const current = captureGitObservation(cwd);
+      if (!current.git || current.missing || current.git.head_sha !== (workspace.headSha ?? undefined) ||
+          current.git.dirty !== workspace.gitDirty || (current.git.diff_sha256 ?? null) !== workspace.diffSha256) {
+        failure = 'Builder revision changed or could not be verified during review';
+      }
+    }
+    usage.elapsed_ms = Math.max(usage.elapsed_ms, elapsed());
+    if (remainingBudgetMs !== null && usage.elapsed_ms > remainingBudgetMs) {
+      verdict = 'timeout';
+      failure = 'Review exceeded the parent time budget';
+    }
+    if (failure) {
+      return {
+        ok: false,
+        delivered: false,
+        failure_reason: failure,
+        review_result: { reviewer_session_id: reviewerSessionId, verdict, findings: [], error: failure, usage },
+        elapsed_ms: usage.elapsed_ms,
+        spend_usd: spendUsd,
+        isolationKind: workspace.kind,
+        workspacePath: workspace.workspacePath,
+      };
+    }
+
+    const reviewResult = {
+      reviewer_session_id: reviewerSessionId,
+      verdict: rawResult.verdict,
+      findings: normalizeFindings(rawResult.findings),
+      ...(typeof rawResult.summary === 'string' ? { summary: rawResult.summary.slice(0, 8000) } : {}),
+      error: rawResult.error === undefined ? null : rawResult.error === null ? null : String(rawResult.error).slice(0, 2000),
+      usage,
+    };
+
+    if (reviewResult.verdict === 'pass' && reviewResult.findings.some(f => f.severity === 'blocking')) {
+      reviewResult.verdict = 'needs-fix';
+    }
+    const succeeded = reviewResult.verdict === 'pass' || reviewResult.verdict === 'needs-fix';
+    return {
+      ok: succeeded,
+      delivered: succeeded,
+      failure_reason: succeeded
+        ? null
+        : (reviewResult.error ?? `Review ended with verdict "${reviewResult.verdict}"`).slice(0, 1000),
+      review_result: reviewResult,
+      elapsed_ms: usage.elapsed_ms ?? elapsedMs,
+      spend_usd: spendUsd,
+      isolationKind: workspace.kind,
+      workspacePath: workspace.workspacePath,
+    };
+  } catch (err) {
+    const elapsedMs = Math.max(0, Math.floor(clock() - startedAt));
+    const verdict = timedOut || err?.code === 'REVIEW_TIMEOUT'
+      ? 'timeout'
+      : cancelled || signal?.aborted || err?.code === 'REVIEW_CANCELLED'
+        ? 'cancelled'
+        : 'failed';
+    const errMsg = String(err?.message ?? err).slice(0, 2000);
+    const reviewResult = {
+      reviewer_session_id: reviewerSessionId,
+      verdict,
+      findings: [],
+      summary: `Isolated review ${verdict}: ${errMsg}`.slice(0, 8000),
+      error: errMsg,
+      usage: { elapsed_ms: elapsedMs },
+    };
+    return {
+      ok: false,
+      delivered: false,
+      failure_reason: errMsg.slice(0, 1000),
+      review_result: reviewResult,
+      elapsed_ms: elapsedMs,
+      spend_usd: 0,
+      isolationKind: workspace.kind,
+      workspacePath: workspace.workspacePath,
+    };
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onParentAbort);
+    workspace.cleanup();
+  }
+}

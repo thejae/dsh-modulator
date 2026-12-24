@@ -1,0 +1,60 @@
+{
+  "description": "Golden behavioral scenarios for Wave 1 engine, conflict resolution, obligation tracking, silent trials, and deterministic replay.",
+  "scenarios": [
+    {
+      "id": "obligation-armed-despite-turn-budget-cap",
+      "guarantees": [4, 5],
+      "description": "When turn mid-session message budget is exhausted, the tell is suppressed with turn_budget_exhausted, but the migration-needs-rollback obligation still arms and blocks finish until rollback_verified passes (recording late_pass if after within_turns).",
+      "expected": {
+        "tell_decision_status": "suppressed",
+        "tell_suppression_reason": "turn_budget_exhausted",
+        "obligation_armed": true,
+        "finish_before_verification": "refuse",
+        "response_after_late_verification": "late_pass",
+        "cleared_finish_gate": true
+      }
+    },
+    {
+      "id": "simultaneous-matches-conflict-resolution",
+      "guarantees": [5],
+      "description": "Simultaneous matches resolve deterministically: refusal beats change/review; multiple unresolved finish refusals combine into one refusal before review launches; at most one change applies per target; ties break by team > stack > universal then stable rule ID.",
+      "expected": {
+        "tool_call_refuse_beats_change": true,
+        "tool_result_max_changes_per_target": 1,
+        "finish_refusals_combined_before_review": true,
+        "tie_break_order": ["team", "stack", "universal", "stable_rule_id"]
+      }
+    },
+    {
+      "id": "silent-trial-zero-side-effects",
+      "guarantees": [3, 4],
+      "description": "Silent mode records proposed delivery with injected_bytes = 0, measures the same response window from proposed delivery, and never delivers prompts, tool rewrites, refusals, or review subsessions.",
+      "expected": {
+        "mode": "silent",
+        "delivery_status": "proposed",
+        "injected_bytes": 0,
+        "blocks_completion": false
+      }
+    },
+    {
+      "id": "cancelled-or-missing-observation-never-passes",
+      "guarantees": [3],
+      "description": "A cancelled run, timeout, or missing observation marks the trace incomplete and records response as unknown or incomplete — never within_window or late_pass.",
+      "expected": {
+        "trace_incomplete": true,
+        "allowed_response_statuses": ["unknown", "incomplete"],
+        "cleared_finish_gate": false
+      }
+    },
+    {
+      "id": "separate-start-budget-and-stable-prefix",
+      "guarantees": [4],
+      "description": "Start messages use budgets.start (exempt from mid_session.max_messages_per_turn) and stay in prompt_position=start_prefix, while mid-session messages share budgets.mid_session across all calls and packs in a turn at turn_tail/tool_result.",
+      "expected": {
+        "start_prompt_position": "start_prefix",
+        "mid_session_prompt_positions": ["turn_tail", "tool_result"],
+        "start_consumes_mid_session_budget": false
+      }
+    }
+  ]
+}

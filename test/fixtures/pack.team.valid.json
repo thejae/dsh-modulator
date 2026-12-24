@@ -1,0 +1,42 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "acme-repo-rules",
+  "layer": "team",
+  "version": "0.1.0",
+  "owner": "acme-platform",
+  "digest": "sha256:e5d9a6a4d7bb5f74d03835b5cedf5dd62f9c07ba28a5592905ab114275b39720",
+  "description": "Team repository rule pack fixture with the migration rollback obligation and explicit universal rule disablement.",
+  "disabled_rules": [
+    "batch-calls"
+  ],
+  "rules": [
+    {
+      "id": "migration-needs-rollback",
+      "pack": "team",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit",
+          "write"
+        ],
+        "path": "db/migrations/**",
+        "detector": "edit_applied"
+      },
+      "do": {
+        "tell": "Verify rollback for this migration in a disposable test database."
+      },
+      "expect": {
+        "detector": "rollback_verified",
+        "within_turns": 10
+      },
+      "if_ignored": {
+        "refuse": "Provide a passing rollback check for the current migration or report what blocked verification."
+      },
+      "tags": [
+        "database",
+        "migration"
+      ]
+    }
+  ]
+}

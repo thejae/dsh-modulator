@@ -2,7 +2,7 @@
 name: modulator-spec
 description: Write a self-contained spec.md from repository code, with shared contracts, numbered REQ-* requirements, and runnable verification commands. Invoke via /skill:modulator-spec.
 disable-model-invocation: true
-license: GPL-3.0-only
+license: Apache-2.0
 ---
 
 # Modulator Spec
@@ -34,7 +34,7 @@ Resolve ordinary engineering choices directly from repository conventions, exist
 
 ## Step 2: Author `spec.md` (Exact Compatible Structure)
 
-Write the spec using the exact top-level heading structure parsed by `@pathguided/pi-modulator` (`src/spec-parser.mjs`):
+Write the spec using the exact top-level heading structure parsed by `@pathguided/modulator` (`src/spec-parser.mjs`):
 
 ```markdown
 # <Feature Title>

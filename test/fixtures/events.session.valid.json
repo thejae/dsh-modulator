@@ -1,0 +1,294 @@
+[
+  {
+    "schema_version": "pathguided-modulator-event/v2",
+    "session_id": "sess-build-001",
+    "phase": "build-1",
+    "role": "build",
+    "turn": 0,
+    "seq": 0,
+    "type": "start",
+    "model": "openrouter/deepseek/deepseek-v3.2:thinking",
+    "call_id": null,
+    "start": {
+      "mode": "active",
+      "task_id": "task-migrations-42",
+      "parent_session_id": null,
+      "review_depth": 0,
+      "prompt_prefix_sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "observations": {
+      "elapsed_ms": 0,
+      "facts": {
+        "facts": "node v22.19.0; postgres 17 available; git clean on main"
+      }
+    },
+    "timestamp": "2026-12-23T01:00:00Z"
+  },
+  {
+    "schema_version": "pathguided-modulator-event/v2",
+    "session_id": "sess-build-001",
+    "phase": "build-1",
+    "role": "build",
+    "turn": 1,
+    "seq": 1,
+    "type": "tool_call",
+    "model": "openrouter/deepseek/deepseek-v3.2:thinking",
+    "call_id": "call-001",
+    "tool": "edit",
+    "path": "db/migrations/001_init.sql",
+    "input": {
+      "path": "db/migrations/001_init.sql",
+      "old_text": "CREATE TABLE users (id INT);",
+      "new_text": "CREATE TABLE users (id BIGINT PRIMARY KEY);"
+    },
+    "call_index": 0,
+    "turn_call_count": 1,
+    "observations": {
+      "elapsed_ms": 3400
+    },
+    "timestamp": "2026-12-23T01:00:03.400Z"
+  },
+  {
+    "schema_version": "pathguided-modulator-event/v2",
+    "session_id": "sess-build-001",
+    "phase": "build-1",
+    "role": "build",
+    "turn": 1,
+    "seq": 2,
+    "type": "tool_result",
+    "call_id": "call-001",
+    "tool": "edit",
+    "path": "db/migrations/001_init.sql",
+    "is_error": true,
+    "exit_code": null,
+    "output_excerpt": "Error: old text did not match db/migrations/001_init.sql",
+    "output_bytes": 55,
+    "output_lines": 1,
+    "truncated": false,
+    "call_index": 0,
+    "turn_call_count": 1,
+    "observations": {
+      "elapsed_ms": 3600,
+      "file_excerpts": [
+        {
+          "path": "db/migrations/001_init.sql",
+          "start_line": 1,
+          "end_line": 3,
+          "content": "CREATE TABLE users (\n  id SERIAL PRIMARY KEY\n);",
+          "truncated": false,
+          "parse_ok": true,
+          "content_sha256": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+        }
+      ],
+      "facts": {
+        "current": "CREATE TABLE users (\n  id SERIAL PRIMARY KEY\n);"
+      }
+    },
+    "usage": {
+      "input_tokens": 12400,
+      "output_tokens": 310,
+      "cache_read_tokens": 9600,
+      "cache_write_tokens": 400,
+      "elapsed_ms": 3600,
+      "spend_usd": 0.0042
+    },
+    "timestamp": "2026-12-23T01:00:03.600Z"
+  },
+  {
+    "schema_version": "pathguided-modulator-event/v2",
+    "session_id": "sess-build-001",
+    "phase": "build-1",
+    "role": "build",
+    "turn": 2,
+    "seq": 3,
+    "type": "tool_result",
+    "call_id": "call-002",
+    "tool": "edit",
+    "path": "db/migrations/001_init.sql",
+    "is_error": false,
+    "exit_code": null,
+    "output_excerpt": "Updated db/migrations/001_init.sql",
+    "output_bytes": 34,
+    "output_lines": 1,
+    "truncated": false,
+    "call_index": 0,
+    "turn_call_count": 2,
+    "observations": {
+      "elapsed_ms": 8200,
+      "git": {
+        "head_sha": "d31263d",
+        "branch": "feat/migrations",
+        "dirty": true,
+        "changed_files": ["db/migrations/001_init.sql"],
+        "untracked_files": [],
+        "diff_lines": 6,
+        "diff_sha256": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+        "diff_read_sha256": null
+      }
+    },
+    "timestamp": "2026-12-23T01:00:08.200Z"
+  },
+  {
+    "schema_version": "pathguided-modulator-event/v2",
+    "session_id": "sess-build-001",
+    "phase": "build-1",
+    "role": "build",
+    "turn": 3,
+    "seq": 4,
+    "type": "tool_result",
+    "call_id": "call-003",
+    "tool": "bash",
+    "command": "npm run db:test-rollback -- db/migrations/001_init.sql",
+    "is_error": false,
+    "exit_code": 0,
+    "output_excerpt": "Migration up OK\nRollback down OK\nRe-apply OK",
+    "output_bytes": 24576,
+    "output_lines": 420,
+    "truncated": true,
+    "call_index": 0,
+    "turn_call_count": 1,
+    "observations": {
+      "elapsed_ms": 14900,
+      "test_runs": [
+        {
+          "command": "npm run db:test-rollback -- db/migrations/001_init.sql",
+          "passed": true,
+          "exit_code": 0,
+          "target": "db/migrations/001_init.sql",
+          "revision_sha256": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+          "passed_cases": ["up", "down", "reapply"],
+          "failed_cases": []
+        }
+      ]
+    },
+    "timestamp": "2026-12-23T01:00:14.900Z"
+  },
+  {
+    "schema_version": "pathguided-modulator-event/v2",
+    "session_id": "sess-build-001",
+    "phase": "build-1",
+    "role": "build",
+    "turn": 4,
+    "seq": 5,
+    "type": "finish",
+    "finish_status": "attempt",
+    "finish_kind": "completion_tool",
+    "observations": {
+      "elapsed_ms": 21000,
+      "git": {
+        "head_sha": "d31263d",
+        "dirty": true,
+        "changed_files": ["db/migrations/001_init.sql"],
+        "diff_lines": 6,
+        "diff_sha256": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+        "diff_read_sha256": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+      },
+      "facts": {
+        "review_brief": "Review db/migrations/001_init.sql for rollback safety and index locks."
+      }
+    },
+    "timestamp": "2026-12-23T01:00:21Z"
+  },
+  {
+    "schema_version": "pathguided-modulator-event/v2",
+    "session_id": "sess-build-001",
+    "phase": "review-1",
+    "role": "review",
+    "turn": 5,
+    "seq": 6,
+    "type": "finish",
+    "finish_status": "attempt",
+    "finish_kind": "review_verdict",
+    "verdict": "needs-fix",
+    "review_result": {
+      "reviewer_session_id": "sess-review-001",
+      "verdict": "needs-fix",
+      "findings": [
+        {
+          "id": "F-1",
+          "severity": "blocking",
+          "summary": "Missing DROP TABLE IF EXISTS in rollback script.",
+          "path": "db/migrations/001_init.sql",
+          "line": 12
+        }
+      ],
+      "summary": "One blocking rollback defect found.",
+      "error": null,
+      "usage": {
+        "input_tokens": 8200,
+        "output_tokens": 410,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 8200,
+        "elapsed_ms": 11500,
+        "spend_usd": 0.0051
+      }
+    },
+    "timestamp": "2026-12-23T01:00:33Z"
+  },
+  {
+    "schema_version": "pathguided-modulator-event/v2",
+    "session_id": "sess-build-001",
+    "phase": "repair-1",
+    "role": "build",
+    "turn": 8,
+    "seq": 7,
+    "type": "finish",
+    "finish_status": "accepted",
+    "finish_kind": "completion_tool",
+    "review_result": {
+      "reviewer_session_id": "sess-review-002",
+      "verdict": "pass",
+      "findings": [],
+      "summary": "All findings resolved and rollback verified."
+    },
+    "timestamp": "2026-12-23T01:00:55Z"
+  },
+  {
+    "schema_version": "pathguided-modulator-event/v2",
+    "session_id": "sess-cancelled-002",
+    "phase": "build-1",
+    "role": "build",
+    "turn": 12,
+    "seq": 24,
+    "type": "finish",
+    "finish_status": "cancelled",
+    "finish_kind": "stop",
+    "reason": "User interrupted session with Ctrl-C",
+    "observations": {
+      "elapsed_ms": 94000,
+      "missing_observations": ["git_diff_after_cancel"]
+    },
+    "incomplete_reason": "Session cancelled before pending obligation deadline elapsed",
+    "timestamp": "2026-12-23T01:05:00Z"
+  },
+  {
+    "schema_version": "pathguided-modulator-event/v2",
+    "session_id": "sess-timeout-003",
+    "phase": "build-1",
+    "role": "build",
+    "turn": 368,
+    "seq": 740,
+    "type": "finish",
+    "finish_status": "timeout",
+    "finish_kind": "stop",
+    "reason": "Wall-clock task budget (45.0m) expired mid-command (exit 143)",
+    "observations": {
+      "elapsed_ms": 2700000
+    },
+    "incomplete_reason": "Process terminated by wall-clock timeout mid-command",
+    "timestamp": "2026-12-23T01:45:00Z"
+  },
+  {
+    "schema_version": "pathguided-modulator-event/v2",
+    "session_id": "sess-chat-004",
+    "phase": "chat",
+    "role": "chat",
+    "turn": 1,
+    "seq": 1,
+    "type": "finish",
+    "finish_status": "accepted",
+    "finish_kind": "reply",
+    "reason": "Ordinary chat reply completed with no open obligations",
+    "timestamp": "2026-12-23T02:00:01Z"
+  }
+]

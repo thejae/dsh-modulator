@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://pathguided.ai/schemas/modulator-profile/v1.json",
-  "title": "PathGuided Pi Modulator Declarative Profile (v1)",
-  "description": "Strictly declarative model-specific modulation profile for @pathguided/pi-modulator. Zero executable code, zero shell commands, zero arbitrary regexes.",
+  "title": "PathGuided Modulator Declarative Profile (v1)",
+  "description": "Strictly declarative model-specific modulation profile for @pathguided/modulator. Zero executable code, zero shell commands, zero arbitrary regexes.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -40,7 +40,7 @@
       "properties": {
         "selector": {
           "type": "string",
-          "pattern": "^[a-z0-9._-]+/[a-zA-Z0-9._:-]+$"
+          "pattern": "^[a-z0-9._-]+/[a-zA-Z0-9._:-]+(?:/[a-zA-Z0-9._:-]+)*$"
         },
         "provider": {
           "type": "string",
@@ -48,7 +48,7 @@
         },
         "model_id": {
           "type": "string",
-          "pattern": "^[a-zA-Z0-9._:-]+$"
+          "pattern": "^[a-zA-Z0-9._:-]+(?:/[a-zA-Z0-9._:-]+)*$"
         },
         "wire_api": {
           "type": "string",
@@ -66,7 +66,7 @@
           "maxItems": 32,
           "items": {
             "type": "string",
-            "pattern": "^[a-z0-9._-]+/[a-zA-Z0-9._:-]+$"
+            "pattern": "^[a-z0-9._-]+/[a-zA-Z0-9._:-]+(?:/[a-zA-Z0-9._:-]+)*$"
           }
         }
       }

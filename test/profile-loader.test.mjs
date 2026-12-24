@@ -445,3 +445,52 @@ describe('loadProfile()', () => {
     }
   });
 });
+
+describe('namespaced model IDs', () => {
+  it('accepts provider-qualified model IDs with additional slash segments', async () => {
+    const { obj } = await loadReferenceRaw();
+    const namespaced = structuredClone(obj);
+    namespaced.profile_id = 'opengateway-eco-v2';
+    namespaced.match = {
+      selector: 'opengateway/deepseek/deepseek-v4.1-flash-eco',
+      provider: 'opengateway',
+      model_id: 'deepseek/deepseek-v4.1-flash-eco',
+      wire_api: 'openai-completions',
+      aliases: ['opengateway/deepseek/deepseek-v4.1-flash-eco:thinking'],
+    };
+
+    const res = validateProfile(namespaced);
+    assert.equal(res.ok, true, `Expected valid profile, got errors: ${res.errors.join('; ')}`);
+    assert.equal(matchesModel(namespaced, 'opengateway', 'deepseek/deepseek-v4.1-flash-eco'), true);
+    assert.equal(matchesModel(namespaced, 'opengateway', 'deepseek/deepseek-v4.1-flash-eco:max'), true);
+    assert.equal(matchesModel(namespaced, 'opengateway', 'deepseek/deepseek-v4.1-flash-ultrafast'), false);
+    assert.equal(matchesModel(namespaced, 'deepseek', 'deepseek-flash'), false);
+    assert.equal(matchesModel(namespaced, 'opengateway', namespaced.match.selector), true);
+    namespaced.match.selector = 'gateway/gateway/model';
+    namespaced.match.provider = 'gateway';
+    namespaced.match.model_id = 'gateway/model';
+    assert.equal(validateProfile(namespaced).ok, true);
+    assert.equal(matchesModel(namespaced, 'gateway', 'gateway/model:max'), true);
+    assert.equal(matchesModel(namespaced, 'gateway', 'model'), false);
+  });
+
+  it('still rejects empty or doubled slash segments in selectors and model IDs', async () => {
+    const { obj } = await loadReferenceRaw();
+    for (const bad of [
+      { selector: 'opengateway//deepseek', model_id: 'deepseek' },
+      { selector: '/opengateway/deepseek', model_id: 'deepseek' },
+      { selector: 'opengateway/deepseek/', model_id: 'deepseek' },
+      { selector: 'opengateway/deepseek', model_id: 'deepseek//eco' },
+      { selector: 'opengateway/deepseek', model_id: 'deepseek/' },
+      { selector: 'opengateway/deepseek', model_id: '/deepseek' },
+    ]) {
+      const candidate = structuredClone(obj);
+      candidate.match.selector = bad.selector;
+      candidate.match.provider = bad.selector.replace(/^\/+/, '').split('/')[0];
+      candidate.match.model_id = bad.model_id;
+      candidate.match.aliases = [];
+      const res = validateProfile(candidate);
+      assert.equal(res.ok, false, `Expected rejection for selector=${bad.selector} model_id=${bad.model_id}`);
+    }
+  });
+});

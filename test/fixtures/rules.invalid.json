@@ -1,0 +1,241 @@
+[
+  {
+    "name": "unknown-top-level-key",
+    "expected_code": "UNKNOWN_KEY",
+    "rule": {
+      "id": "bad-top-key",
+      "pack": "team",
+      "priority": 99,
+      "when": { "event": "tool_result" },
+      "do": { "tell": "Hello" }
+    }
+  },
+  {
+    "name": "unknown-when-key",
+    "expected_code": "UNKNOWN_KEY",
+    "rule": {
+      "id": "bad-when-key",
+      "pack": "team",
+      "when": { "event": "tool_result", "libary": "react" },
+      "do": { "tell": "Hello" }
+    }
+  },
+  {
+    "name": "unknown-event",
+    "expected_code": "INVALID_ENUM",
+    "rule": {
+      "id": "bad-event",
+      "pack": "team",
+      "when": { "event": "before_commit" },
+      "do": { "tell": "Hello" }
+    }
+  },
+  {
+    "name": "incompatible-event-action-review-on-tool-result",
+    "expected_code": "INCOMPATIBLE_EVENT_ACTION",
+    "rule": {
+      "id": "review-on-tool-result",
+      "pack": "universal",
+      "when": { "event": "tool_result", "role": "build" },
+      "do": { "review": "{review_brief}" }
+    }
+  },
+  {
+    "name": "incompatible-event-action-refuse-on-tool-result",
+    "expected_code": "INCOMPATIBLE_EVENT_ACTION",
+    "rule": {
+      "id": "refuse-on-tool-result",
+      "pack": "universal",
+      "when": { "event": "tool_result", "role": "build" },
+      "do": { "refuse": "Too late to refuse after execution." }
+    }
+  },
+  {
+    "name": "incompatible-event-action-tell-on-finish",
+    "expected_code": "INCOMPATIBLE_EVENT_ACTION",
+    "rule": {
+      "id": "tell-on-finish",
+      "pack": "universal",
+      "when": { "event": "finish", "role": "build" },
+      "do": { "tell": "Cannot tell on finish." }
+    }
+  },
+  {
+    "name": "incompatible-role-review-on-chat",
+    "expected_code": "INCOMPATIBLE_ROLE_ACTION",
+    "rule": {
+      "id": "review-on-chat",
+      "pack": "universal",
+      "when": { "event": "finish", "role": "chat" },
+      "do": { "review": "{review_brief}" }
+    }
+  },
+  {
+    "name": "unknown-detector",
+    "expected_code": "UNKNOWN_DETECTOR",
+    "requires_registry": true,
+    "rule": {
+      "id": "missing-detector",
+      "pack": "team",
+      "when": { "event": "tool_result", "detector": "does_not_exist" },
+      "do": { "tell": "Trigger" }
+    }
+  },
+  {
+    "name": "unimplemented-detector-at-activation",
+    "expected_code": "UNKNOWN_DETECTOR",
+    "requires_registry": true,
+    "require_detector_impl": true,
+    "rule": {
+      "id": "preview-only-detector",
+      "pack": "universal",
+      "when": { "event": "tool_result", "detector": "unimplemented_preview_detector" },
+      "do": { "tell": "Trigger" }
+    }
+  },
+  {
+    "name": "invalid-detector-param",
+    "expected_code": "INVALID_DETECTOR_PARAM",
+    "requires_registry": true,
+    "rule": {
+      "id": "bad-detector-param",
+      "pack": "universal",
+      "when": {
+        "event": "tool_result",
+        "detector": "single_call_streak",
+        "params": { "min": 1 }
+      },
+      "do": { "tell": "Batch calls" }
+    }
+  },
+  {
+    "name": "params-without-detector",
+    "expected_code": "MISSING_REQUIRED",
+    "rule": {
+      "id": "params-no-detector",
+      "pack": "team",
+      "when": { "event": "tool_result", "params": { "min": 4 } },
+      "do": { "tell": "Orphan params" }
+    }
+  },
+  {
+    "name": "unknown-transform",
+    "expected_code": "UNKNOWN_TRANSFORM",
+    "requires_registry": true,
+    "rule": {
+      "id": "bad-transform",
+      "pack": "universal",
+      "when": { "event": "tool_result" },
+      "do": { "change": "shell_eval_transform" }
+    }
+  },
+  {
+    "name": "incompatible-transform-target",
+    "expected_code": "INCOMPATIBLE_TRANSFORM_TARGET",
+    "requires_registry": true,
+    "rule": {
+      "id": "output-transform-on-input",
+      "pack": "universal",
+      "when": { "event": "tool_call", "tool": ["read"] },
+      "do": { "change": "store_and_reference" }
+    }
+  },
+  {
+    "name": "unknown-fact-placeholder",
+    "expected_code": "UNKNOWN_FACT",
+    "requires_registry": true,
+    "rule": {
+      "id": "unknown-fact",
+      "pack": "team",
+      "when": { "event": "tool_result" },
+      "do": { "tell": "Unknown fact: {nope}" }
+    }
+  },
+  {
+    "name": "malformed-fact-placeholder-hyphen",
+    "expected_code": "MALFORMED_PLACEHOLDER",
+    "rule": {
+      "id": "bad-placeholder-hyphen",
+      "pack": "team",
+      "when": { "event": "tool_result" },
+      "do": { "tell": "Malformed: {review-brief}" }
+    }
+  },
+  {
+    "name": "malformed-fact-placeholder-unclosed",
+    "expected_code": "MALFORMED_PLACEHOLDER",
+    "rule": {
+      "id": "bad-placeholder-unclosed",
+      "pack": "team",
+      "when": { "event": "tool_result" },
+      "do": { "tell": "Unclosed {facts" }
+    }
+  },
+  {
+    "name": "if-ignored-without-expect",
+    "expected_code": "MISSING_EXPECT_FOR_IF_IGNORED",
+    "rule": {
+      "id": "orphan-if-ignored",
+      "pack": "team",
+      "when": { "event": "tool_result" },
+      "do": { "tell": "Remember this." },
+      "if_ignored": { "refuse": "Blocked without expect." }
+    }
+  },
+  {
+    "name": "expect-both-detector-and-command",
+    "expected_code": "INVALID_EXPECT_CHECK",
+    "rule": {
+      "id": "ambiguous-expect",
+      "pack": "team",
+      "when": { "event": "tool_result" },
+      "do": { "tell": "Check it." },
+      "expect": { "detector": "edit_succeeded", "command": "npm test" }
+    }
+  },
+  {
+    "name": "expect-command-with-detector-params",
+    "expected_code": "INVALID_EXPECT_CHECK",
+    "rule": {
+      "id": "command-params",
+      "pack": "team",
+      "when": { "event": "tool_result" },
+      "do": { "tell": "Check it." },
+      "expect": { "command": "npm test", "params": { "min": 2 } }
+    }
+  },
+  {
+    "name": "empty-model-condition",
+    "expected_code": "MISSING_REQUIRED",
+    "rule": {
+      "id": "empty-model-cond",
+      "pack": "universal",
+      "when": { "event": "tool_result", "model": {} },
+      "do": { "tell": "Empty model filter" }
+    }
+  },
+  {
+    "name": "unsupported-capability-refuse-finish-no-downgrade",
+    "expected_code": "UNSUPPORTED_CAPABILITY",
+    "requires_limited_capabilities": true,
+    "rule": {
+      "id": "needs-refuse-finish",
+      "pack": "team",
+      "when": { "event": "tool_result", "detector": "edit_applied" },
+      "do": { "tell": "Verify rollback." },
+      "expect": { "detector": "rollback_verified", "within_turns": 10 },
+      "if_ignored": { "refuse": "Provide passing rollback verification." }
+    }
+  },
+  {
+    "name": "unsupported-capability-isolated-review",
+    "expected_code": "UNSUPPORTED_CAPABILITY",
+    "requires_limited_capabilities": true,
+    "rule": {
+      "id": "needs-isolated-review",
+      "pack": "universal",
+      "when": { "event": "finish", "role": "build", "detector": "diff_not_reviewed" },
+      "do": { "review": "{review_brief}" }
+    }
+  }
+]

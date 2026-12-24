@@ -1,0 +1,56 @@
+{
+  "schema_version": "pathguided-modulator-adapter-capabilities/v2",
+  "adapter_id": "opencode-minimal",
+  "adapter_version": "0.1.0",
+  "display_name": "Limited Tell-Only Adapter",
+  "capabilities": {
+    "tell": true,
+    "change_input": false,
+    "change_output": true,
+    "refuse_call": false,
+    "refuse_finish": false,
+    "isolated_review": false,
+    "cancel_observation": true
+  },
+  "storage": {
+    "artifact_dir_outside_checkout": true,
+    "local_records_default": true
+  },
+  "budgets": {
+    "start": {
+      "max_bytes": 4096,
+      "max_tokens": 1000,
+      "max_messages": 4,
+      "stable_prefix": true
+    },
+    "mid_session": {
+      "max_messages_per_turn": 2,
+      "max_bytes_per_turn": 2048,
+      "default_cooldown_turns": 5,
+      "append_at_turn_tail": true
+    },
+    "retries": {
+      "max_tool_refusals_per_session": 0,
+      "max_finish_refusals_per_session": 0,
+      "max_refusals_per_unresolved_state": 1,
+      "max_review_passes_per_session": 0,
+      "max_review_depth": 0
+    },
+    "parent_task_limits": {
+      "max_elapsed_ms": null,
+      "max_spend_usd": null,
+      "charge_reviews_and_retries": true
+    }
+  },
+  "conflict_resolution": {
+    "action_precedence": ["refuse", "change", "review", "tell"],
+    "combine_finish_refusals": true,
+    "finish_refusals_before_review": true,
+    "max_changes_per_target": 1,
+    "pack_precedence": ["team", "stack", "universal"],
+    "tie_breaker": "stable_rule_id",
+    "message_cap_exempts_refusal": true,
+    "message_cap_exempts_obligation_arming": true,
+    "fail_closed_on_missing_capability": true
+  }
+}

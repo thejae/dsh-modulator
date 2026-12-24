@@ -1,0 +1,172 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-universal",
+  "layer": "universal",
+  "version": "2.0.0",
+  "owner": "pathguided",
+  "digest": "sha256:a6d6deff41e25a1b4113fa58ffdbb9281911bfd021b81e3393d319d8562c3f04",
+  "description": "Golden universal rule pack fixture covering start, tool_call, tool_result, finish, model exclusions, transforms, and isolated review.",
+  "rules": [
+    {
+      "id": "environment-facts",
+      "pack": "universal",
+      "when": {
+        "event": "start",
+        "role": "build",
+        "detector": "always"
+      },
+      "do": {
+        "tell": "{facts}"
+      },
+      "tags": [
+        "start",
+        "context"
+      ]
+    },
+    {
+      "id": "edit-mismatch",
+      "pack": "universal",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit"
+        ],
+        "detector": "edit_did_not_match"
+      },
+      "do": {
+        "tell": "The target text differs. Current text:\n{current}"
+      },
+      "expect": {
+        "detector": "edit_succeeded",
+        "within_turns": 3
+      },
+      "limit": {
+        "cooldown_turns": 2
+      },
+      "tags": [
+        "recovery",
+        "edit"
+      ]
+    },
+    {
+      "id": "batch-calls",
+      "pack": "universal",
+      "when": {
+        "event": "tool_result",
+        "role": [
+          "build",
+          "review"
+        ],
+        "model": {
+          "exclude": [
+            "claude-opus-*",
+            "gpt-5*"
+          ]
+        },
+        "detector": "single_call_streak",
+        "params": {
+          "min": 4
+        }
+      },
+      "do": {
+        "tell": "Issue independent reads, edits, and checks together."
+      },
+      "expect": {
+        "detector": "batched_turn",
+        "within_turns": 3
+      },
+      "limit": {
+        "per_session": 2,
+        "cooldown_turns": 5
+      },
+      "tags": [
+        "efficiency"
+      ]
+    },
+    {
+      "id": "block-root-traversal",
+      "pack": "universal",
+      "when": {
+        "event": "tool_call",
+        "role": [
+          "chat",
+          "build",
+          "review"
+        ],
+        "tool": [
+          "find"
+        ],
+        "detector": "broad_traversal_blocked"
+      },
+      "do": {
+        "refuse": "Do not traverse outside the repository root; scope find to a subdirectory."
+      },
+      "tags": [
+        "safety"
+      ]
+    },
+    {
+      "id": "offload-large-output",
+      "pack": "universal",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "detector": "output_over",
+        "params": {
+          "kb": 16,
+          "lines": 300
+        }
+      },
+      "do": {
+        "change": "store_and_reference"
+      },
+      "tags": [
+        "context-hygiene"
+      ]
+    },
+    {
+      "id": "widen-narrow-read",
+      "pack": "universal",
+      "when": {
+        "event": "tool_call",
+        "role": "build",
+        "tool": [
+          "read"
+        ]
+      },
+      "do": {
+        "change": {
+          "transform": "widen_small_read",
+          "params": {
+            "max_file_lines": 250
+          }
+        }
+      },
+      "tags": [
+        "ergonomics"
+      ]
+    },
+    {
+      "id": "fresh-self-review",
+      "pack": "universal",
+      "when": {
+        "event": "finish",
+        "role": "build",
+        "detector": "diff_not_reviewed"
+      },
+      "do": {
+        "review": "{review_brief}"
+      },
+      "expect": {
+        "detector": "findings_resolved"
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "review"
+      ]
+    }
+  ]
+}

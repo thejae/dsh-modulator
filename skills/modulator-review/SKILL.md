@@ -2,7 +2,7 @@
 name: modulator-review
 description: Audit code changes against a spec.md and git range by reading full changed files, checking callers outside the diff, running live verification probes, and submitting findings via modulator_complete_review. Invoke via /skill:modulator-review.
 disable-model-invocation: true
-license: GPL-3.0-only
+license: Apache-2.0
 ---
 
 # Modulator Review

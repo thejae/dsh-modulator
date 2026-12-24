@@ -1,0 +1,403 @@
+[
+  {
+    "schema_version": "pathguided-modulator-record/v2",
+    "record_id": "rec-001-within-window",
+    "session_id": "sess-build-001",
+    "phase": "build-1",
+    "role": "build",
+    "mode": "active",
+    "opportunity": {
+      "event_type": "tool_result",
+      "turn": 1,
+      "seq": 2,
+      "call_id": "call-001",
+      "rule_id": "edit-mismatch",
+      "pack_id": "pathguided-universal",
+      "pack_layer": "universal",
+      "pack_version": "2.0.0",
+      "engine_version": "2.0.0",
+      "model": "openrouter/deepseek/deepseek-v3.2:thinking",
+      "normalized_model": "deepseek-v3.2",
+      "action_type": "tell",
+      "target": "output",
+      "obligation_armed": true,
+      "obligation_id": "obl-sess-build-001-edit-mismatch-2"
+    },
+    "decision": {
+      "status": "selected",
+      "suppression_reason": null
+    },
+    "delivery": {
+      "status": "delivered",
+      "injected_bytes": 112,
+      "proposed_bytes": 112,
+      "prompt_position": "tool_result"
+    },
+    "response": {
+      "status": "within_window",
+      "expected_within_turns": 3,
+      "observed_at_turn": 2,
+      "turns_after_delivery": 1,
+      "deadline_turn": 4,
+      "cleared_finish_gate": true
+    },
+    "cost": {
+      "direct": {
+        "injected_bytes": 112,
+        "input_tokens": 31,
+        "output_tokens": 0,
+        "cache_read_tokens": 9600,
+        "cache_write_tokens": 400,
+        "cache_hit_share": 0.96,
+        "elapsed_ms": 4,
+        "spend_usd": 0.00002
+      },
+      "total": {
+        "input_tokens": 12400,
+        "output_tokens": 310,
+        "cache_read_tokens": 9600,
+        "cache_write_tokens": 400,
+        "cache_hit_share": 0.774,
+        "elapsed_ms": 3600,
+        "spend_usd": 0.0042,
+        "review_sessions": 0,
+        "retry_count": 0
+      }
+    },
+    "trace": {
+      "incomplete": false,
+      "redacted": false,
+      "replayable": true,
+      "timestamp": "2026-12-23T01:00:03.610Z"
+    }
+  },
+  {
+    "schema_version": "pathguided-modulator-record/v2",
+    "record_id": "rec-002-late-pass-armed-when-suppressed",
+    "session_id": "sess-build-001",
+    "phase": "build-1",
+    "role": "build",
+    "mode": "active",
+    "opportunity": {
+      "event_type": "tool_result",
+      "turn": 2,
+      "seq": 3,
+      "call_id": "call-002",
+      "rule_id": "migration-needs-rollback",
+      "pack_id": "acme-repo-rules",
+      "pack_layer": "team",
+      "pack_version": "0.1.0",
+      "engine_version": "2.0.0",
+      "model": "openrouter/deepseek/deepseek-v3.2:thinking",
+      "normalized_model": "deepseek-v3.2",
+      "action_type": "tell",
+      "target": "output",
+      "obligation_armed": true,
+      "obligation_id": "obl-sess-build-001-migration-needs-rollback-3"
+    },
+    "decision": {
+      "status": "suppressed",
+      "suppression_reason": "turn_budget_exhausted",
+      "budget_slot_consumer_rule_id": "edit-mismatch"
+    },
+    "delivery": {
+      "status": "not_attempted",
+      "injected_bytes": 0,
+      "proposed_bytes": 62,
+      "prompt_position": "turn_tail"
+    },
+    "response": {
+      "status": "late_pass",
+      "expected_within_turns": 10,
+      "observed_at_turn": 15,
+      "turns_after_delivery": 13,
+      "deadline_turn": 12,
+      "cleared_finish_gate": true,
+      "detail": "Missed 10-turn deadline, passed rollback check before finish."
+    },
+    "cost": {
+      "direct": {
+        "injected_bytes": 0,
+        "elapsed_ms": 1,
+        "spend_usd": 0
+      },
+      "total": null
+    },
+    "trace": {
+      "incomplete": false,
+      "redacted": false,
+      "replayable": true
+    }
+  },
+  {
+    "schema_version": "pathguided-modulator-record/v2",
+    "record_id": "rec-003-silent-miss",
+    "session_id": "sess-silent-010",
+    "phase": "build-1",
+    "role": "build",
+    "mode": "silent",
+    "opportunity": {
+      "event_type": "tool_result",
+      "turn": 6,
+      "seq": 12,
+      "call_id": "call-012",
+      "rule_id": "batch-calls",
+      "pack_id": "pathguided-universal",
+      "pack_layer": "universal",
+      "pack_version": "2.0.0",
+      "engine_version": "2.0.0",
+      "model": "isoquant/deepseek-v3.2",
+      "normalized_model": "deepseek-v3.2",
+      "action_type": "tell",
+      "target": "output",
+      "obligation_armed": true,
+      "obligation_id": "obl-sess-silent-010-batch-calls-12"
+    },
+    "decision": {
+      "status": "selected",
+      "suppression_reason": null
+    },
+    "delivery": {
+      "status": "proposed",
+      "injected_bytes": 0,
+      "proposed_bytes": 54,
+      "prompt_position": "turn_tail"
+    },
+    "response": {
+      "status": "miss",
+      "expected_within_turns": 3,
+      "observed_at_turn": null,
+      "turns_after_delivery": null,
+      "deadline_turn": 9,
+      "cleared_finish_gate": false
+    },
+    "cost": {
+      "direct": {
+        "injected_bytes": 0
+      },
+      "total": null
+    },
+    "trace": {
+      "incomplete": false,
+      "redacted": false,
+      "replayable": true
+    }
+  },
+  {
+    "schema_version": "pathguided-modulator-record/v2",
+    "record_id": "rec-004-failed-delivery-and-unknown",
+    "session_id": "sess-cancelled-002",
+    "phase": "build-1",
+    "role": "build",
+    "mode": "active",
+    "opportunity": {
+      "event_type": "finish",
+      "turn": 11,
+      "seq": 22,
+      "call_id": null,
+      "rule_id": "migration-needs-rollback",
+      "pack_id": "acme-repo-rules",
+      "pack_layer": "team",
+      "pack_version": "0.1.0",
+      "engine_version": "2.0.0",
+      "model": "deepseek/deepseek-v3.2",
+      "normalized_model": "deepseek-v3.2",
+      "action_type": "refuse",
+      "target": "finish",
+      "obligation_armed": true,
+      "obligation_id": "obl-sess-cancelled-002-migration-needs-rollback-4"
+    },
+    "decision": {
+      "status": "selected",
+      "suppression_reason": null,
+      "combined_with_rule_ids": ["ts-typecheck-after-edit"]
+    },
+    "delivery": {
+      "status": "failed",
+      "failure_reason": "Adapter lost transport connection before refusal could be returned",
+      "injected_bytes": 0,
+      "proposed_bytes": 180,
+      "prompt_position": "refusal"
+    },
+    "response": {
+      "status": "unknown",
+      "expected_within_turns": 10,
+      "cleared_finish_gate": false,
+      "detail": "Run cancelled with missing git_diff_after_cancel observation; never counted as pass."
+    },
+    "cost": {
+      "direct": {
+        "injected_bytes": 0,
+        "elapsed_ms": 15
+      },
+      "total": {
+        "elapsed_ms": 94000,
+        "retry_count": 1,
+        "review_sessions": 0
+      }
+    },
+    "trace": {
+      "incomplete": true,
+      "incomplete_reasons": ["cancelled", "missing_observations"],
+      "redacted": false,
+      "replayable": false
+    }
+  },
+  {
+    "schema_version": "pathguided-modulator-record/v2",
+    "record_id": "rec-005-replay-unmeasured",
+    "session_id": "pg17-vanilla-replay",
+    "phase": "build-1",
+    "role": "build",
+    "mode": "replay",
+    "opportunity": {
+      "event_type": "tool_result",
+      "turn": 42,
+      "seq": 42,
+      "call_id": "pg17-call-42",
+      "rule_id": "missing-path",
+      "pack_id": "pathguided-universal",
+      "pack_layer": "universal",
+      "pack_version": "2.0.0",
+      "engine_version": "2.0.0",
+      "model": "deepseek/deepseek-v3.2",
+      "normalized_model": "deepseek-v3.2",
+      "action_type": "tell",
+      "target": "output",
+      "obligation_armed": false
+    },
+    "decision": {
+      "status": "selected",
+      "suppression_reason": null
+    },
+    "delivery": {
+      "status": "proposed",
+      "injected_bytes": 0,
+      "proposed_bytes": 78,
+      "prompt_position": "tool_result"
+    },
+    "response": {
+      "status": "unmeasured",
+      "expected_within_turns": 3,
+      "detail": "Preview trace lacks reliable path-recovery detector observations."
+    },
+    "cost": {
+      "direct": {
+        "injected_bytes": 0
+      },
+      "total": null
+    },
+    "trace": {
+      "incomplete": true,
+      "incomplete_reasons": ["truncated_output", "timeout"],
+      "redacted": false,
+      "replayable": true
+    }
+  },
+  {
+    "schema_version": "pathguided-modulator-record/v2",
+    "record_id": "rec-006-incomplete-window",
+    "session_id": "sess-timeout-003",
+    "phase": "build-1",
+    "role": "build",
+    "mode": "active",
+    "opportunity": {
+      "event_type": "tool_result",
+      "turn": 367,
+      "seq": 738,
+      "call_id": "call-738",
+      "rule_id": "edit-mismatch",
+      "pack_id": "pathguided-universal",
+      "pack_layer": "universal",
+      "pack_version": "2.0.0",
+      "engine_version": "2.0.0",
+      "model": "deepseek/deepseek-v3.2",
+      "normalized_model": "deepseek-v3.2",
+      "action_type": "tell",
+      "target": "output",
+      "obligation_armed": true
+    },
+    "decision": {
+      "status": "selected",
+      "suppression_reason": null
+    },
+    "delivery": {
+      "status": "delivered",
+      "injected_bytes": 96,
+      "proposed_bytes": 96,
+      "prompt_position": "tool_result"
+    },
+    "response": {
+      "status": "incomplete",
+      "expected_within_turns": 3,
+      "deadline_turn": 370,
+      "cleared_finish_gate": false,
+      "detail": "Session timed out at turn 368 before deadline turn 370."
+    },
+    "cost": {
+      "direct": {
+        "injected_bytes": 96
+      },
+      "total": {
+        "elapsed_ms": 2700000,
+        "review_sessions": 0,
+        "retry_count": 0
+      }
+    },
+    "trace": {
+      "incomplete": true,
+      "incomplete_reasons": ["timeout", "unclosed_tool_call"],
+      "redacted": false,
+      "replayable": true
+    }
+  },
+  {
+    "schema_version": "pathguided-modulator-record/v2",
+    "record_id": "rec-007-no-expectation-change-and-redacted",
+    "session_id": "sess-build-001",
+    "phase": "build-1",
+    "role": "build",
+    "mode": "active",
+    "opportunity": {
+      "event_type": "tool_result",
+      "turn": 3,
+      "seq": 4,
+      "call_id": "call-003",
+      "rule_id": "offload-large-output",
+      "pack_id": "pathguided-universal",
+      "pack_layer": "universal",
+      "pack_version": "2.0.0",
+      "engine_version": "2.0.0",
+      "model": "openrouter/deepseek/deepseek-v3.2:thinking",
+      "normalized_model": "deepseek-v3.2",
+      "action_type": "change",
+      "target": "output",
+      "obligation_armed": false
+    },
+    "decision": {
+      "status": "selected",
+      "suppression_reason": null
+    },
+    "delivery": {
+      "status": "delivered",
+      "injected_bytes": 84,
+      "proposed_bytes": 84,
+      "stored_artifact_path": "/var/tmp/modulator-artifacts/sess-build-001/call-003.txt",
+      "prompt_position": "tool_result"
+    },
+    "response": {
+      "status": "none"
+    },
+    "cost": {
+      "direct": {
+        "injected_bytes": 84
+      },
+      "total": null
+    },
+    "trace": {
+      "incomplete": false,
+      "redacted": true,
+      "replayable": false
+    }
+  }
+]

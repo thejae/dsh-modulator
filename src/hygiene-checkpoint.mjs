@@ -5,6 +5,8 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  accessSync,
+  constants,
   copyFileSync,
   existsSync,
   lstatSync,
@@ -16,7 +18,7 @@ import {
   statSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   isBlackboxVerificationCommand,
   isGitDiffInspectionCommand,
@@ -57,6 +59,7 @@ function runSyncSafe(file, args, { cwd, timeoutMs = 1500, env = process.env } = 
     return {
       ok: false,
       status: typeof err?.status === 'number' ? err.status : null,
+      code: typeof err?.code === 'string' ? err.code : null,
       stdout: String(err?.stdout || ''),
       stderr: String(err?.stderr || ''),
     };
@@ -160,6 +163,35 @@ function detectStrayUntrackedArtifacts(cwd, untrackedFiles) {
   return issues;
 }
 
+function findSyntaxChecker(cwd) {
+  if (/^node(?:\.exe)?$/i.test(basename(process.execPath))) return process.execPath;
+  const name = process.platform === 'win32' ? 'node.exe' : 'node';
+  const root = realpathSync(cwd);
+  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+    if (!isAbsolute(dir)) continue;
+    try {
+      const file = realpathSync(join(dir, name));
+      const rel = relative(root, file);
+      if (!isAbsolute(rel) && !rel.startsWith('..' + sep)) continue;
+      accessSync(file, constants.X_OK);
+      if (statSync(file).isFile()) return file;
+    } catch {
+      // Missing or inaccessible PATH entry.
+    }
+  }
+  return null;
+}
+
+function isSyntaxCheckerFailure(res) {
+  return res.status !== 1 || !/^SyntaxError:/m.test(res.stderr);
+}
+
+function describeCheckerFailure(res) {
+  if (res.code) return `${res.code} (${res.status === null ? 'no exit status' : `exit ${res.status}`})`;
+  if (res.status === null) return 'timed out or killed before exit';
+  return firstSyntaxErrorLine(res.stderr, res.stdout).slice(0, 120);
+}
+
 function firstSyntaxErrorLine(stderr, stdout) {
   const combined = `${stderr || ''}\n${stdout || ''}`.trim();
   if (!combined) return 'Syntax check failed';
@@ -218,6 +250,8 @@ export function inspectPreCommitHygiene({
 
   // 1. JS syntax check on changed/untracked JS files
   if (checkSyntax) {
+    const nodeBin = findSyntaxChecker(cwd);
+    const env = process.env.PATH ? { PATH: process.env.PATH } : {};
     let checked = 0;
     for (const rel of candidateFiles) {
       if (checked >= 20) break;
@@ -230,13 +264,23 @@ export function inspectPreCommitHygiene({
         continue;
       }
       checked += 1;
-      const res = runSyncSafe(process.execPath, ['--check', abs], { cwd, timeoutMs: 1200, env: {} });
+      const res = nodeBin
+        ? runSyncSafe(nodeBin, ['--check', abs], { cwd, timeoutMs: 1200, env })
+        : { ok: false, status: null, code: 'ENOENT' };
       if (!res.ok) {
-        issues.push({
-          kind: 'syntax_error',
-          file: rel,
-          detail: firstSyntaxErrorLine(res.stderr, res.stdout),
-        });
+        if (isSyntaxCheckerFailure(res)) {
+          issues.push({
+            kind: 'syntax_checker_failure',
+            file: rel,
+            detail: `Could not run syntax check (${describeCheckerFailure(res)}). Verify node is installed and executable.`,
+          });
+        } else {
+          issues.push({
+            kind: 'syntax_error',
+            file: rel,
+            detail: firstSyntaxErrorLine(res.stderr, res.stdout),
+          });
+        }
       }
     }
   }
