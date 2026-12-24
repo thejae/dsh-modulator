@@ -103,7 +103,7 @@ describe('JSON Schema files in schema/', () => {
 
   it('rejects unknown schema names in loadSchema()', () => {
     assert.throws(() => loadSchema('nonexistent'), /Unknown contract schema/);
-    assert.ok(SCHEMA_PATHS.event.endsWith('schema/event.schema.json'));
+    assert.ok(SCHEMA_PATHS.event.replaceAll('\\', '/').endsWith('schema/event.schema.json'));
   });
 });
 
@@ -248,6 +248,7 @@ describe('Patterns, bounded untrusted fact interpolation, and pack digest', () =
 
     assert.equal(commandMatch('psql *', 'psql <<SQL\nSELECT 1;\nSQL'), true);
     assert.equal(commandMatch('npm test*', 'pytest -q'), false);
+    assert.equal(commandMatch('node scripts/check.mjs', String.raw`node scripts\check.mjs`), false);
   });
 
   it('extracts valid placeholders and flags malformed braces', () => {

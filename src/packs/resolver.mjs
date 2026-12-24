@@ -316,6 +316,7 @@ function normalizePackInput(item) {
       source_path: typeof item.source_path === 'string' ? item.source_path : null,
       repo_path: typeof item.repo_path === 'string' ? item.repo_path : null,
       source_kind: typeof item.source_kind === 'string' ? item.source_kind : 'explicit',
+      detected_from: typeof item.detected_from === 'string' ? item.detected_from : null,
     };
   }
   return {
@@ -368,7 +369,8 @@ export function enginePackOptions(discovery, resolution) {
  *   interactive?: boolean,
  *   strictUnapprovedError?: boolean,
  *   disabledRules?: Iterable<string>,
- *   disabledRulesSource?: string,
+ *   disabledRulesSource?: string | ((ruleId: string) => string),
+ *   builtInRules?: Record<string, string>, // Rule IDs the host makes unnecessary, with the reason
  *   protectedRuleIds?: Iterable<string>,
  *   model?: string | null,
  *   checkCapabilitiesBeforeModel?: boolean,
@@ -691,8 +693,9 @@ export function resolvePacks(packInputs, options = {}) {
       digest,
       source_path: sourcePath,
       status: 'loaded',
+      ...(normalized.detected_from ? { detected_from: normalized.detected_from } : {}),
     });
-    validatedPacks.push({ pack, digest, source_path: sourcePath, origin });
+    validatedPacks.push({ pack, digest, source_path: sourcePath, origin, detectedFrom: normalized.detected_from });
   }
 
   // 5. Reject same-level ID collisions EVEN WHEN a higher layer masks or disables them
@@ -739,9 +742,11 @@ export function resolvePacks(packInputs, options = {}) {
 
   // Validate explicit config/caller disabledRules do not target protected safety IDs
   const extraDisabledRules = [...(options.disabledRules ?? [])];
-  const disabledSource = options.disabledRulesSource ?? 'config';
+  const sourceOption = options.disabledRulesSource ?? 'config';
+  const disabledSourceOf = typeof sourceOption === 'function' ? sourceOption : () => sourceOption;
   for (const disabledId of extraDisabledRules) {
     if (isProtectedRuleId(disabledId, protectedIds)) {
+      const disabledSource = disabledSourceOf(disabledId);
       const msg = `${disabledSource} cannot disable reserved adapter safety check or ceiling ID "${disabledId}"`;
       issues.push({
         code: CONTRACT_ERROR_CODES.UNKNOWN_KEY,
@@ -790,7 +795,7 @@ export function resolvePacks(packInputs, options = {}) {
 
   const resolvedById = new Map();
 
-  for (const { pack, digest, source_path: sourcePath, origin } of orderedPacks) {
+  for (const { pack, digest, source_path: sourcePath, origin, detectedFrom } of orderedPacks) {
     for (const rule of pack.rules) {
       const prev = resolvedById.get(rule.id);
       if (prev) {
@@ -824,6 +829,7 @@ export function resolvePacks(packInputs, options = {}) {
           pack_digest: digest,
           source_path: sourcePath,
         },
+        detectedFrom,
         disabled: rule.enabled === false,
         disabledBy: rule.enabled === false ? pack.pack_id : null,
         disabledReason: rule.enabled === false ? 'rule.enabled is false' : null,
@@ -855,6 +861,7 @@ export function resolvePacks(packInputs, options = {}) {
 
   // 7. Apply explicit config/caller disablement
   for (const targetId of extraDisabledRules) {
+    const disabledSource = disabledSourceOf(targetId);
     const existing = resolvedById.get(targetId);
     if (existing) {
       existing.disabled = true;
@@ -877,6 +884,7 @@ export function resolvePacks(packInputs, options = {}) {
 
   // 8. Final capability checks + optional model condition matching
   const activeRules = [];
+  const builtInRules = []; // Rules the adapter turns off itself. The engine must leave them out too.
   const rawModel = typeof options.model === 'string' && options.model.trim() ? options.model.trim() : null;
   const normalizedModel = rawModel ? normalizeModelId(rawModel) : null;
 
@@ -903,6 +911,27 @@ export function resolvePacks(packInputs, options = {}) {
     const modelExcluded = rawModel && !matchesModelCondition(entry.resolved.rule.when.model, rawModel);
     if (options.capabilities && (!modelExcluded || options.checkCapabilitiesBeforeModel)) {
       const capCheck = checkRuleCapabilities(entry.resolved.rule, options.capabilities);
+      const { change } = entry.resolved.rule.do;
+      const transform = typeof change === 'string' ? change : change?.transform;
+      // A team pack can replace the entire rule, including the action, under the same ID.
+      if (capCheck.missing.length === 1 && capCheck.missing[0] === 'change_input' &&
+          transform === 'limit_command_time' &&
+          Object.hasOwn(options.builtInRules ?? {}, ruleId)) {
+        builtInRules.push(ruleId);
+        explain.push({ ...baseEntry, status: 'disabled', disabled_by: 'adapter', reason: options.builtInRules[ruleId] });
+        continue;
+      }
+      // Nobody asked for a detected pack, so a rule the adapter cannot run must not stop activation.
+      if (!capCheck.ok && entry.detectedFrom) {
+        builtInRules.push(ruleId);
+        explain.push({
+          ...baseEntry,
+          status: 'disabled',
+          disabled_by: 'adapter',
+          reason: `the adapter does not support ${capCheck.missing.join(', ')}; the other rules of this automatically loaded pack apply`,
+        });
+        continue;
+      }
       if (!capCheck.ok) {
         issues.push(...capCheck.issues);
         explain.push({
@@ -965,6 +994,7 @@ export function resolvePacks(packInputs, options = {}) {
   const result = {
     ok: true,
     activeRules,
+    builtInRules,
     explain,
     packs: packSummaries,
     warnings,

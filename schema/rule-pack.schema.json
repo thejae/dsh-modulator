@@ -296,6 +296,11 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 4000
+        },
+        "blocks_review": {
+          "type": "boolean",
+          "default": true,
+          "description": "Whether leaving this check unresolved skips an automatic review. Set false only when an unresolved check does not mean the code is broken or unverified."
         }
       }
     },

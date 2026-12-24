@@ -384,6 +384,20 @@
         "diff_lines": { "type": "integer", "minimum": 0 },
         "diff_sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
         "diff_read_sha256": { "type": ["string", "null"], "pattern": "^sha256:[0-9a-f]{64}$" },
+        "review_base_sha": {
+          "description": "Commit a self-review compares the checkout with. Earlier than head_sha when the build made commits.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{7,40}$"
+        },
+        "review_sha256": {
+          "description": "Identifies the content changed since review_base_sha, committed or not.",
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "unreviewable_commits": {
+          "description": "The build made commits that a self-review cannot cover.",
+          "type": "boolean"
+        },
         "problems": {
           "type": "array",
           "items": { "type": "string", "minLength": 1, "maxLength": 1000 }
@@ -396,7 +410,10 @@
       "required": ["command", "passed"],
       "properties": {
         "command": { "type": "string", "minLength": 1, "maxLength": 4096 },
-        "passed": { "type": "boolean" },
+        "passed": {
+          "type": ["boolean", "null"],
+          "description": "null when neither the exit code nor the visible output settles the result."
+        },
         "exit_code": { "type": ["integer", "null"] },
         "target": { "type": "string", "maxLength": 4096 },
         "revision_sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },

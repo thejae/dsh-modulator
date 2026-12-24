@@ -3,6 +3,7 @@
 
 import { createHash } from 'node:crypto';
 import { canonicalJson, commandMatch, validateRecord } from '../contracts/index.mjs';
+import { exitCodeProves } from '../shell-command.mjs';
 import {
   boundedId,
   createDetectorStateView,
@@ -24,7 +25,7 @@ function parseDetectorOutcome(raw) {
     const unmeasured = raw.unmeasured === true || raw.status === 'unmeasured' || raw.matched === 'unmeasured';
     const matched = !unknown && !unmeasured && raw.matched === true;
     const detail = typeof raw.detail === 'string' ? raw.detail : typeof raw.reason === 'string' ? raw.reason : null;
-    return { matched, unknown, unmeasured, detail };
+    return { matched, unknown, unmeasured, unverifiable: raw.unverifiable === true, detail };
   }
   return { matched: false, unknown: false, unmeasured: false, detail: null };
 }
@@ -178,8 +179,13 @@ function checkExpectCommand(pattern, event, obligation, session, superseded) {
 
   // Inspect the original runs before filtering. Discarding a stale result must
   // never turn it into an apparent success via the command-only fallback.
-  const run = event.observations?.test_runs?.findLast((item) => commandMatch(pattern, item.command));
-  if (!run) return event.type === 'tool_result' && commandMatch(pattern, event.command);
+  const runs = event.observations?.test_runs?.filter((item) => commandMatch(pattern, item.command));
+  if (!runs?.length) {
+    return event.type === 'tool_result' && event.exit_code === 0 &&
+      !event.observations?.facts?.command_unreadable && exitCodeProves(pattern, event.command);
+  }
+  const run = runs.findLast((item) => item.passed !== null);
+  if (!run) return false; // The check ran, but its result is unknown.
 
   const revision = run.revision_sha256;
   if (revision) {
@@ -187,7 +193,9 @@ function checkExpectCommand(pattern, event, obligation, session, superseded) {
     if (current && revision !== current) return false;
     if (isSuperseded(revision, obligation.origin, superseded)) return false;
   }
-  return run.passed && (run.exit_code == null || run.exit_code === 0) && !run.failed_cases?.length;
+  // A passing test can be the last command in a list whose earlier build failed.
+  return run.passed && (run.exit_code == null || run.exit_code === 0) &&
+    !run.failed_cases?.length && exitCodeProves(pattern, run.command);
 }
 
 /**
@@ -212,6 +220,27 @@ export function evaluateObligationsForEvent({
     ? event.observations.missing_observations
     : [];
   const hasMissingObs = missingObs.length > 0;
+
+  // A background job can bring inputs back under the limit after the last
+  // tool result. Recheck only the triggers that could not inspect that result.
+  const isObserver = obligationsMap === session.observerObligations;
+  const deferred = isObserver ? session.deferredObserverTriggers : session.deferredTriggers;
+  if (event.type === 'finish' && event.finish_status === 'attempt' && !(mode === 'replay' && event.incomplete_reason)) {
+    for (const resolvedRule of deferred) {
+      const { when } = resolvedRule.rule;
+      const trigger = registry.getDetector(when.detector);
+      const state = createDetectorStateView(session, event, { obligationsMap });
+      const result = parseDetectorOutcome(trigger.run(event, state, when.params));
+      if (result.unknown) continue;
+      deferred.delete(resolvedRule);
+      if (result.matched) {
+        // Preserve the unknown result of any previous check.
+        armOrResetObligation({
+          session, obligationsMap, supersededRevisionsMap, resolvedRule, event, recordStore, saveRecord, isObserver,
+        });
+      }
+    }
+  }
 
   for (const obl of obligationsMap.values()) {
     if (obl.cleared) continue;
@@ -262,28 +291,6 @@ export function evaluateObligationsForEvent({
       applicable = event.type === 'tool_result' || event.type === 'finish';
     }
 
-    if (isCancelled || isTimedOut || (hasMissingObs && (applicable || event.type === 'finish'))) {
-      const commandInterrupted =
-        !expect.command ||
-        commandMatch(expect.command, event.command) ||
-        event.observations?.test_runs?.some((run) => commandMatch(expect.command, run.command));
-      if (!hasMissingObs && (!applicable || !commandInterrupted)) continue;
-      const reasons = [];
-      if (isCancelled) reasons.push('cancelled');
-      if (isTimedOut) reasons.push('timeout');
-      if (hasMissingObs) reasons.push('missing_observations');
-      obl.sawUnknown ||= hasMissingObs;
-      updateLinkedRecords(obl, recordStore, saveRecord, (rec) => {
-        mergeTraceIncompleteReasons(rec.trace, reasons);
-        rec.response.status = obl.sawUnknown ? 'unknown' : 'incomplete';
-        rec.response.cleared_finish_gate = false;
-        rec.response.detail = hasMissingObs
-          ? `Missing observations (${missingObs.join(', ')}).`
-          : `Check interrupted at turn ${event.turn} (${reasons.join(', ')}).`;
-      });
-      continue;
-    }
-
     let outcome = { matched: false, unknown: false, unmeasured: false, detail: null };
     const replayGap = mode === 'replay' && event.incomplete_reason && applicable;
     if (applicable && !replayGap) {
@@ -323,6 +330,41 @@ export function evaluateObligationsForEvent({
         const passed = checkExpectCommand(expect.command, event, obl, session, superseded);
         outcome = { matched: passed, unknown: false, unmeasured: false, detail: null };
       }
+    }
+
+    // Nothing can satisfy this check any more, so it must not hold the finish or its review.
+    if (outcome.unverifiable) {
+      obl.sawUnknown = true;
+      obl.cleared = true;
+      obl.clearedStatus = 'unknown';
+      updateLinkedRecords(obl, recordStore, saveRecord, (rec) => {
+        rec.response.status = 'unknown';
+        rec.response.cleared_finish_gate = false;
+        rec.response.detail = outcome.detail;
+      });
+      continue;
+    }
+
+    if (isCancelled || isTimedOut || (hasMissingObs && (applicable || event.type === 'finish'))) {
+      const commandInterrupted =
+        !expect.command ||
+        commandMatch(expect.command, event.command) ||
+        event.observations?.test_runs?.some((run) => commandMatch(expect.command, run.command));
+      if (!hasMissingObs && (!applicable || !commandInterrupted)) continue;
+      const reasons = [];
+      if (isCancelled) reasons.push('cancelled');
+      if (isTimedOut) reasons.push('timeout');
+      if (hasMissingObs) reasons.push('missing_observations');
+      obl.sawUnknown ||= hasMissingObs;
+      updateLinkedRecords(obl, recordStore, saveRecord, (rec) => {
+        mergeTraceIncompleteReasons(rec.trace, reasons);
+        rec.response.status = obl.sawUnknown ? 'unknown' : 'incomplete';
+        rec.response.cleared_finish_gate = false;
+        rec.response.detail = hasMissingObs
+          ? `Missing observations (${missingObs.join(', ')}).`
+          : `Check interrupted at turn ${event.turn} (${reasons.join(', ')}).`;
+      });
+      continue;
     }
 
     if (outcome.matched) {

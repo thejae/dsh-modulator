@@ -18,6 +18,7 @@ import {
   FORBIDDEN_PRIVILEGE_KEYS,
   assertPackNoPrivilegeExpansion,
 } from './trust-store.mjs';
+import { detectStacks as detectProjectStacks } from './detect-stacks.mjs';
 import { canonicalizeRepoPath, isPathInsideDir } from './local-files.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -715,11 +716,16 @@ export function loadRepoModulatorDir(repoPath, options = {}) {
  * Discover and load all packs for a session:
  * bundled `universal`, requested/configured `stack` packs, repository `.modulator/` packs,
  * and optional explicit extra pack paths.
+ *
+ * With `detectStacks`, a project that names no stack gets the bundled packs that match its files.
+ * `stacks` in the config (even an empty list) or a stack pack in `extraPackPaths` is a choice and
+ * turns this off. It is off by default so that replay and evaluation load only what they name.
  */
 export function discoverPacks({
   packsDir = DEFAULT_BUNDLED_PACKS_DIR,
   repoPath = null,
   stacks = [],
+  detectStacks = false,
   includeUniversal,
   requireUniversal = false,
   extraPackPaths = [],
@@ -763,10 +769,7 @@ export function discoverPacks({
   errors.push(...bundled.errors);
   issues.push(...bundled.issues);
 
-  if (repoResult) {
-    allPacks.push(...repoResult.packs);
-  }
-
+  const extraPacks = [];
   for (const extraPath of extraPackPaths) {
     const res = loadPackFile(extraPath, {
       sourceKind: 'explicit',
@@ -774,12 +777,29 @@ export function discoverPacks({
       registry,
     });
     if (res.ok && res.loaded) {
-      allPacks.push(res.loaded);
+      extraPacks.push(res.loaded);
     } else {
       errors.push(...res.errors);
       issues.push(...res.issues);
     }
   }
+
+  if (detectStacks && mergedStacks.length === 0 && repoResult && !Object.hasOwn(repoResult.config ?? {}, 'stacks') &&
+      !extraPacks.some((p) => p.layer === 'stack')) {
+    for (const { stack, file } of detectProjectStacks(repoResult.repo_path)) {
+      const found = loadBundledPacks({ packsDir, stacks: [stack], includeUniversal: false, registry });
+      // Nobody asked for this pack, so a custom packs folder can leave it out.
+      if (found.issues.some((issue) => issue.code === 'PACK_NOT_FOUND')) continue;
+      allPacks.push(...found.packs.map((p) => ({ ...p, detected_from: file })));
+      errors.push(...found.errors);
+      issues.push(...found.issues);
+    }
+  }
+
+  if (repoResult) {
+    allPacks.push(...repoResult.packs);
+  }
+  allPacks.push(...extraPacks);
 
   return {
     ok: issues.length === 0,

@@ -5,10 +5,22 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  analyzeVerificationCommand,
+  captureGitObservation,
+  captureStackObservations,
+  checkJson,
+  extractTestRunObservation,
+  isGitDiffCommand,
+  isMixCheck,
+} from '../pi/observations.mjs';
+import { powerShellToPosix, readPowerShellResult } from '../../shell-command.mjs';
+
+export { captureGitObservation, extractTestRunObservation, isGitDiffCommand };
 
 const DEFAULT_MAX_FILE_EXCERPT_CHARS = 8192;
 const MAX_SCHEMA_FILE_EXCERPT_CHARS = 32768;
@@ -19,14 +31,7 @@ const DEFAULT_MAX_OUTPUT_EXCERPT_CHARS = 16384;
 const MAX_SCHEMA_OUTPUT_EXCERPT_CHARS = 65536;
 const DEFAULT_GIT_TIMEOUT_MS = 5000;
 const DEFAULT_GIT_MAX_BUFFER = 4 * 1024 * 1024;
-const MAX_OBSERVATION_BYTES = 16 * 1024 * 1024;
 
-const RE_GIT_SHA = /^[0-9a-f]{7,40}$/;
-const RE_CONFLICT_MARKER = /^(<{7}|={7}|>{7})(?:\s|$)/m;
-// Credit only standalone verification commands (not pipelines or echoed text).
-const RE_TEST_COMMAND =
-  /^(?:npm\s+(?:run\s+)?(?:test|t|typecheck|check|lint|db:test-rollback|migrate)|pnpm\s+(?:test|typecheck|check)|yarn\s+(?:test|typecheck)|node\s+--test|npx\s+(?:tsc|vitest|jest|mocha|ava)|tsc|vitest|jest|mocha|pytest|go\s+test|cargo\s+test|mix\s+(?:compile|test)|rspec|phpunit|rollback|migrate)(?:[ \t]+[a-zA-Z0-9_./:@%+=,-]+)*$/;
-const RE_GIT_DIFF_CMD = /^git\s+(?:--no-pager\s+)?diff(?:\s+(?:--no-color|--binary|HEAD|--staged|--cached))*$/;
 const RE_EDIT_MISMATCH =
   /old\s?_?(?:text|string)|FS_EDIT_NOT_FOUND|exact\s+text|did\s+not\s+match|does\s+not\s+match|could\s+not\s+find|not\s+found\s+in|no\s+match/i;
 const RE_PATH_NOT_FOUND =
@@ -88,16 +93,47 @@ export function isPathOutsideCheckout(targetPath, checkoutDir) {
   }
 }
 
+const DSH_POWERSHELL_TOOL_NAMES = new Set([
+  'pwsh',
+  'pwsh.exe',
+  'powershell',
+  'powershell.exe',
+]);
+
 /**
  * Normalize DeepSeek Harness native tool names to Pi Modulator v2 canonical tool vocabulary.
- * `dsh` names its file-finder tool `glob`; mapping it to `find` enables universal lookup
- * and `block-root-traversal` rules without modifying core detectors.
+ * `dsh` names its file-finder tool `glob` (mapped to `find`) and its Windows shell tool
+ * `pwsh` / `powershell` (with or without `.exe`, case-insensitive; mapped to `bash`), so
+ * universal rules, detectors, and test-run capture apply identically across platforms.
  */
 export function normalizeDshToolName(toolName) {
   const raw = typeof toolName === 'string' ? toolName.trim() : '';
   if (!raw) return 'unknown';
   if (raw === 'glob') return 'find';
+  if (isPowerShellTool(raw)) return 'bash';
   return raw.slice(0, 128);
+}
+
+function isPowerShellTool(toolName) {
+  return typeof toolName === 'string' && DSH_POWERSHELL_TOOL_NAMES.has(toolName.trim().toLowerCase());
+}
+
+/**
+ * Read the command of a call by its native tool name. `readable` is the command in the POSIX syntax
+ * that the checks read, or null when there is none or the effect of a PowerShell command is not known.
+ */
+export function readDshCommand(nativeToolName, input) {
+  const raw = extractCommandFromInput(normalizeDshToolName(nativeToolName), input);
+  const powerShell = isPowerShellTool(nativeToolName);
+  const readable = (raw && powerShell ? powerShellToPosix(raw) : raw) ?? null;
+  return { command: readable ?? raw, readable, powerShell };
+}
+
+/** Read the result of a finished call: the command and exit code that the checks can use. */
+export function readDshResult(nativeToolName, readable, exitCode, output, isError) {
+  return isPowerShellTool(nativeToolName)
+    ? readPowerShellResult(readable, exitCode, output, isError)
+    : { command: readable, exitCode };
 }
 
 /**
@@ -237,15 +273,7 @@ export function captureFileExcerpt(cwd, targetPath, options = {}) {
       content_sha256: contentSha,
     };
 
-    if (resolved.relPath.endsWith('.json')) {
-      try {
-        JSON.parse(fullText);
-        excerpt.parse_ok = true;
-      } catch (err) {
-        excerpt.parse_ok = false;
-        excerpt.parse_error = String(err?.message ?? err).slice(0, 2000);
-      }
-    }
+    if (resolved.relPath.endsWith('.json')) Object.assign(excerpt, checkJson(fullText));
 
     return { excerpt, missing: null };
   } catch {
@@ -263,7 +291,7 @@ export function captureDirectoryListing(cwd, targetPath, options = {}) {
     MAX_SCHEMA_DIR_ENTRIES,
   );
   const absCwd = resolve(cwd);
-  const realCwd = existsSync(absCwd) ? realpathSync(absCwd) : absCwd;
+  const realCwd = existsSync(absCwd) ? realpathSync.native(absCwd) : absCwd;
   const resolved = resolveInsideCheckout(realCwd, targetPath || '.');
   if (!resolved.ok) {
     return { listing: null, missing: `dir_listing_${resolved.reason}` };
@@ -333,174 +361,6 @@ export function checkoutRoot(cwd) {
 }
 
 /**
- * Capture a non-mutating Git working-tree observation conforming to
- * `event.schema.json#/$defs/gitObservation`.
- */
-export function captureGitObservation(cwd, options = {}) {
-  const timeoutMs = options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
-  const diffReadSha = options.diffReadSha ?? undefined;
-  const absCwd = resolve(cwd);
-
-  try {
-    const inside = runGit(absCwd, ['rev-parse', '--is-inside-work-tree'], timeoutMs).trim();
-    if (inside !== 'true') {
-      return { git: null, missing: 'git_not_a_repository' };
-    }
-  } catch {
-    return { git: null, missing: 'git_unavailable' };
-  }
-
-  const git = {};
-
-  try {
-    const head = runGit(absCwd, ['rev-parse', 'HEAD'], timeoutMs).trim();
-    if (RE_GIT_SHA.test(head)) {
-      git.head_sha = head;
-    }
-  } catch {
-    // Unborn HEAD (empty repo with no commits yet).
-  }
-
-  try {
-    const branch = runGit(absCwd, ['rev-parse', '--abbrev-ref', 'HEAD'], timeoutMs).trim();
-    if (branch) {
-      git.branch = branch.slice(0, 256);
-    }
-  } catch {
-    // Ignore detached/unborn branch errors.
-  }
-
-  const changedFiles = [];
-  const untrackedFiles = [];
-  let root;
-  try {
-    root = runGit(absCwd, ['rev-parse', '--show-toplevel'], timeoutMs).replace(/\n$/, '');
-    const fields = runGit(root, ['status', '--porcelain=v1', '-z', '-uall'], timeoutMs).split('\0');
-    for (let i = 0; i < fields.length - 1; i++) {
-      const xy = fields[i].slice(0, 2);
-      const path = fields[i].slice(3);
-      if (
-        !path ||
-        path.length > 4096 ||
-        path.includes('\uFFFD') ||
-        isOutsideRelative(relative(root, resolve(root, path)))
-      ) {
-        throw new Error('Invalid Git status path');
-      }
-      (xy === '??' ? untrackedFiles : changedFiles).push(path);
-      if (/[RC]/.test(xy)) i++;
-    }
-  } catch {
-    return { git: null, missing: 'git_status_failed' };
-  }
-
-  git.changed_files = changedFiles.sort();
-  git.untracked_files = untrackedFiles.sort();
-  git.dirty = Boolean(changedFiles.length || untrackedFiles.length);
-  if (!git.dirty) {
-    git.diff_lines = 0;
-    return { git, missing: null };
-  }
-
-  const problems = [];
-  try {
-    if (!git.head_sha && changedFiles.length) throw new Error('Unborn HEAD');
-    const patch = git.head_sha
-      ? runGit(
-          root,
-          ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--binary', 'HEAD', '--'],
-          timeoutMs,
-        )
-      : '';
-    if (patch.includes('\uFFFD')) throw new Error('Non-UTF8 diff');
-    const hash = createHash('sha256').update(git.head_sha ?? '').update('\0').update(patch);
-    let lines = patch ? patch.split('\n').length - 1 : 0;
-    let remaining = MAX_OBSERVATION_BYTES;
-    const untracked = new Set(untrackedFiles);
-    for (const path of [...changedFiles, ...untrackedFiles]) {
-      const file = resolve(root, path);
-      const stat = lstatSync(file, { throwIfNoEntry: false });
-      if (!stat && !untracked.has(path)) continue;
-      if (stat?.isSymbolicLink()) {
-        if (untracked.has(path)) hash.update(JSON.stringify([path, 'link', readlinkSync(file)]));
-        continue;
-      }
-      if (!stat?.isFile() || isPathOutsideCheckout(file, root) || stat.size > remaining) {
-        throw new Error('Incomplete file observation');
-      }
-      remaining -= stat.size;
-      const data = readFileSync(file);
-      const body = data.toString('utf8');
-      if (untracked.has(path)) {
-        hash.update(JSON.stringify([path, stat.mode, data.length])).update(data);
-        lines += body ? body.split(/\r?\n/).length : 0;
-      }
-      if (RE_CONFLICT_MARKER.test(body)) {
-        problems.push(('Merge conflict marker found in ' + path).slice(0, 1000));
-      }
-    }
-
-    git.diff_lines = lines;
-    git.diff_sha256 = 'sha256:' + hash.digest('hex');
-    if (diffReadSha === git.diff_sha256) git.diff_read_sha256 = diffReadSha;
-    if (patch && !untrackedFiles.length && options.diffOutput?.trimEnd() === patch.trimEnd()) {
-      git.diff_read_sha256 = git.diff_sha256;
-    }
-    if (problems.length) git.problems = problems;
-    return { git, missing: null };
-  } catch {
-    return { git, missing: 'git_diff_incomplete' };
-  }
-}
-
-/**
- * Build a structured test-run observation from a shell tool result.
- * Never marks `passed: true` on error, non-zero exit, cancellation, timeout, or failed test lines.
- */
-export function extractTestRunObservation({
-  command,
-  isError,
-  exitCode = null,
-  cancelled = false,
-  timedOut = false,
-  outputText = '',
-  revisionSha256 = null,
-}) {
-  if (typeof command !== 'string' || command.length > 4096 || !RE_TEST_COMMAND.test(command.trim())) {
-    return null;
-  }
-  if (!Number.isSafeInteger(exitCode) && !isError && !cancelled && !timedOut) return null;
-  const passed = !isError && exitCode === 0 && !cancelled && !timedOut;
-  const obs = {
-    command: command.trim().slice(0, 4096),
-    passed,
-    ...(exitCode !== undefined ? { exit_code: exitCode } : {}),
-    ...(revisionSha256 ? { revision_sha256: revisionSha256 } : {}),
-  };
-
-  if (typeof outputText === 'string' && outputText.length > 0) {
-    const failedCases = [];
-    const passedCases = [];
-    for (const line of outputText.split(/\r?\n/).slice(0, 400)) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.length > 512) continue;
-      if (/^(?:✖|FAIL\b|not ok\b|✗)/i.test(trimmed)) {
-        failedCases.push(trimmed);
-      } else if (/^(?:✔|PASS\b|ok \d+\b|✓)/i.test(trimmed)) {
-        passedCases.push(trimmed);
-      }
-    }
-    if (failedCases.length > 0) {
-      obs.failed_cases = failedCases.slice(0, 50);
-      obs.passed = false;
-    }
-    if (passedCases.length > 0) obs.passed_cases = passedCases.slice(0, 50);
-  }
-
-  return obs;
-}
-
-/**
  * Bound untrusted tool output to an excerpt and exact byte/line counts.
  */
 export function captureOutputSummary(rawText, maxChars = DEFAULT_MAX_OUTPUT_EXCERPT_CHARS) {
@@ -517,10 +377,6 @@ export function captureOutputSummary(rawText, maxChars = DEFAULT_MAX_OUTPUT_EXCE
   };
 }
 
-export function isGitDiffCommand(command) {
-  return typeof command === 'string' && RE_GIT_DIFF_CMD.test(command.trim());
-}
-
 /**
  * Capture structured, schema-valid `observations` for a `dsh` lifecycle event.
  */
@@ -531,21 +387,28 @@ export function captureObservationsForEvent({
   tool = null,
   path = null,
   command = null,
+  commandUnreadable = false,
   isError = false,
   exitCode = null,
   errorCode = null,
   outputExcerpt = '',
+  outputText = outputExcerpt,
   cancelled = false,
   timedOut = false,
   finishStatus = null,
   elapsedMs = 0,
   maxElapsedMs = null,
-  diffReadSha = null,
+  diffReads,
   diffOutput = null,
+  diffTruncated = false,
   includeGit = false,
   extraFacts = null,
   extraMissing = null,
   previousTestRuns = null,
+  tsContext = null,
+  elixirContext = null,
+  elixirStartDigest = null,
+  powerShellMix,
   gitTimeoutMs = DEFAULT_GIT_TIMEOUT_MS,
 }) {
   const safeElapsed = Math.max(0, Math.floor(Number.isFinite(elapsedMs) ? elapsedMs : 0));
@@ -559,23 +422,46 @@ export function captureObservationsForEvent({
 
   const missing = Array.isArray(extraMissing) ? [...extraMissing] : [];
   const facts = extraFacts && typeof extraFacts === 'object' ? { ...extraFacts } : {};
+  if (commandUnreadable) facts.command_unreadable = true;
   const fileExcerpts = [];
   const dirListings = [];
   const testRuns = Array.isArray(previousTestRuns) ? [...previousTestRuns] : [];
   let gitObs = null;
 
+  const shellResult = eventType === 'tool_result' && tool === 'bash' && Boolean(command);
+  const cmdAnalysis = shellResult ? analyzeVerificationCommand(command, { cwd }) : null;
+  const isPendingEsmRerun = Boolean(
+    shellResult &&
+      tsContext?.pendingEsmError?.originalCommand &&
+      command.trim() === tsContext.pendingEsmError.originalCommand,
+  );
+  const isEsmError = Boolean(
+    tsContext &&
+      shellResult &&
+      isError &&
+      !cancelled &&
+      !timedOut &&
+      /\b(?:TS2834|TS2835|ERR_MODULE_NOT_FOUND)\b/.test(outputExcerpt),
+  );
+  // Keep dsh's existing test-run classification outside the active stack checks.
+  const stackCheck = (tsContext && cmdAnalysis?.tsTypecheckSegments.length > 0) ||
+    isPendingEsmRerun ||
+    (shellResult && (powerShellMix?.command === command || (elixirContext && isMixCheck(command, cwd))));
+
   const needsGit =
+    stackCheck ||
     includeGit ||
     eventType === 'start' ||
     (eventType === 'tool_result' &&
       ((['edit', 'write'].includes(tool) && !isError) ||
-        (tool === 'bash' && (isGitDiffCommand(command) || RE_TEST_COMMAND.test(command?.trim() ?? ''))))) ||
+        (tool === 'bash' && (isGitDiffCommand(command) || Boolean(cmdAnalysis))))) ||
     (eventType === 'finish' && finishStatus === 'attempt' && (role === 'build' || role === 'review'));
 
   if (needsGit && cwd) {
     const gitRes = captureGitObservation(cwd, {
       timeoutMs: gitTimeoutMs,
-      diffReadSha: diffReadSha ?? undefined,
+      diffReads,
+      diffTruncated,
       diffOutput:
         tool === 'bash' &&
         isGitDiffCommand(command) &&
@@ -647,7 +533,7 @@ export function captureObservationsForEvent({
       }
     }
 
-    if (tool === 'bash' && command) {
+    if (tool === 'bash' && command && !stackCheck) {
       const revSha =
         gitObs?.diff_sha256 ?? (!gitObs?.dirty && gitObs?.head_sha ? sha256Prefixed(gitObs.head_sha) : null);
       const tr = extractTestRunObservation({
@@ -656,13 +542,24 @@ export function captureObservationsForEvent({
         exitCode,
         cancelled,
         timedOut,
-        outputText: outputExcerpt,
+        outputText,
         revisionSha256: revSha,
+        cwd,
       });
       if (tr) {
         testRuns.push(tr);
       }
     }
+  }
+
+  if (tsContext || elixirContext || powerShellMix) {
+    captureStackObservations({
+      cwd, eventType, finishStatus, tool, command: (stackCheck || isEsmError) ? command : null,
+      isError, exitCode, cancelled, timedOut, outputExcerpt, outputText,
+      tsContext, elixirContext, elixirStartDigest, powerShellMix, gitTimeoutMs, gitObs, cmdAnalysis: tsContext ? cmdAnalysis : null, isPendingEsmRerun,
+      captureTestRun: stackCheck,
+      facts, missing, testRuns,
+    });
   }
 
   if (fileExcerpts.length > 0) observations.file_excerpts = fileExcerpts;

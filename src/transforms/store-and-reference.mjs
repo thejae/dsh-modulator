@@ -52,6 +52,37 @@ function countLines(text) {
 }
 
 /**
+ * On Windows (`platform === 'win32'`), rewrite occurrences of `storedPath` inside `message`
+ * spelled with `/` or mixed `/` and `\` separators to the exact `storedPath`.
+ * Leaves POSIX hosts untouched because `\` is a valid filename character on POSIX.
+ *
+ * @param {string} message
+ * @param {string} storedPath
+ * @param {string} [platform=process.platform]
+ * @returns {string}
+ */
+export function normalizeWindowsStoredPathInMessage(message, storedPath, platform = process.platform) {
+  if (platform !== 'win32' || typeof message !== 'string' || typeof storedPath !== 'string' || !storedPath) {
+    return message;
+  }
+  const canonicalStored = storedPath.replace(/\\/g, '/');
+  const canonicalMessage = message.replace(/\\/g, '/');
+  let idx = canonicalMessage.indexOf(canonicalStored);
+  if (idx === -1) return message;
+
+  let out = '';
+  let cursor = 0;
+  const len = canonicalStored.length;
+  while (idx !== -1) {
+    out += message.slice(cursor, idx) + storedPath;
+    cursor = idx + len;
+    idx = canonicalMessage.indexOf(canonicalStored, cursor);
+  }
+  out += message.slice(cursor);
+  return out;
+}
+
+/**
  * Prepare an external-scratch storage instruction and bounded pointer text for oversized output.
  * Pure: performs lexical path checks only. The adapter owns storage and filesystem checks.
  *
@@ -108,10 +139,12 @@ export function storeAndReference(payload = {}, params = {}, context = {}) {
 
   const action = suggestedExternalPath ? 'output stored outside checkout at' : 'external storage requested for';
   let pointerHeader = `[${action} ${locationLabel} (${statusBits.join(', ')})]`;
-  if (Buffer.byteLength(pointerHeader) > maxPreviewBytes) {
+  let extractNote = '\n[This is an extract. Read that file in parts to see the rest.]';
+  if (Buffer.byteLength(pointerHeader + extractNote) > maxPreviewBytes) {
     pointerHeader = `[${locationLabel}${exitCode === null ? '' : ` exit_code=${exitCode}`}]`;
+    if (Buffer.byteLength(pointerHeader + extractNote) > maxPreviewBytes) extractNote = '';
   }
-  const remaining = maxPreviewBytes - Buffer.byteLength(pointerHeader);
+  const remaining = maxPreviewBytes - Buffer.byteLength(pointerHeader + extractNote);
   if (remaining < 0) throw new Error('store_and_reference refused: artifact path exceeds max_preview_bytes');
   const preview = compactOutput(
     { text: rawText, is_error: isError, exit_code: exitCode },
@@ -122,6 +155,7 @@ export function storeAndReference(payload = {}, params = {}, context = {}) {
       tail_lines: tailLines,
     },
   );
+  if (preview.changed) pointerHeader += extractNote;
   const pointerText = preview.text ? `${pointerHeader}\n${preview.text}` : pointerHeader;
 
   return {

@@ -3,6 +3,7 @@
 
 import { posix } from 'node:path';
 import { globMatch } from '../contracts/patterns.mjs';
+import { isCurrentDirectoryTool, npxCommandIndex, parseNpmArgs, parseShellCommand, pnpmLocalOptionWidth } from '../shell-command.mjs';
 
 export const LOOKUP_TOOLS = new Set(['read', 'grep', 'find', 'ls']);
 export const EDIT_TOOLS = new Set(['edit', 'write']);
@@ -23,17 +24,100 @@ export const RE_EDIT_MISMATCH =
 export const RE_TEST_FILE =
   /(?:^|\/)(?:tests?|__tests__|spec|specs)\/|(?:^|\/)[^/]+(?:\.test|\.spec|_test|_spec)\.[^./]+$/i;
 
-export const RE_NON_CHECK_TS_CMD =
-  /(?:^|\s)(?:--help|-h|--version|-v|--showConfig|--listFilesOnly|--transpileOnly|--noCheck|--init|--dry|--clean)(?=[\s=;&|]|$)|\b(?:tsx|esbuild|swc)\b|\bts-node\b[^\n]*--transpile-only\b|\bnode\b[^\n]*--experimental-strip-types\b/i;
+// TypeScript accepts long and short option names with either one or two dashes.
+const TS_SKIP_CHECK = /--?(?:help|h|\?|all|version|v|showConfig|listFilesOnly|transpileOnly|noCheck|init|dry|clean)/i;
+export const RE_TS_NON_CHECK_FLAG = new RegExp('^' + TS_SKIP_CHECK.source + '(?:=.*)?$', 'i');
+export const RE_TS_BUILD_FLAG = /^--?b(?:uild)?$/i;
+// A path or scoped package consumed by an option is neither a project operand
+// nor a response file. Include the value-taking build and watch options.
+const TS_VALUE_FLAG = new RegExp('--?(?:' + [
+  'p|project|types|typeRoots|baseUrl|outDir|outFile|rootDir|declarationDir|tsBuildInfoFile',
+  'm|module|moduleResolution|moduleDetection|moduleSuffixes|customConditions|importsNotUsedAsValues',
+  't|target|lib|jsx|jsxFactory|jsxFragmentFactory|jsxImportSource|reactNamespace|maxNodeModuleJsDepth',
+  'newLine|sourceRoot|mapRoot|out|charset|ignoreDeprecations|generateTrace|generateCpuProfile|locale',
+  'watchFile|watchDirectory|fallbackPolling|excludeDirectories|excludeFiles',
+].join('|') + ')', 'i');
+export const RE_TS_VALUE_FLAG = new RegExp('^' + TS_VALUE_FLAG.source + '$', 'i');
+export const RE_NON_CHECK_TS_CMD = new RegExp([
+  String.raw`(?:^|\s)${TS_SKIP_CHECK.source}(?=[\s=;&|]|$)`,
+  // In build mode -d means dry run. Otherwise it requests declarations.
+  String.raw`(?:^|\s)--?b(?:uild)?\s+(?:[^\s;&|]+\s+)*--?d(?=[\s;&|]|$)`,
+  String.raw`\b(?:vue-)?tsc(?:\.(?:cmd|ps1|exe))?\s+(?:[^\s;&|]+\s+)*(?<!\s${TS_VALUE_FLAG.source}\s+)@\S`,
+  String.raw`\b(?:tsx|esbuild|swc)\b|\bts-node\b[^\n]*--transpile-only\b|\bnode\b[^\n]*--experimental-strip-types\b`,
+].join('|'), 'i');
+
+// npm consumes --all before its separator and npx before its executable.
+// TypeScript treats the same flag as help when it reaches the compiler.
+export function isNonCheckTsCommand(command) {
+  if (!RE_NON_CHECK_TS_CMD.test(command)) return false;
+  if (!command.includes('--all')) return true;
+  const segments = parseShellCommand(command)?.segments;
+  if (segments?.length !== 1 || segments[0].filters.length) return true;
+  const { tokens } = segments[0];
+  const start = tokens.findIndex(arg => !/^[A-Za-z_]\w*=/.test(arg));
+  if (start < 0) return true;
+  const invocation = tokens.slice(start);
+  const tool = posix.basename(invocation[0]);
+  let end;
+  if (tool === 'npx') {
+    end = npxCommandIndex(invocation);
+    if (end >= invocation.length) return true;
+  } else if (tool === 'npm' && invocation.some(arg => /^(?:run|run-script|test|t|exec|x)$/.test(arg))) {
+    const separator = invocation.indexOf('--');
+    end = separator < 0 ? invocation.length : separator;
+  } else {
+    return true;
+  }
+  const args = invocation.filter((arg, i) => i >= end || !/^--all(?:=|$)/.test(arg));
+  return RE_NON_CHECK_TS_CMD.test(args.join(' '));
+}
 
 export const RE_TS_COMPILER_CMD =
-  /(?:^|[;&|]\s*)(?:npx\s+|pnpm\s+(?:exec\s+)?|yarn\s+|bunx\s+|(?:\S*\/)?)?(?:tsc|vue-tsc)\b/;
+  /(?:^|[;&|]\s*)(?:npx\s+|pnpm\s+(?:exec\s+)?|yarn\s+|bunx\s+|(?:\S*\/)?)?(?:tsc|vue-tsc)(?=[\s;&|<>]|$)/;
 
-export const RE_ELIXIR_NON_CHECK_CMD =
-  /(?:^|\s)(?:--help|-h|--version|-v)(?:\s|$)|\bmix\s+help\b/;
+// For historical runs without a target, identify the binary after package
+// manager options. Only the adapter can establish project coverage.
+export function isCompilerCommand(command) {
+  if (RE_TS_COMPILER_CMD.test(command)) return true;
+  if (!/\bp?npm\b/.test(command)) return false;
+  return parseShellCommand(command)?.segments.some(({ tokens, wordExpansionTail = 0 }) => {
+    let i = tokens.findIndex(arg => !/^[A-Za-z_]\w*=/.test(arg));
+    if (i < 0) return false;
+    const tool = posix.basename(tokens[i++]);
+    if (tool === 'npm') {
+      const [sub, bin] = parseNpmArgs(tokens.slice(i), { includeSubcommand: true })?.forwarded ?? [];
+      return (sub === 'exec' || sub === 'x') && /^(?:vue-)?tsc$/.test(bin);
+    }
+    if (tool !== 'pnpm') return false;
+    while (tokens[i]?.startsWith('-')) {
+      const literalWords = tokens.length - wordExpansionTail - i;
+      const width = tokens[i] === '-C' ? 2 : pnpmLocalOptionWidth(tokens[i], tokens[i + 1], literalWords);
+      if (!width) return false;
+      i += width;
+    }
+    if (tokens[i] === 'exec') i += 1;
+    return /^(?:vue-)?tsc$/.test(tokens[i]);
+  }) ?? false;
+}
 
-export const RE_ELIXIR_CHECK_CMD =
-  /^(?:MIX_ENV=\w+[ \t]+)?mix[ \t]+(?:compile|test)(?:[ \t]+[\w./:=@+-]+)*$/;
+export const RE_MIX_NO_RESULT =
+  /(?:^|\s)(?:--help|-h|--version|-v|--list|--return-errors|--dry-run|--profile-require)(?=[=\s]|$)|(?:^|\s)--exit-status(?:=|\s+)0+(?:\s|$)|\bmix\s+help\b/;
+
+// Tests against an existing build still report regressions, but cannot verify edited source.
+export const RE_ELIXIR_NON_CHECK_CMD = new RegExp(RE_MIX_NO_RESULT.source + String.raw`|(?:^|\s)--no-compile(?=[=\s]|$)`);
+
+// Accept only a single simple Mix invocation. The shell parser removes wrappers
+// that preserve its exit status and normalizes the executable, leaving arguments intact.
+export function mixCheckCommand(command, cwd) {
+  const text = command?.trim();
+  if (!text || /[^\w./:=@+ \t-]/.test(text) || RE_ELIXIR_NON_CHECK_CMD.test(text)) return null;
+  const tokens = parseShellCommand(text, cwd)?.segments[0]?.tokens;
+  if (!tokens) return null;
+  const tool = tokens[tokens[0]?.startsWith('MIX_ENV=') ? 1 : 0];
+  if (!tool || isCurrentDirectoryTool(tool, cwd)) return null;
+  const check = tokens.join(' ');
+  return /^(?:MIX_ENV=\w+ )?(?:[\w./:+-]+\/)?mix (?:compile|test)(?: [\w./:=@+-]+)*$/.test(check) ? check : null;
+}
 
 export const RE_EXECUTION_CMD =
   /(?:^|[;&|]\s*)(?:[A-Z_][A-Z0-9_]*=\S+\s+)*(?:(?:\S*\/)?(?:node|npm|pnpm|yarn|bun|npx|tsx|tsc|vitest|jest|mocha|ava|tap|mix|elixir|iex|pytest|python3?|ruby|bundle|rspec|cargo|go|make|ctest|psql|initdb|pg_ctl|sqlite3|curl|sh|bash|zsh)\b|\.\/[^\s;&|]+)/;
@@ -132,6 +216,15 @@ export function unknownResult(facts) {
 }
 
 /**
+ * Report a check that nothing in this project can verify. A trigger opens no obligation for it,
+ * and the engine closes an open one as unknown.
+ * @param {string} reason
+ */
+export function unverifiableResult(reason) {
+  return { matched: false, unknown: true, unverifiable: true, detail: `This project has ${reason}, so the check cannot be verified.` };
+}
+
+/**
  * Check if an event represents a cancelled or timed-out action/finish.
  * Cancelled or timed-out events must never count as a passing check.
  * @param {object} event
@@ -145,6 +238,46 @@ export function isCancelledOrTimedOut(event) {
     event.finish_status === 'cancelled' ||
     event.finish_status === 'timeout'
   );
+}
+
+function isNonEmptyString(value) {
+  return typeof value === 'string' && value.length > 0;
+}
+
+/**
+ * Evaluate whether a `tool_result` left stack inputs changed and unverified.
+ * Interrupted shell/edit calls still report confirmed on-disk digest changes
+ * (or confirmed no-ops), while returning `unknown` if the digest or a
+ * conclusive comparison reference is missing.
+ */
+export function evaluateInputDigestChange(
+  event,
+  { current, previous, baseline, verified, missingKey },
+) {
+  const interrupted = isCancelledOrTimedOut(event);
+  const hasCurrent = isNonEmptyString(current) && !(missingKey && hasMissingObservation(event, [missingKey]));
+  const hasPrevious = isNonEmptyString(previous);
+  const hasBaseline = isNonEmptyString(baseline);
+  const hasVerified = isNonEmptyString(verified);
+
+  if (interrupted) {
+    const canCompare =
+      event?.type === 'tool_result' &&
+      (SHELL_TOOLS.has(event.tool) || EDIT_TOOLS.has(event.tool)) &&
+      hasCurrent;
+    if (!canCompare) return unknownResult();
+    if (hasPrevious && current === previous) return detectorResult(false);
+    if (hasVerified) return detectorResult(current !== verified);
+    if (hasBaseline) return detectorResult(current !== baseline);
+    return unknownResult();
+  }
+
+  if (!hasCurrent) return detectorResult(false);
+  // An unchanged command must not restart the verification window.
+  if (hasPrevious && current === previous) return detectorResult(false);
+  if (hasVerified) return detectorResult(current !== verified);
+  if (hasBaseline) return detectorResult(current !== baseline);
+  return detectorResult(false);
 }
 
 /**
@@ -301,7 +434,7 @@ export function isLookupEvent(event) {
 export function isExecutionEvent(event) {
   if (event?.type !== 'tool_result' || isCancelledOrTimedOut(event)) return false;
   const runs = event.observations?.test_runs;
-  if (Array.isArray(runs) && runs.some((tr) => tr && typeof tr.passed === 'boolean' && tr.exit_code !== null)) {
+  if (Array.isArray(runs) && runs.some((tr) => tr && (tr.passed === null || typeof tr.passed === 'boolean') && tr.exit_code !== null)) {
     return true;
   }
   if (SHELL_TOOLS.has(event.tool) && typeof event.command === 'string') {
@@ -431,7 +564,8 @@ export function getTotalToolCalls(event, state) {
 }
 
 /**
- * Collect all test_run observations from history + current event (most recent last).
+ * Collect test_run observations with a known result from history + current event (most
+ * recent last). An unknown result (`passed: null`) must not replace earlier evidence.
  * @param {object} event
  * @param {object} [state]
  * @returns {Array<{ event: object, run: object }>}
@@ -444,7 +578,7 @@ export function collectTestRuns(event, state) {
     const runs = ev.observations?.test_runs;
     if (!Array.isArray(runs)) continue;
     for (const run of runs) {
-      if (run && typeof run === 'object') {
+      if (run && typeof run === 'object' && run.passed !== null) {
         out.push({ event: ev, run });
       }
     }

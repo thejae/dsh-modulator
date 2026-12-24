@@ -555,7 +555,8 @@ export function prepareCheckpoints(ruleId, checkpoints, config = {}) {
  *   concurrency?: number,
  *   maxSpendUsd?: number | null,
  *   config?: object,
- * }} options
+ *   signal?: AbortSignal | null,
+ * }} options `signal` stops new arms from starting. The runner must stop its own.
  */
 export async function runParallelCheckpointScreen({
   ruleId,
@@ -565,6 +566,7 @@ export async function runParallelCheckpointScreen({
   concurrency = 4,
   maxSpendUsd = null,
   config = {},
+  signal = null,
 } = {}) {
   if (typeof runner !== 'function') {
     throw new TypeError('runParallelCheckpointScreen: expected "runner" function');
@@ -600,7 +602,7 @@ export async function runParallelCheckpointScreen({
   let spendKnown = true;
 
   async function worker() {
-    while (nextIdx < prepared.length && !spendError && !capRefusal) {
+    while (nextIdx < prepared.length && !spendError && !capRefusal && !signal?.aborted) {
       let allowance = null;
       if (available !== null) {
         const slots = Math.min(workerCount - activeWorkers, prepared.length - nextIdx);
@@ -617,7 +619,7 @@ export async function runParallelCheckpointScreen({
       maxObservedConcurrency = Math.max(maxObservedConcurrency, activeWorkers);
       let charged = 0;
       for (const enabled of item.arms) {
-        if (spendError || capRefusal) break;
+        if (spendError || capRefusal || signal?.aborted) break;
         const arm = enabled ? 'enabled' : 'disabled';
         try {
           pair[arm] = await runner({
@@ -654,11 +656,12 @@ export async function runParallelCheckpointScreen({
   }
 
   await Promise.all(Array.from({ length: workerCount }, worker));
+  const cancelled = signal?.aborted === true;
   const attempted = prepared.slice(0, nextIdx).map((item) => item.checkpoint);
   const skippedCheckpointIds = prepared.filter(({ checkpoint }, i) =>
     i >= nextIdx || refusedBeforeStart.has(checkpoint.checkpoint_id)).map(({ checkpoint }) => checkpoint.checkpoint_id);
   const spendCapReached = Boolean(capRefusal) || (available !== null && prepared.length > 0 &&
-    (available <= 0 || (!spendError && skippedCheckpointIds.length > 0)));
+    (available <= 0 || (!spendError && !cancelled && skippedCheckpointIds.length > 0)));
 
   // Workers claim a contiguous prefix, so the seeded scorer reproduces the arm order.
   const screened = await screenRuleCheckpoints({
@@ -666,16 +669,17 @@ export async function runParallelCheckpointScreen({
     checkpoints: attempted,
     runner: ({ checkpoint, arm }) => {
       const pair = results.get(checkpoint.checkpoint_id);
-      return Object.hasOwn(pair, arm) ? pair[arm] :
+      if (Object.hasOwn(pair, arm)) return pair[arm];
+      return cancelled ? { cancelled: true, spend_usd: 0 } :
         { error: 'Arm skipped after spend limit or accounting failure', spend_usd: 0 };
     },
     evaluateBehavior,
     config,
   });
-  if (spendError || capRefusal || skippedCheckpointIds.length) {
+  if (cancelled || spendError || capRefusal || skippedCheckpointIds.length) {
     screened.verdict = 'inconclusive';
     screened.passed = false;
-    screened.reason = spendError ?? capRefusal ?? `Spend cap prevented ${skippedCheckpointIds.length} selected checkpoint(s) from running`;
+    screened.reason = cancelled ? 'Screening was cancelled' : spendError ?? capRefusal ?? `Spend cap prevented ${skippedCheckpointIds.length} selected checkpoint(s) from running`;
   }
 
   const elapsedMs = Date.now() - startedAt;
@@ -689,10 +693,11 @@ export async function runParallelCheckpointScreen({
       cumulative_spend_usd: spendKnown ? roundTo(spent, 6) : null,
       spend_error: spendError,
       spend_cap_reached: spendCapReached,
+      cancelled,
       total_checkpoints: prepared.length,
       executed_checkpoints: attempted.length - refusedBeforeStart.size,
-      skipped_by_spend_cap: spendError ? 0 : skippedCheckpointIds.length,
-      skipped_by_spend_error: spendError ? skippedCheckpointIds.length : 0,
+      skipped_by_spend_cap: spendError || cancelled ? 0 : skippedCheckpointIds.length,
+      skipped_by_spend_error: spendError && !cancelled ? skippedCheckpointIds.length : 0,
       skipped_checkpoint_ids: skippedCheckpointIds,
       elapsed_ms: elapsedMs,
     },

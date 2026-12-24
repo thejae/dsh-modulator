@@ -40,8 +40,8 @@
  * @property {number} [budget_elapsed_share]
  * @property {Array<{path: string, start_line?: number, end_line?: number, content: string, truncated?: boolean, parse_ok?: boolean, parse_error?: string|null, content_sha256?: string}>} [file_excerpts]
  * @property {Array<{path: string, entries: string[], truncated?: boolean}>} [directory_listings]
- * @property {{head_sha?: string, branch?: string, dirty?: boolean, changed_files?: string[], untracked_files?: string[], diff_lines?: number, diff_sha256?: string, diff_read_sha256?: string|null, problems?: string[]}} [git]
- * @property {Array<{command: string, passed: boolean, exit_code?: number|null, target?: string, revision_sha256?: string, failed_cases?: string[], passed_cases?: string[]}>} [test_runs]
+ * @property {{head_sha?: string, branch?: string, dirty?: boolean, changed_files?: string[], untracked_files?: string[], diff_lines?: number, diff_sha256?: string, diff_read_sha256?: string|null, problems?: string[], review_base_sha?: string, review_sha256?: string, unreviewable_commits?: boolean}} [git]
+ * @property {Array<{command: string, passed: boolean|null, exit_code?: number|null, target?: string, revision_sha256?: string, failed_cases?: string[], passed_cases?: string[]}>} [test_runs]
  * @property {Record<string, string|number|boolean|string[]>} [facts]
  * @property {string[]} [missing_observations]
  */
@@ -127,7 +127,7 @@
  * @property {RuleWhen} when
  * @property {RuleDo} do
  * @property {RuleExpect} [expect]
- * @property {{ refuse: string }} [if_ignored]
+ * @property {{ refuse: string, blocks_review?: boolean }} [if_ignored]
  * @property {{ per_session?: number, cooldown_turns?: number }} [limit]
  * @property {string[]} [tags]
  */
@@ -212,7 +212,7 @@
  * @property {boolean} [supportsExpect]
  * @property {Record<string, ParamSpec>} [params]
  * @property {readonly string[]} [providesFacts]
- * @property {(event: ModulatorEvent, state: object, paramsOrOrigin?: object) => boolean | { matched: boolean, facts?: Record<string, string|number|boolean|string[]> }} [run]
+ * @property {(event: ModulatorEvent, state: object, paramsOrOrigin?: object) => boolean | { matched: boolean, unverifiable?: boolean, facts?: Record<string, string|number|boolean|string[]> }} [run]
  */
 
 /**
@@ -265,6 +265,8 @@
  * @property {number} seq
  * @property {RecordMode} mode
  * @property {EngineAction[]} actions
+ * @property {{ rule_id: string, obligation_id: string | null, reason: string, message: string, blocks_review: boolean }[]} [remaining_gaps] Finish checks still unresolved when no further refusal is allowed.
+ * @property {boolean} [review_undetermined] There are changes, but a review rule could not tell whether they need a review.
  * @property {InterventionRecord[]} records
  */
 

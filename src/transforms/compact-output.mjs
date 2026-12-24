@@ -3,7 +3,7 @@
 // while bounding verbose middle sections with head/tail windows and byte/line metadata.
 
 const RE_ERROR_LINE =
-  /(?:^|\s)(?:error|err|fatal|fail|failed|panic|exception|traceback|assertionerror|typeerror|referenceerror|syntaxerror|rangeerror)\b|\bTS\d{4,5}\b|\bERR_[A-Z0-9_]+\b|\bENOENT\b|\bEACCES\b|\bECONNREFUSED\b|^\s+at\s+\S+.*:\d+:\d+|exit\s+code\s+[1-9]\d*|^\s*(?:not ok|✖|✗|FAIL\s)/i;
+  /(?:^|\s)(?:error|err|fatal|fail|failed|panic|exception|traceback|assertionerror|typeerror|referenceerror|syntaxerror|rangeerror)\b|\bTS\d{4,5}\b|\bERR_[A-Z0-9_]+\b|\bENOENT\b|\bEACCES\b|\bECONNREFUSED\b|^\s+at\s+\S+.*:\d+:\d+|exit\s+code\s+[1-9]\d*|^Command timed out after |^\s*(?:not ok|✖|✗|FAIL\s)/i;
 
 function splitLines(text) {
   if (typeof text !== 'string' || text.length === 0) return [];
@@ -103,6 +103,8 @@ export function compactOutput(payload = {}, params = {}) {
     if (diagnostic) preservedErrors++;
   }
 
+  // A single long error can consume the whole preview before the final status.
+  if (lines.at(-1)?.startsWith('Command timed out after ')) keep(originalLines - 1, true);
   const diagnostics = [];
   for (let i = 0; i < originalLines; i++) {
     if (RE_ERROR_LINE.test(lines[i])) diagnostics.push(i);

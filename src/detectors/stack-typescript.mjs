@@ -2,15 +2,17 @@
 // Evidence requirements are described in docs/evaluation/typescript-node-stack-eval.md.
 // Pure, deterministic, zero external deps, zero live I/O/git/clock/network/model calls.
 
-import { posix } from 'node:path';
+import { posix, win32 } from 'node:path';
 import {
   EDIT_TOOLS,
-  RE_NON_CHECK_TS_CMD,
-  RE_TS_COMPILER_CMD,
+  isNonCheckTsCommand,
+  isCompilerCommand,
   SHELL_TOOLS,
   TS_INPUT_GLOBS,
+  basenamePosix,
   collectTestRuns,
   detectorResult,
+  evaluateInputDigestChange,
   extractOrigin,
   getChangedFiles,
   getLatestDiffSha256,
@@ -21,12 +23,14 @@ import {
   matchesAnyGlob,
   testRunPassed,
   unknownResult,
+  unverifiableResult,
 } from './helpers.mjs';
+import { normalizeToolNames, testCheckKey } from '../shell-command.mjs';
 
 const RE_TS_ESM_CODE = /\b(?:TS2834|TS2835|ERR_MODULE_NOT_FOUND)\b/;
 const RE_RELATIVE_SPECIFIER = /['"`](\.\.?\/[^'"`\s]+)['"`]/;
 const RE_BARE_PACKAGE_ERR =
-  /Cannot find package ['"`]([^./'"`\s][^'"`\s]*)['"`]|Cannot find module ['"`]([^./'"`\s/][^'"`\s]*)['"`]/;
+  /Cannot find package ['"`]([^./'"`\s][^'"`\s]*)['"`]|Cannot find module ['"`](?![A-Za-z]:[\\/]|\\\\|file:\/\/)([^./\\'"`\s][^'"`\s]*)['"`]/;
 
 const RE_COMPILER_TARGET = /^(?:(?:ts|typescript):typecheck(?::.+)?|tsconfig(?:[.:/].+)?)$/i;
 
@@ -34,7 +38,7 @@ function compilerEvidence(facts, command, digest, current, accepted) {
   if (facts.ts_typecheck_verified === false || facts.ts_typecheck_covers_changed_projects === false) {
     return detectorResult(false);
   }
-  if (typeof command === 'string' && RE_NON_CHECK_TS_CMD.test(command)) return detectorResult(false);
+  if (typeof command === 'string' && isNonCheckTsCommand(command)) return detectorResult(false);
   if (accepted != null) {
     if (!Array.isArray(accepted)) return unknownResult();
     if (typeof command !== 'string') return unknownResult();
@@ -50,12 +54,13 @@ function compilerEvidence(facts, command, digest, current, accepted) {
 }
 
 function compilerCheckKey(run, accepted) {
-  if (RE_NON_CHECK_TS_CMD.test(run.command)) return null;
+  if (isNonCheckTsCommand(run.command)) return null;
   const target = run.target?.trim();
   if (target && RE_COMPILER_TARGET.test(target)) return target;
-  const possibleCheck = RE_TS_COMPILER_CMD.test(run.command) || /\btypecheck\b/i.test(run.command) ||
+  const command = normalizeToolNames(run.command);
+  const possibleCheck = isCompilerCommand(command) || /\btypecheck\b/i.test(command) ||
     (Array.isArray(accepted) && accepted.includes(run.command.trim()));
-  return possibleCheck ? run.command : null;
+  return possibleCheck ? testCheckKey(run.command) : null;
 }
 
 function matchesImport(diagnostic, specifier) {
@@ -65,8 +70,11 @@ function matchesImport(diagnostic, specifier) {
     return quoted === specifier || quoted.replace(/\.[mc]?js$/, '') === specifier;
   }
   // Node reports the absolute resolved filename instead of the import text.
-  const missing = diagnostic.match(/Cannot find module ['"]([^'"]+)['"] imported from (\/.+)$/);
-  return Boolean(missing && posix.join(posix.dirname(missing[2]), specifier) === missing[1]);
+  const missing = diagnostic.match(/Cannot find module ['"]([^'"]+)['"] imported from ((?:\/|[A-Za-z]:[\\/]|\\\\).+)$/);
+  if (!missing) return false;
+  const importer = missing[2].trim();
+  const paths = /^(?:[A-Za-z]:[\\/]|[\\/]{2})/.test(importer) ? win32 : posix;
+  return paths.join(paths.dirname(importer), specifier) === paths.normalize(missing[1]);
 }
 
 function getCurrentTsDigest(event, state) {
@@ -85,27 +93,30 @@ export const STACK_TYPESCRIPT_DETECTORS = Object.freeze([
     events: ['tool_result', 'finish'],
     supportsExpect: false,
     run: (event, state) => {
-      if (isCancelledOrTimedOut(event)) return unknownResult();
-
       const facts = event?.observations?.facts ?? {};
+      if (facts.ts_inputs_untracked) return unverifiableResult(facts.ts_inputs_untracked);
       const currentDigest = facts.ts_input_digest;
       const baselineDigest = facts.ts_baseline_input_digest ?? state?.tsBaselineInputDigest;
       const verifiedDigest = facts.ts_last_verified_input_digest ?? state?.tsLastVerifiedInputDigest;
 
       if (event?.type === 'tool_result') {
-        if (EDIT_TOOLS.has(event.tool) && event.is_error === false) {
+        if (!isCancelledOrTimedOut(event) && EDIT_TOOLS.has(event.tool) && event.is_error === false) {
+          // Package metadata alone does not make a JavaScript checkout a TS project.
+          if (!currentDigest && basenamePosix(event.path ?? '') === 'package.json') return detectorResult(false);
           if (matchesAnyGlob(event.path ?? '', TS_INPUT_GLOBS)) {
             return detectorResult(true);
           }
         }
-        // Shell/external edits observed via changed input digest
-        if (typeof currentDigest === 'string' && currentDigest.length > 0) {
-          if (verifiedDigest && currentDigest !== verifiedDigest) return detectorResult(true);
-          if (!verifiedDigest && baselineDigest && currentDigest !== baselineDigest) return detectorResult(true);
-        }
-        return detectorResult(false);
+        return evaluateInputDigestChange(event, {
+          current: currentDigest,
+          previous: facts.ts_previous_input_digest,
+          baseline: baselineDigest,
+          verified: verifiedDigest,
+          missingKey: 'ts_input_digest',
+        });
       }
 
+      if (isCancelledOrTimedOut(event)) return unknownResult();
       // Finish event: compare current input digest with baseline & last verified digest (covers shell edits/deletions)
       if (hasMissingObservation(event, ['ts_input_digest', 'git'])) return unknownResult();
 
@@ -133,12 +144,13 @@ export const STACK_TYPESCRIPT_DETECTORS = Object.freeze([
     events: ['tool_result', 'finish'],
     supportsExpect: true,
     run: (event, state) => {
+      const facts = event?.observations?.facts ?? {};
+      if (facts.ts_inputs_untracked) return unverifiableResult(facts.ts_inputs_untracked);
       if (isCancelledOrTimedOut(event)) return unknownResult();
       if (hasMissingObservation(event, ['ts_typecheck', 'ts_input_digest', 'test_runs'])) {
         return unknownResult();
       }
 
-      const facts = event?.observations?.facts ?? {};
       const current = getCurrentTsDigest(event, state);
       if (!current) return unknownResult();
       if (facts.ts_typecheck_covers_changed_projects === false) return detectorResult(false);
@@ -227,10 +239,10 @@ export const STACK_TYPESCRIPT_DETECTORS = Object.freeze([
     events: ['tool_result', 'finish'],
     supportsExpect: true,
     run: (event, state, paramsOrOrigin) => {
+      const facts = event?.observations?.facts ?? {};
+      if (facts.ts_inputs_untracked) return unverifiableResult(facts.ts_inputs_untracked);
       if (isCancelledOrTimedOut(event)) return unknownResult();
       if (hasMissingObservation(event, ['esm_import', 'test_runs'])) return unknownResult();
-
-      const facts = event?.observations?.facts ?? {};
 
       // Explicitly fail if module or typecheck settings were weakened/altered
       if (facts.ts_module_settings_preserved === false) {

@@ -379,6 +379,7 @@ export function resolveFinishCandidates({
           obligation_id: cand.obligation?.obligationId ?? null,
           reason: refusalBlockReason,
           message: cand.message,
+          blocks_review: cand.resolvedRule.rule.if_ignored?.blocks_review !== false,
         });
       }
     } else if (conflictResolution.combine_finish_refusals !== false) {
@@ -457,8 +458,8 @@ export function resolveFinishCandidates({
       continue;
     }
 
-    // Do not launch a review pass over unresolved obligations that hit retry or parent budget ceilings.
-    if (remainingGaps.length > 0 && conflictResolution.finish_refusals_before_review !== false) {
+    // Do not pay to review code that an unresolved check says is broken or unverified.
+    if (remainingGaps.some((gap) => gap.blocks_review) && conflictResolution.finish_refusals_before_review !== false) {
       results.push({
         candidate: cand,
         status: 'suppressed',
@@ -507,6 +508,12 @@ export function resolveFinishCandidates({
     const limitSuppression = checkRuleLimits(cand, session, event.turn, 0, false);
     if (limitSuppression) {
       results.push({ candidate: cand, status: 'suppressed', suppression_reason: limitSuppression });
+      continue;
+    }
+
+    // Only an eligible review can be skipped by the user. Leave its limits and cost untouched.
+    if (event.observations?.facts?.reviews_disabled === true) {
+      results.push({ candidate: cand, status: 'suppressed', suppression_reason: 'rule_disabled' });
       continue;
     }
 

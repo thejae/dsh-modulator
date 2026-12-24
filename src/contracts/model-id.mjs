@@ -49,7 +49,8 @@ const KNOWN_PROVIDERS = new Set([
 ]);
 
 const RE_VARIANT_SUFFIX = /:(?:thinking|off|minimal|low|medium|high|xhigh|max|free|exacto|nitro|floor|online|extended|0|1)$/i;
-const RE_BEDROCK_VENDOR_PREFIX = /^(?:(?:us|eu|ap|global)\.)?(?:anthropic|amazon|meta|mistral|cohere|deepseek)\./i;
+// Bedrock IDs are "<vendor>.<model>", optionally behind an inference-profile region ("us.", "jp.", "global.").
+const RE_BEDROCK_VENDOR_PREFIX = /^(?:[a-z-]+\.)?(anthropic|openai|amazon|meta|mistral|cohere|deepseek)\./i;
 
 function escapeRegex(str) {
   return str.replace(/[.+^${}()|[\]\\?]/g, '\\$&');
@@ -106,8 +107,7 @@ export function parseModelId(rawModelId) {
 
   const bedrockMatch = lastSegment.match(RE_BEDROCK_VENDOR_PREFIX);
   if (bedrockMatch) {
-    const vendorPart = bedrockMatch[0].replace(/^(?:us|eu|ap|global)\./i, '').replace(/\.$/, '');
-    if (!provider) provider = vendorPart;
+    if (!provider) provider = bedrockMatch[1];
     lastSegment = lastSegment.slice(bedrockMatch[0].length);
   }
 

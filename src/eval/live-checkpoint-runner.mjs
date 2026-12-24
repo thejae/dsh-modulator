@@ -1,7 +1,7 @@
 // Compare a single proposed turn with the same recorded prefix in both arms.
 // The live runners submit tool schemas and never execute the proposals.
 
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnPi, stopPi } from '../adapters/pi/pi-process.mjs';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -25,6 +25,7 @@ import {
 import { createDefaultRegistry } from '../detectors/index.mjs';
 import { loadBundledPacks } from '../packs/index.mjs';
 import { redactText } from '../packs/record-store.mjs';
+import { exitCodeProves } from '../shell-command.mjs';
 
 const MAX_PI_RESPONSE_BYTES = 1024 * 1024;
 const MAX_STDERR_CHARS = 4000;
@@ -1464,7 +1465,12 @@ export function evaluateContinuationResponse(checkpoint, response, { rule = null
         (tr) => typeof tr?.command === 'string' && commandMatch(expect.command, tr.command),
       );
       if (matchingResults.length > 0) {
-        const passed = matchingResults.some(tr => !tr.is_error && !tr.isError && tr.exit_code === 0);
+        const readable = matchingResults.filter(tr => !tr.observations?.facts?.command_unreadable);
+        const passed = readable.some(tr =>
+          !tr.is_error && !tr.isError && tr.exit_code === 0 && exitCodeProves(expect.command, tr.command));
+        if (!passed && readable.length < matchingResults.length) {
+          return { ...unknownOutcome('Unreadable shell command'), evaluation_basis: 'executed_tool_results' };
+        }
         if (!passed && matchingResults.some(tr => !tr.is_error && !tr.isError && !Number.isInteger(tr.exit_code))) {
           return { ...unknownOutcome('Missing command exit status'), evaluation_basis: 'executed_tool_results' };
         }
@@ -1477,7 +1483,7 @@ export function evaluateContinuationResponse(checkpoint, response, { rule = null
           matched_by: 'expect.command',
           detail: passed
             ? `Executed command matched expect.command (${expect.command})`
-            : `Matching command (${expect.command}) failed execution`,
+            : `No exit code shows that the matching command (${expect.command}) succeeded`,
         };
       }
       return { ...unknownOutcome('No matching command result'), evaluation_basis: 'executed_tool_results' };
@@ -2081,31 +2087,31 @@ function extractPiAssistantMessage(msg) {
 
 const piExtension = fileURLToPath(new URL('./pi-checkpoint-extension.mjs', import.meta.url));
 
-function launchPi(piPath, model, cwd, env, timeoutMs, secrets) {
+function launchPi(piPath, model, cwd, env, timeoutMs, secrets, abortSignal) {
+  if (abortSignal?.aborted) return { ...unknownOutcome('Pi CLI continuation cancelled'), cancelled: true, spend_usd: 0 };
   return new Promise(resolveProcess => {
     const group = process.platform !== 'win32';
-    const child = spawn(piPath, [
+    const baseArgs = [
       '--mode', 'json', '--offline', '--no-session', '--no-approve', '--no-tools',
       '--no-extensions', '-e', piExtension, '--no-skills', '--no-mcp',
       '--no-prompt-templates', '--no-themes', '--no-context-files',
       ...(model ? ['--model', model] : []),
-    ], { cwd, env, detached: group, stdio: ['ignore', 'ignore', 'pipe'] });
+    ];
+    let child;
+    try {
+      child = spawnPi(piPath, baseArgs, { cwd, env, detached: group, stdio: ['ignore', 'ignore', 'pipe'] });
+    } catch (error) {
+      return resolveProcess(failure('Failed to launch Pi CLI: ' + error.message));
+    }
     let stderr = '';
     let error;
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      if (!child.pid) return;
-      if (group) {
-        try {
-          process.kill(-child.pid, 'SIGKILL');
-          return;
-        } catch { /* Already exited or no process group. */ }
-      } else {
-        spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
-      }
-      child.kill('SIGKILL');
+      stopPi(child);
     }, timeoutMs);
+    const abort = () => stopPi(child);
+    abortSignal?.addEventListener('abort', abort, { once: true });
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', chunk => {
       if (stderr.length < MAX_STDERR_CHARS) stderr = (stderr + chunk).slice(0, MAX_STDERR_CHARS);
@@ -2113,9 +2119,11 @@ function launchPi(piPath, model, cwd, env, timeoutMs, secrets) {
     child.once('error', err => { error = err; });
     child.once('close', (code, signal) => {
       clearTimeout(timer);
+      abortSignal?.removeEventListener('abort', abort);
       if (error) return resolveProcess(failure(`Failed to launch Pi CLI: ${error.message}`));
-      if (timedOut || signal) {
-        const detail = timedOut ? `Pi CLI continuation timed out after ${timeoutMs}ms` : `Pi CLI terminated by ${signal}`;
+      if (timedOut || signal || abortSignal?.aborted) {
+        const detail = timedOut ? `Pi CLI continuation timed out after ${timeoutMs}ms`
+          : abortSignal?.aborted ? 'Pi CLI continuation cancelled' : `Pi CLI terminated by ${signal}`;
         return resolveProcess({ ...unknownOutcome(detail), timed_out: timedOut, cancelled: !timedOut, spend_usd: null });
       }
       if (code !== 0) {
@@ -2127,7 +2135,10 @@ function launchPi(piPath, model, cwd, env, timeoutMs, secrets) {
   });
 }
 
-/** One Pi completion with schema-only tools. No input is sent to the agent loop. */
+/**
+ * One Pi completion with schema-only tools. No input is sent to the agent loop.
+ * Aborting `signal` stops Pi. The caller decides which process signals abort it.
+ */
 export function createPiCliCheckpointRunner({
   piPath = 'pi',
   model = null,
@@ -2141,6 +2152,7 @@ export function createPiCliCheckpointRunner({
   registry = createDefaultRegistry(),
   systemPrompt = DEFAULT_SYSTEM_PROMPT,
   maxSpendUsd = null,
+  signal = null,
 } = {}) {
   if (typeof piPath !== 'string' || !piPath.trim()) {
     throw new TypeError('createPiCliCheckpointRunner: piPath must be a non-empty string');
@@ -2163,7 +2175,7 @@ export function createPiCliCheckpointRunner({
         maxTokens, temperature, pricing, maxSpendUsd: allowance,
       };
       writeFileSync(join(workDir, 'request.json'), JSON.stringify(job), { mode: 0o600, flag: 'wx' });
-      const failed = await launchPi(executable, model, workDir, childEnv, timeoutMs, secrets);
+      const failed = await launchPi(executable, model, workDir, childEnv, timeoutMs, secrets, signal);
       if (failed) return failed;
       const path = join(workDir, 'response.json');
       const stat = statSync(path, { throwIfNoEntry: false });

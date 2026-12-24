@@ -1051,8 +1051,15 @@ describe('Obligation lifecycle deep nuances (Guarantee 3 & One team rule)', () =
     engine.evaluate(makeEvent({ turn: 2, seq: 2, type: 'tool_result', call_id: 'c2', tool: 'bash', command: 'npm test', is_error: true, exit_code: 1 }));
     assert.equal(engine.getOpenObligations('sess-test-1').length, 1);
 
+    // Nor can a command whose result the adapter could not read, even with exit code 0
+    engine.evaluate(makeEvent({
+      turn: 2, seq: 3, type: 'tool_result', call_id: 'c3', tool: 'bash', command: 'npm test; if ($?) { exit 0 }', is_error: false, exit_code: 0,
+      observations: { facts: { command_unreadable: true } },
+    }));
+    assert.equal(engine.getOpenObligations('sess-test-1').length, 1);
+
     // Passing npm test (exit_code 0) clears obligation within window
-    engine.evaluate(makeEvent({ turn: 3, seq: 3, type: 'tool_result', call_id: 'c3', tool: 'bash', command: 'npm test -- --grep core', is_error: false, exit_code: 0 }));
+    engine.evaluate(makeEvent({ turn: 3, seq: 4, type: 'tool_result', call_id: 'c4', tool: 'bash', command: 'npm test -- --grep core', is_error: false, exit_code: 0 }));
     assert.equal(engine.getOpenObligations('sess-test-1').length, 0);
     const rec = assertAllRecordsValid(engine).find((r) => r.record_id === e1.records[0].record_id);
     assert.equal(rec.response.status, 'within_window');
@@ -1117,6 +1124,26 @@ describe('Evidence and finish decisions across events', () => {
     const verified = engine.evaluate(finish(7, { observations: { test_runs: [fail, fresh] } }));
     assert.deepEqual(verified.actions, []);
     assert.equal(engine.getRecords().find((r) => r.opportunity.seq === 5).response.status, 'within_window');
+  });
+
+  it('keeps an expected command open while its result is unknown', () => {
+    const engine = create();
+    engine.evaluate(edit());
+    const unknown = { command: 'npm test', passed: null, exit_code: 0, revision_sha256: revision };
+    engine.evaluate(result(2, { command: 'npm test', exit_code: 0, observations: { test_runs: [unknown] } }));
+    assert.equal(engine.getOpenObligations('sess-test-1').length, 1);
+  });
+
+  // node --test --test-name-pattern='expected command succeeded' test/core-engine.test.mjs
+  it('accepts only an exit code that shows the expected command succeeded', () => {
+    const engine = create([{ ...check, expect: { command: 'npm test*' } }]);
+    engine.evaluate(edit());
+    engine.evaluate(result(2, { command: 'npm test || true', exit_code: 0 }));
+    // OpenCode reports a command stopped at its time limit without an exit code or an error.
+    engine.evaluate(result(3, { command: 'npm test', exit_code: null }));
+    assert.equal(engine.evaluate(finish(4)).actions[0]?.action_type, 'refuse');
+    engine.evaluate(result(5, { command: 'npm test', exit_code: 0 }));
+    assert.deepEqual(engine.getOpenObligations('sess-test-1'), []);
   });
 
   it('preserves interrupted evidence and releases the gate after a clean rerun', () => {
@@ -1210,6 +1237,25 @@ describe('Evidence and finish decisions across events', () => {
     assert.equal(decision.records[0].cost.total.elapsed_ms, 50);
     const second = engine.evaluate(finish(4, { review_result: { ...review_result, reviewer_session_id: 'review-2' } }));
     assert.equal(second.remaining_gaps[0].reason, 'cost_budget_exhausted');
+  });
+
+  // node --test --test-name-pattern='withholds a review' test/core-engine.test.mjs
+  it('withholds a review for unresolved checks unless every one opts out with blocks_review: false', () => {
+    const optional = {
+      ...check, id: 'read-diff', if_ignored: { refuse: 'Read the diff.', blocks_review: false },
+    };
+    for (const [rules, expected] of [
+      [[optional], 'review'],
+      [[check], undefined],
+      [[optional, check], undefined],
+    ]) {
+      const engine = create([...rules, review]);
+      engine.evaluate(edit());
+      assert.equal(engine.evaluate(finish(2)).actions[0].action_type, 'refuse');
+      const second = engine.evaluate(finish(3));
+      assert.equal(second.actions[0]?.action_type, expected, rules.map((r) => r.id).join());
+      assert.deepEqual(second.remaining_gaps.map((gap) => gap.rule_id).sort(), rules.map((r) => r.id).sort());
+    }
   });
 
   it('persists terminal review usage and computes cache share from all prompt tokens', () => {

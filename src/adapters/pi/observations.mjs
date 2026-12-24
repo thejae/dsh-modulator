@@ -9,7 +9,24 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { canonicalJson, globMatch } from '../../contracts/patterns.mjs';
-import { RE_NON_CHECK_TS_CMD } from '../../detectors/helpers.mjs';
+import {
+  ELIXIR_INPUT_GLOBS,
+  matchesAnyGlob,
+  mixCheckCommand,
+  RE_ELIXIR_NON_CHECK_CMD,
+  RE_MIX_NO_RESULT,
+  isNonCheckTsCommand,
+  RE_TS_BUILD_FLAG,
+  RE_TS_NON_CHECK_FLAG,
+  RE_TS_VALUE_FLAG,
+} from '../../detectors/helpers.mjs';
+import { commandAndArgs, splitCommands, tokenizeShell } from '../../habit-guards.mjs';
+import {
+  filtersKeepEnd, hasExUnitFailures, normalizeToolNames, npmOptionWidth, npmPrefixOption,
+  npxCommandIndex, parseNpmArgs, parseShellCommand, pnpmLocalOptionWidth, readTestSummary,
+  testCaseName, unwrapCommand, withoutToolExtension,
+  exposeCommandSubstitutions, timingCommands,
+} from '../../shell-command.mjs';
 
 const DEFAULT_MAX_FILE_EXCERPT_CHARS = 8192;
 const MAX_SCHEMA_FILE_EXCERPT_CHARS = 32768;
@@ -21,14 +38,21 @@ const MAX_SCHEMA_OUTPUT_EXCERPT_CHARS = 65536;
 const DEFAULT_GIT_TIMEOUT_MS = 5000;
 const DEFAULT_GIT_MAX_BUFFER = 4 * 1024 * 1024;
 const MAX_OBSERVATION_BYTES = 16 * 1024 * 1024;
-const MAX_TS_INPUT_FILES = 4000;
+const MAX_INPUT_FILES = 4000;
+// Limits that a project does not leave by retrying. Keyed by the end of the digest problem.
+const INPUT_LIMITS = {
+  too_many_files: `more than ${MAX_INPUT_FILES.toLocaleString('en-US')} input files`,
+  too_large: `more than ${MAX_OBSERVATION_BYTES / 1024 / 1024} MiB of input files`,
+};
 const MAX_SMALL_CONFIG_BYTES = 1024 * 1024;
 const MAX_TSCONFIG_EXTENDS_DEPTH = 10;
 const MAX_SCRIPT_RESOLVE_DEPTH = 3;
 
 const RE_GIT_SHA = /^[0-9a-f]{7,40}$/;
 const RE_CONFLICT_MARKER = /^(<{7}|={7}|>{7})(?:\s|$)/m;
-const RE_GIT_DIFF_CMD = /^git\s+(?:--no-pager\s+)?diff(?:\s+(?:--no-color|--binary|HEAD|--staged|--cached))*$/;
+const RE_DIFF_SUMMARY_FLAG =
+  /^(?:-s|--(?:stat|name-only|name-status|numstat|shortstat|dirstat|compact-summary|summary|raw|quiet|check|no-patch|help)(?:=.*)?)$/;
+const RE_DIFF_PATCH_FLAG = /^(?:-p|-u|--patch|--patch-with-stat|--patch-with-raw|-U\d+|--unified(?:=\d+)?)$/;
 const RE_EDIT_MISMATCH = /old\s?text|exact\s+text|did\s+not\s+match|could\s+not\s+find|no\s+match/i;
 const RE_PATH_NOT_FOUND = /ENOENT|No such file or directory|cannot find path|does not exist/i;
 
@@ -38,13 +62,18 @@ const RE_ENV_ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const RE_SAFE_TOKEN = /^[a-zA-Z0-9_./:@%+=,-]+$/;
 const RE_TS_ESM_CODE = /\b(?:TS2834|TS2835|ERR_MODULE_NOT_FOUND)\b/;
 const RE_BARE_PACKAGE_ERR =
-  /Cannot find package ['"`]([^./'"`\s][^'"`\s]*)['"`]|Cannot find module ['"`]([^./'"`\s/][^'"`\s]*)['"`]/;
+  /Cannot find package ['"`]([^./'"`\s][^'"`\s]*)['"`]|Cannot find module ['"`](?![A-Za-z]:[\\/]|\\\\|file:\/\/)([^./\\'"`\s][^'"`\s]*)['"`]/;
 const RE_TSC_DIAG_PAREN = /^\s*([^\s:(][^(:\r\n]*)\((\d+),(\d+)\):\s*error\s+(TS2834|TS2835):\s*(.*)$/;
 const RE_TSC_DIAG_COLON = /^\s*([^\s:(][^:\r\n]*):(\d+):(\d+)\s*-\s*error\s+(TS2834|TS2835):\s*(.*)$/;
-const RE_NODE_MODULE_NOT_FOUND = /Cannot find module ['"]([^'"]+)['"] imported from (\/.+)$/;
+const RE_NODE_MODULE_NOT_FOUND = /Cannot find module ['"]([^'"]+)['"] imported from ((?:\/|[A-Za-z]:[\\/]|\\\\).+)$/;
 const RE_RELATIVE_QUOTED = /['"`](\.\.?\/[^'"`\s]+)['"`]/;
-const RE_TS_NON_CHECK_FLAG =
-  /^(?:--help|-h|--version|-v|--showConfig|--listFilesOnly|--transpileOnly|--noCheck|--init|--dry|--clean)(?:=.*)?$/i;
+// ESLint and stylelint totals. ESLint prints `✖` here even when it found only warnings.
+const RE_LINT_TOTALS = /^✖ \d+ problems? \((\d+) errors?, \d+ warnings?\)$/;
+// node:test lines that look like a failed test in a passing run: the heading above failure
+// details, and a failing `todo` test. Spec output prints the reason in place of `TODO`, after
+// the duration that ends every other line. TAP escapes a `#` that is part of a test's name.
+const RE_NODE_TODO_FAILURE =
+  /^(?:✖ failing tests:$|✖ .*\([\d.]+ms\) # (?!EXPECTED FAILURE$|.*\([\d.]+ms\)$)|not ok\b.*\s# TODO\b)/;
 
 const PKG_MANAGER_BUILTINS = new Set([
   'install', 'i', 'add', 'remove', 'rm', 'uninstall', 'update', 'up', 'upgrade',
@@ -53,14 +82,62 @@ const PKG_MANAGER_BUILTINS = new Set([
   'help', 'cache', 'prune', 'dedupe', 'link', 'unlink', 'pack', 'set', 'get',
 ]);
 
+// These commands run package hooks even without an explicit 'run' or a main script.
+const INSTALL_HOOKS = ['preinstall', 'install', 'postinstall', 'prepublish', 'preprepare', 'prepare', 'postprepare'];
+const INSTALL_TEST_HOOKS = [...INSTALL_HOOKS, 'pretest', 'test', 'posttest'];
+const PACK_HOOKS = ['prepack', 'prepare', 'postpack'];
+const START_HOOKS = ['prestart', 'start', 'poststart'];
+const STOP_HOOKS = ['prestop', 'stop', 'poststop'];
+const LIFECYCLE_HOOKS = new Map([
+  ['install', INSTALL_HOOKS], ['i', INSTALL_HOOKS], ['ci', INSTALL_HOOKS], ['add', INSTALL_HOOKS],
+  ['install-test', INSTALL_TEST_HOOKS], ['it', INSTALL_TEST_HOOKS],
+  ['install-ci-test', INSTALL_TEST_HOOKS], ['cit', INSTALL_TEST_HOOKS],
+  ['rebuild', INSTALL_HOOKS], ['rb', INSTALL_HOOKS],
+  ['pack', PACK_HOOKS], ['publish', ['prepublishOnly', ...PACK_HOOKS, 'publish', 'postpublish']],
+  ['version', ['preversion', 'version', 'postversion']],
+  ['start', START_HOOKS], ['stop', STOP_HOOKS], ['env', ['preenv', 'env', 'postenv']],
+  ['restart', [...STOP_HOOKS, ...START_HOOKS, 'prerestart', 'restart', 'postrestart']],
+]);
+
+// Only normalize npm aliases for hook inspection. They do not establish
+// which checks ran or whether they passed.
+function npmTimingCommand(name) {
+  const command = name.replace(/[A-Z]/g, letter => '-' + letter.toLowerCase());
+  if (/^(?:in|ins|inst|insta|instal|isnt|isnta|isntal|isntall)$/.test(command)) return 'install';
+  if (['clean-install', 'install-clean', 'isntall-clean', 'ic'].includes(command)) return 'ci';
+  if (['clean-install-test', 'sit'].includes(command)) return 'install-ci-test';
+  if (['rum', 'urn', 'run-script'].includes(command)) return 'run';
+  if (command === 'tst') return 'test';
+  if (command === 'verison') return 'version';
+  return command;
+}
+
 const KNOWN_VERIFY_SCRIPTS = new Set([
   'test', 't', 'typecheck', 'check', 'lint', 'db:test-rollback', 'migrate',
 ]);
+
+function isVerificationScriptName(name) {
+  return KNOWN_VERIFY_SCRIPTS.has(name) || /^(?:test|check|lint|typecheck)[:_-]/.test(name);
+}
 
 const DIRECT_TEST_RUNNERS = new Set([
   'vitest', 'jest', 'mocha', 'ava', 'pytest', 'rspec', 'phpunit', 'rollback', 'migrate',
 ]);
 
+const TEST_SELECTORS = new Set([
+  '--test-name-pattern', '--test-skip-pattern', '--testNamePattern', '-t',
+  '--grep', '--fgrep', '--grep-invert', '-g', '-f', '-k', '--match',
+]);
+const SHELL_PREFIXES = new Set(['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', '{']);
+const PACKAGE_RUNNERS = new Set(['npm', 'pnpm', 'yarn', 'npx', 'bun', 'bunx']);
+const COMMAND_WRAPPERS = new Set([
+  'env', 'sudo', 'command', 'exec', 'time', 'nice', 'nohup', 'xargs', 'bundle', 'uv', 'poetry',
+  'corepack', 'cross-env', 'cross-env-shell', 'dotenv', 'dotenvx', 'stdbuf', 'setsid', 'chronic',
+  ...PACKAGE_RUNNERS,
+]);
+const RE_DYNAMIC_TARGET = /[$~*?{\[]/;
+// Stopping one part-way can leave a database half changed.
+const RE_MIGRATION = /\b(?:migrate|rollback|migrations?:\w+|run[-_]?migrations?|alembic|flyway|liquibase|dbmate|sqitch)\b/i;
 const NPX_TEST_RUNNERS = new Set(['vitest', 'jest', 'mocha', 'ava']);
 const TS_COMPILER_BINS = new Set(['tsc', 'vue-tsc']);
 const NON_CHECK_TS_BINS = new Set(['tsx', 'esbuild', 'swc']);
@@ -103,13 +180,13 @@ function toolPath(path) {
   return value;
 }
 
-export function resolveInsideCheckout(cwd, candidatePath) {
+export function resolveInsideCheckout(cwd, candidatePath, { literal = false } = {}) {
   const invalid = { ok: false, reason: 'invalid_path', absPath: null, relPath: null };
   if (typeof cwd !== 'string' || !cwd || typeof candidatePath !== 'string' || !candidatePath.trim()) {
     return invalid;
   }
   try {
-    const path = toolPath(candidatePath);
+    const path = literal ? candidatePath : toolPath(candidatePath);
     const absPath = canonicalPath(resolve(cwd, path));
     const rel = relative(canonicalPath(cwd), absPath);
     if (outside(rel)) return { ok: false, reason: 'escapes_checkout', absPath, relPath: rel };
@@ -180,15 +257,7 @@ export function captureFileExcerpt(cwd, targetPath, options = {}) {
       content_sha256: contentSha,
     };
 
-    if (resolved.relPath.endsWith('.json')) {
-      try {
-        JSON.parse(fullText);
-        excerpt.parse_ok = true;
-      } catch (err) {
-        excerpt.parse_ok = false;
-        excerpt.parse_error = String(err?.message ?? err).slice(0, 2000);
-      }
-    }
+    if (resolved.relPath.endsWith('.json')) Object.assign(excerpt, checkJson(fullText));
 
     return { excerpt, missing: null };
   } catch {
@@ -206,7 +275,7 @@ export function captureDirectoryListing(cwd, targetPath, options = {}) {
     MAX_SCHEMA_DIR_ENTRIES,
   );
   const absCwd = resolve(cwd);
-  const realCwd = existsSync(absCwd) ? realpathSync(absCwd) : absCwd;
+  const realCwd = existsSync(absCwd) ? realpathSync.native(absCwd) : absCwd;
   const resolved = resolveInsideCheckout(realCwd, targetPath || '.');
   if (!resolved.ok) {
     return { listing: null, missing: `dir_listing_${resolved.reason}` };
@@ -256,12 +325,12 @@ export function captureDirectoryListing(cwd, targetPath, options = {}) {
   }
 }
 
-function runGit(cwd, args, timeoutMs = DEFAULT_GIT_TIMEOUT_MS) {
+export function runGit(cwd, args, timeoutMs = DEFAULT_GIT_TIMEOUT_MS, env = {}) {
   return execFileSync('git', args, {
     cwd,
     encoding: 'utf8',
     timeout: timeoutMs,
-    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', ...env },
     maxBuffer: DEFAULT_GIT_MAX_BUFFER,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -275,13 +344,67 @@ export function checkoutRoot(cwd) {
   }
 }
 
+// Git C-quotes paths with special characters, including octal UTF-8 bytes.
+function unquoteGitPath(path) {
+  if (!path.startsWith('"')) return path;
+  const escapes = { a: '\x07', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
+  const bytes = Buffer.from(path.slice(1, -1)).toString('latin1')
+    .replace(/\\([0-7]{3}|.)/g, (_, code) =>
+      code.length === 3 ? String.fromCharCode(parseInt(code, 8)) : escapes[code] ?? code);
+  return Buffer.from(bytes, 'latin1').toString('utf8');
+}
+
+function diffBlocksByPath(text) {
+  const blocks = new Map();
+  const plain = text.replace(/\x1b\[[0-9;]*[mK]/g, '').replace(/\r\n/g, '\n');
+  for (const block of plain.split(/^diff --git /m).slice(1)) {
+    // A rename or copy names its destination explicitly. Otherwise the two
+    // header paths have equal lengths, even when names contain spaces.
+    const destination = /^(?:rename|copy) to (.+)$/m.exec(block)?.[1];
+    const header = block.slice(0, block.indexOf('\n'));
+    const middle = Math.floor(header.length / 2);
+    const left = unquoteGitPath(header.slice(0, middle));
+    const right = unquoteGitPath(header.slice(middle + 1));
+    let path;
+    if (destination) path = unquoteGitPath(destination);
+    else if (left === right) path = right; // --no-prefix
+    else if (left[1] === '/' && right[1] === '/' && left.slice(2) === right.slice(2)) path = right.slice(2);
+    else continue;
+    const [, before, after] = /^index ([0-9a-f]{4,})\.\.([0-9a-f]{4,})/m.exec(block) ?? [];
+    const body = /^@@ .*@@.*\n(?: .*\n)*[+-]|^Binary files .* differ$|^GIT binary patch\n(?:literal|delta) /m.test(block);
+    const metadata = destination ? 'rename or copy'
+      : /^(?:new file mode|deleted file mode|new mode) .+$/m.exec(block)?.[0];
+    if (!blocks.has(path)) blocks.set(path, []);
+    blocks.get(path).push({ before, after, body, metadata });
+  }
+  return blocks;
+}
+
+function pathsShownInDiff(patch, output) {
+  const current = diffBlocksByPath(patch);
+  const shown = diffBlocksByPath(output);
+  const sameBlob = (a, b) => a.startsWith(b) || b.startsWith(a); // abbreviations may differ
+  return (path) => current.get(path)?.every(file => shown.get(path)?.some(candidate => {
+    // Pure renames, mode changes and empty additions/deletions have no hunk.
+    if (file.body ? !candidate.body : !file.metadata || file.metadata !== candidate.metadata) return false;
+    if (!file.after) return !candidate.after;
+    return candidate.after && sameBlob(candidate.after, file.after) &&
+      (!/^0+$/.test(file.after) || sameBlob(candidate.before, file.before));
+  }));
+}
+
 /**
  * Capture a non-mutating Git working-tree observation conforming to
  * `event.schema.json#/$defs/gitObservation`.
+ *
+ * `options.diffReads` is session state owned by the adapter: a Map from path to
+ * the file content last shown to the model in a diff. A successful diff command
+ * passes its output as `options.diffOutput` and adds to the Map. The diff counts
+ * as read while every changed file still has the content recorded there.
  */
 export function captureGitObservation(cwd, options = {}) {
   const timeoutMs = options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
-  const diffReadSha = options.diffReadSha ?? undefined;
+  const { diffReads, diffOutput = null, diffTruncated = false } = options;
   const absCwd = resolve(cwd);
 
   try {
@@ -348,18 +471,24 @@ export function captureGitObservation(cwd, options = {}) {
   try {
     if (!git.head_sha && changedFiles.length) throw new Error('Unborn HEAD');
     const patch = git.head_sha ? runGit(root, [
-      'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--binary', 'HEAD', '--',
+      '-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--binary',
+      '--src-prefix=a/', '--dst-prefix=b/', 'HEAD', '--',
     ], timeoutMs) : '';
     if (patch.includes('\uFFFD')) throw new Error('Non-UTF8 diff');
     const hash = createHash('sha256').update(git.head_sha ?? '').update('\0').update(patch);
     let lines = patch ? patch.split('\n').length - 1 : 0;
     let remaining = MAX_OBSERVATION_BYTES;
     const untracked = new Set(untrackedFiles);
+    const contents = new Map();
     for (const path of [...changedFiles, ...untrackedFiles]) {
       const file = resolve(root, path);
       const stat = lstatSync(file, { throwIfNoEntry: false });
-      if (!stat && !untracked.has(path)) continue; // tracked deletion
+      if (!stat && !untracked.has(path)) { // tracked deletion
+        contents.set(path, 'deleted');
+        continue;
+      }
       if (stat?.isSymbolicLink()) {
+        contents.set(path, 'link:' + readlinkSync(file));
         if (untracked.has(path)) hash.update(JSON.stringify([path, 'link', readlinkSync(file)]));
         continue;
       }
@@ -369,6 +498,7 @@ export function captureGitObservation(cwd, options = {}) {
       remaining -= stat.size;
       const data = readFileSync(file);
       const body = data.toString('utf8');
+      contents.set(path, `${stat.mode}:${createHash('sha256').update(data).digest('hex')}`);
       if (untracked.has(path)) {
         hash.update(JSON.stringify([path, stat.mode, data.length])).update(data);
         lines += body ? body.split(/\r?\n/).length : 0;
@@ -380,8 +510,15 @@ export function captureGitObservation(cwd, options = {}) {
 
     git.diff_lines = lines;
     git.diff_sha256 = 'sha256:' + hash.digest('hex');
-    if (diffReadSha === git.diff_sha256) git.diff_read_sha256 = diffReadSha;
-    if (patch && !untrackedFiles.length && options.diffOutput?.trimEnd() === patch.trimEnd()) {
+    if (diffReads && diffOutput !== null) {
+      // Git never prints untracked files, so reading the diff covers the new files
+      // present at that moment. Repeating a diff the host cut short shows no more of it.
+      const shown = pathsShownInDiff(patch, diffOutput);
+      for (const [path, content] of contents) {
+        if (diffTruncated || untracked.has(path) || shown(path)) diffReads.set(path, content);
+      }
+    }
+    if (diffReads && [...contents].every(([path, content]) => diffReads.get(path) === content)) {
       git.diff_read_sha256 = git.diff_sha256;
     }
     if (problems.length) git.problems = problems;
@@ -402,8 +539,9 @@ function hasIgnoredSegment(relPosix) {
   return relPosix.split('/').some((seg) => seg === '.git' || seg === 'node_modules');
 }
 
-function readSmallFileInsideCheckout(root, targetPath, maxBytes = MAX_SMALL_CONFIG_BYTES) {
-  const res = resolveInsideCheckout(root, targetPath);
+export function readSmallFileInsideCheckout(root, targetPath, maxBytes = MAX_SMALL_CONFIG_BYTES) {
+  // Git and project metadata supply literal paths, including names such as @app.
+  const res = resolveInsideCheckout(root, targetPath, { literal: true });
   if (!res.ok) return null;
   try {
     const stat = lstatSync(res.absPath, { throwIfNoEntry: false });
@@ -419,10 +557,11 @@ function readSmallFileInsideCheckout(root, targetPath, maxBytes = MAX_SMALL_CONF
 }
 
 /**
- * Parse JSON with `//` and `/* ... *\/` comments and trailing commas (for tsconfig.json).
+ * Blank out what tsconfig.json and many other config files accept but JSON does not: a byte
+ * order mark, `//` and `/* ... *\/` comments, and trailing commas. Positions do not move.
  */
-function parseJsonc(raw) {
-  if (typeof raw !== 'string') return null;
+function jsoncToJson(source) {
+  const raw = source.replace(/^\uFEFF/, ' ');
   let out = '';
   let inString = false;
   let escaped = false;
@@ -449,14 +588,18 @@ function parseJsonc(raw) {
       continue;
     }
     if (ch === '/' && next === '/') {
-      i += 2;
-      while (i < raw.length && raw[i] !== '\n') i += 1;
+      while (i < raw.length && raw[i] !== '\n' && raw[i] !== '\r') {
+        out += ' ';
+        i += 1;
+      }
       continue;
     }
     if (ch === '/' && next === '*') {
-      i += 2;
-      while (i < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) i += 1;
-      i = Math.min(raw.length, i + 2);
+      const close = raw.indexOf('*/', i + 2);
+      if (close === -1) throw new SyntaxError(`Unterminated block comment at position ${i}`);
+      const end = close + 2;
+      out += raw.slice(i, end).replace(/[^\n]/g, ' ');
+      i = end;
       continue;
     }
     out += ch;
@@ -483,15 +626,44 @@ function parseJsonc(raw) {
     if (ch === ',') {
       let k = j + 1;
       while (k < out.length && /\s/.test(out[k])) k += 1;
-      if (out[k] === '}' || out[k] === ']') continue;
+      let previous = j - 1;
+      while (previous >= 0 && /\s/.test(out[previous])) previous--;
+      if ((out[k] === '}' || out[k] === ']') && previous >= 0 && !'[{,'.includes(out[previous])) {
+        cleaned += ' ';
+        continue;
+      }
     }
     cleaned += ch;
   }
+  return cleaned;
+}
+
+function parseJsonc(raw) {
+  if (typeof raw !== 'string') return null;
   try {
-    const parsed = JSON.parse(cleaned);
+    const parsed = JSON.parse(jsoncToJson(raw));
     return parsed && typeof parsed === 'object' ? parsed : null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Parse fields for a `.json` file excerpt. Whether a tool accepts comments, trailing commas or a
+ * byte order mark depends on the tool, not the file name. A file that is complete apart from those
+ * gets no result, so it is never reported as truncated.
+ */
+export function checkJson(text) {
+  try {
+    JSON.parse(text);
+    return { parse_ok: true };
+  } catch {
+    try {
+      JSON.parse(jsoncToJson(text));
+      return {};
+    } catch (err) {
+      return { parse_ok: false, parse_error: String(err?.message ?? err).slice(0, 2000) };
+    }
   }
 }
 
@@ -574,28 +746,60 @@ function loadTsconfigChain(root, tsconfigPath, visited = new Set(), depth = 0) {
   };
 }
 
-function readNearestPackageJson(root, startDirAbs) {
+function readNearestPackageJson(root, startDirAbs, timing, installManager = null) {
+  let nearest = null;
   let current = resolveInsideCheckout(root, startDirAbs).absPath ?? root;
   const rootReal = canonicalPath(root);
   while (true) {
+    // pnpm installs across projects listed outside the package manifest.
+    if (installManager === 'pnpm' && existsSync(join(current, 'pnpm-workspace.yaml'))) {
+      timing.exempt = true;
+      return nearest;
+    }
     const pkgPath = join(current, 'package.json');
     const file = readSmallFileInsideCheckout(rootReal, pkgPath);
     if (file) {
       try {
         const parsed = JSON.parse(file.text);
         if (parsed && typeof parsed === 'object') {
-          return { ...file, parsed };
+          nearest ??= { ...file, parsed };
+          if (!installManager) return nearest;
+          // An install from a workspace can also run the root package's hooks.
+          if (parsed.workspaces) {
+            if (timing.workspaceManifests) {
+              // A package can itself declare workspaces and still belong to
+              // another workspace that provides the requested executable.
+              if (parsed !== nearest.parsed) timing.workspaceManifests.push(parsed);
+            } else {
+              timing.exempt = true;
+              return nearest;
+            }
+          }
+        } else if (timing) {
+          timing.exempt = true;
+          return null;
         }
       } catch {
+        if (timing) timing.exempt = true;
         return { ...file, parsed: null };
       }
+    }
+    // An unreadable manifest still shadows its parent. A bounded read can
+    // fail for size, permissions or a link that leaves the checkout.
+    if (timing && !file) {
+      try {
+        if (lstatSync(pkgPath, { throwIfNoEntry: false })) timing.exempt = true;
+      } catch {
+        timing.exempt = true;
+      }
+      if (timing.exempt) return null;
     }
     if (current === rootReal || current === dirname(current)) break;
     const parent = dirname(current);
     if (outside(relative(rootReal, parent))) break;
     current = parent;
   }
-  return null;
+  return nearest;
 }
 
 function findNearestTsconfig(root, startDirAbs) {
@@ -613,7 +817,7 @@ function findNearestTsconfig(root, startDirAbs) {
   return null;
 }
 
-function listWorkspaceFilesBounded(root, timeoutMs = DEFAULT_GIT_TIMEOUT_MS) {
+function listWorkspaceFilesBounded(root, timeoutMs = DEFAULT_GIT_TIMEOUT_MS, { ignoreDirs = null } = {}) {
   let gitCheckout = false;
   try {
     const inside = runGit(root, ['rev-parse', '--is-inside-work-tree'], timeoutMs).trim();
@@ -636,7 +840,7 @@ function listWorkspaceFilesBounded(root, timeoutMs = DEFAULT_GIT_TIMEOUT_MS) {
   const realRoot = existsSync(root) ? realpathSync.native(resolve(root)) : resolve(root);
   const files = [];
   const queue = [{ dir: realRoot, depth: 0 }];
-  while (queue.length > 0 && files.length < MAX_TS_INPUT_FILES * 2) {
+  while (queue.length > 0 && files.length < MAX_INPUT_FILES * 2) {
     const { dir, depth } = queue.shift();
     if (depth > 20) return null;
     let dirents;
@@ -646,8 +850,8 @@ function listWorkspaceFilesBounded(root, timeoutMs = DEFAULT_GIT_TIMEOUT_MS) {
       return null;
     }
     for (const d of dirents) {
-      if (files.length + queue.length >= MAX_TS_INPUT_FILES * 2) return null;
-      if (d.name === '.git' || d.name === 'node_modules') continue;
+      if (files.length + queue.length >= MAX_INPUT_FILES * 2) return null;
+      if (d.name === '.git' || d.name === 'node_modules' || d.name === '_build' || ignoreDirs?.has(d.name)) continue;
       const abs = join(dir, d.name);
       const rel = toPosixRel(realRoot, abs);
       if (d.isDirectory()) {
@@ -692,6 +896,13 @@ function isInsideDirRel(fileRel, dirRel) {
  * unless `force` is true (e.g., a baseline TS digest was already recorded in this session).
  */
 export function computeTsInputDigest(cwd, options = {}) {
+  const listed = typeof cwd === 'string' && cwd && existsSync(cwd)
+    ? listWorkspaceFilesBounded(cwd, options.timeoutMs)
+    : undefined;
+  return digestTsInputs(listed, options.force);
+}
+
+function digestTsInputs(listed, force) {
   const empty = {
     hasTsInputs: false,
     digest: null,
@@ -701,10 +912,7 @@ export function computeTsInputDigest(cwd, options = {}) {
     outDirs: [],
     missing: null,
   };
-  if (typeof cwd !== 'string' || !cwd || !existsSync(cwd)) return empty;
-
-  const timeoutMs = options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
-  const listed = listWorkspaceFilesBounded(cwd, timeoutMs);
+  if (listed === undefined) return empty;
   if (!listed) return { ...empty, missing: 'ts_input_digest_incomplete' };
   const root = canonicalPath(listed.root);
 
@@ -726,8 +934,8 @@ export function computeTsInputDigest(cwd, options = {}) {
   }
 
   const hasTsInputs = tsconfigSet.size > 0 || tsSourceSet.size > 0;
-  if (!hasTsInputs && !options.force) return empty;
-  if (tsconfigSet.size + packageJsonSet.size > MAX_TS_INPUT_FILES) {
+  if (!hasTsInputs && !force) return empty;
+  if (tsconfigSet.size + packageJsonSet.size > MAX_INPUT_FILES) {
     return { ...empty, hasTsInputs, missing: 'ts_input_digest_too_many_files' };
   }
 
@@ -757,9 +965,45 @@ export function computeTsInputDigest(cwd, options = {}) {
     candidateFiles.add(rel);
   }
 
+  const inputs = hashInputFiles(root, candidateFiles, 'ts');
+  if (inputs.missing) return { ...empty, hasTsInputs: true, missing: inputs.missing };
+  return {
+    hasTsInputs: true,
+    ...inputs,
+    tsconfigFiles: existingTsconfigs.sort(),
+    packageJsonFiles: [...packageJsonSet].filter((r) => existsSync(join(root, r))).sort(),
+    outDirs,
+    missing: null,
+  };
+}
+
+export function computeElixirInputDigest(cwd, options = {}) {
+  const listed = typeof cwd === 'string' && cwd && existsSync(cwd)
+    ? listWorkspaceFilesBounded(cwd, options.timeoutMs, { ignoreDirs: new Set(['deps']) })
+    : undefined;
+  return digestElixirInputs(listed);
+}
+
+function digestElixirInputs(listed) {
+  if (listed === undefined) return { digest: null, files: [], missing: null };
+  if (!listed) return { missing: 'elixir_input_digest_incomplete' };
+  const inputs = [];
+  for (const relRaw of listed.files) {
+    const rel = relRaw.replace(/\\/g, '/');
+    if (!rel || hasIgnoredSegment(rel) || /(?:^|\/)(?:_build|deps)\//.test(rel)) continue;
+    if (matchesAnyGlob(rel, ELIXIR_INPUT_GLOBS)) inputs.push(rel);
+  }
+  return hashInputFiles(canonicalPath(listed.root), inputs, 'elixir');
+}
+
+export function isMixCheck(command, cwd) {
+  return mixCheckCommand(command, cwd) !== null;
+}
+
+function hashInputFiles(root, candidateFiles, stack) {
   const sorted = [...candidateFiles].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  if (sorted.length > MAX_TS_INPUT_FILES) {
-    return { ...empty, hasTsInputs: true, missing: 'ts_input_digest_too_many_files' };
+  if (sorted.length > MAX_INPUT_FILES) {
+    return { missing: `${stack}_input_digest_too_many_files` };
   }
 
   const hash = createHash('sha256');
@@ -768,12 +1012,12 @@ export function computeTsInputDigest(cwd, options = {}) {
 
   for (const rel of sorted) {
     const inside = resolveInsideCheckout(root, join(root, rel));
-    if (!inside.ok) return { ...empty, hasTsInputs, missing: 'ts_input_digest_unreadable' };
+    if (!inside.ok) return { missing: `${stack}_input_digest_unreadable` };
     let stat;
     try {
       stat = lstatSync(inside.absPath, { throwIfNoEntry: false });
     } catch {
-      return { ...empty, hasTsInputs: true, missing: 'ts_input_digest_unreadable' };
+      return { missing: `${stack}_input_digest_unreadable` };
     }
     if (!stat) {
       // File was deleted from working tree: omitting it from hash changes the digest
@@ -785,13 +1029,13 @@ export function computeTsInputDigest(cwd, options = {}) {
         hash.update(JSON.stringify([rel, 'link', readlinkSync(inside.absPath)])).update('\0');
         existingFiles.push(rel);
       } catch {
-        return { ...empty, hasTsInputs: true, missing: 'ts_input_digest_unreadable' };
+        return { missing: `${stack}_input_digest_unreadable` };
       }
       continue;
     }
     if (!stat.isFile()) continue;
     if (stat.size > remaining) {
-      return { ...empty, hasTsInputs: true, missing: 'ts_input_digest_incomplete' };
+      return { missing: `${stack}_input_digest_too_large` };
     }
     remaining -= stat.size;
     try {
@@ -799,294 +1043,261 @@ export function computeTsInputDigest(cwd, options = {}) {
       hash.update(JSON.stringify([rel, data.length])).update('\0').update(data).update('\0');
       existingFiles.push(rel);
     } catch {
-      return { ...empty, hasTsInputs: true, missing: 'ts_input_digest_unreadable' };
+      return { missing: `${stack}_input_digest_unreadable` };
     }
   }
 
-  return {
-    hasTsInputs: true,
-    digest: `sha256:${hash.digest('hex')}`,
-    files: existingFiles,
-    tsconfigFiles: existingTsconfigs.sort(),
-    packageJsonFiles: [...packageJsonSet].filter((r) => existsSync(join(root, r))).sort(),
-    outDirs,
-    missing: null,
-  };
+  return { digest: `sha256:${hash.digest('hex')}`, files: existingFiles };
 }
 
-// ---------------- Safe Shell Chain Parser & Command Classification ----------------
-
-/**
- * Parse a shell command into `&&`-chained segments while preserving strict exit-status semantics.
- * Rejects `;`, `||`, background `&`, subshells, command substitution, file redirections (except
- * `2>&1`/`1>&2`), and unguarded pipes `|` (pipes are allowed only after an explicit `set -o pipefail`).
- */
-function parseSafeShellChain(rawCommand) {
-  if (typeof rawCommand !== 'string') return null;
-  const trimmed = rawCommand.trim();
-  if (!trimmed || trimmed.length > 4096 || /[\r\n]/.test(trimmed)) return null;
-
-  const rawSegments = [];
-  let buf = '';
-  let quote = null;
-  let escaped = false;
-
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const ch = trimmed[i];
-    const next = trimmed[i + 1];
-
-    if (escaped) {
-      buf += ch;
-      escaped = false;
-      continue;
-    }
-    if (quote === "'") {
-      if (ch === "'") quote = null;
-      buf += ch;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === '\\') {
-        buf += ch;
-        escaped = true;
-        continue;
-      }
-      if (ch === '`' || (ch === '$' && next === '(')) return null;
-      if (ch === '"') quote = null;
-      buf += ch;
-      continue;
-    }
-
-    if (ch === '\\') {
-      buf += ch;
-      escaped = true;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      buf += ch;
-      continue;
-    }
-    if (ch === '#' || ch === ';' || ch === '`' || ch === '(' || ch === ')') return null;
-    if (ch === '$' && next === '(') return null;
-    if (ch === '|' && next === '|') return null; // `||` masks failures
-    if (ch === '&' && next === '&') {
-      rawSegments.push(buf.trim());
-      buf = '';
-      i += 1;
-      continue;
-    }
-    if (ch === '&') {
-      // Allow `2>&1` or `1>&2` fd redirection only.
-      const prev = trimmed[i - 1];
-      if (prev === '>' && (next === '1' || next === '2')) {
-        buf += ch;
-        continue;
-      }
-      return null;
-    }
-    buf += ch;
-  }
-
-  if (quote !== null || escaped) return null;
-  rawSegments.push(buf.trim());
-  if (rawSegments.some((s) => !s)) return null;
-
-  let hasPipefail = false;
-  const parsed = [];
-
-  for (const seg of rawSegments) {
-    // Check for single pipe `|` outside quotes.
-    const pipeParts = splitOutsideQuotes(seg, '|');
-    if (!pipeParts) return null;
-    if (pipeParts.length > 1 && !hasPipefail) {
-      // Without pipefail, a pipeline's exit status is masked by the rightmost command.
-      return null;
-    }
-
-    const headRaw = pipeParts[0].trim();
-    const tokens = tokenizeShellSegment(headRaw);
-    if (!tokens || tokens.length === 0) return null;
-
-    const head = tokens.find(t => !RE_ENV_ASSIGN.test(t));
-    if (['exit', 'exec', 'return', 'source', '.', 'eval', 'alias', 'trap'].includes(head)) return null;
-    if (head === 'set') {
-      if (tokens.length !== 3 || !/^-[eu]*o$/.test(tokens[1]) || tokens[2] !== 'pipefail' || pipeParts.length !== 1) return null;
-      hasPipefail = true;
-    }
-
-    parsed.push({
-      raw: headRaw,
-      fullSegment: seg,
-      tokens,
-      piped: pipeParts.length > 1,
-    });
-  }
-
-  return { segments: parsed, hasPipefail };
-}
-
-function splitOutsideQuotes(str, delimiter) {
-  const parts = [];
-  let buf = '';
-  let quote = null;
-  let escaped = false;
-  for (let i = 0; i < str.length; i += 1) {
-    const ch = str[i];
-    if (escaped) {
-      buf += ch;
-      escaped = false;
-      continue;
-    }
-    if (quote === "'") {
-      if (ch === "'") quote = null;
-      buf += ch;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === '\\') escaped = true;
-      else if (ch === '"') quote = null;
-      buf += ch;
-      continue;
-    }
-    if (ch === '\\') {
-      escaped = true;
-      buf += ch;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      buf += ch;
-      continue;
-    }
-    if (ch === delimiter) {
-      parts.push(buf);
-      buf = '';
-      continue;
-    }
-    buf += ch;
-  }
-  if (quote !== null || escaped) return null;
-  parts.push(buf);
-  return parts;
-}
-
-function tokenizeShellSegment(seg) {
-  const tokens = [];
-  let cur = '';
-  let inToken = false;
-  let quote = null;
-  let escaped = false;
-
-  for (let i = 0; i < seg.length; i += 1) {
-    const ch = seg[i];
-    if (escaped) {
-      cur += ch;
-      inToken = true;
-      escaped = false;
-      continue;
-    }
-    if (quote === "'") {
-      if (ch === "'") quote = null;
-      else cur += ch;
-      inToken = true;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === '\\') escaped = true;
-      else if (ch === '"') quote = null;
-      else cur += ch;
-      inToken = true;
-      continue;
-    }
-    if (ch === '\\') {
-      escaped = true;
-      inToken = true;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      inToken = true;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      if (inToken) {
-        tokens.push(cur);
-        cur = '';
-        inToken = false;
-      }
-      continue;
-    }
-    cur += ch;
-    inToken = true;
-  }
-
-  if (quote !== null || escaped) return null;
-  if (inToken) tokens.push(cur);
-
-  // Strip safe fd redirections (`2>&1`, `1>&2`) and reject any file redirections (`>`, `<`).
-  const cleaned = [];
-  for (const tok of tokens) {
-    if (tok === '2>&1' || tok === '1>&2') continue;
-    if (/[<>]/.test(tok)) return null;
-    cleaned.push(tok);
-  }
-  return cleaned;
-}
+// ---------------- Command Classification ----------------
 
 function parseTscInvocation(args, segCwd, rawText) {
-  if (args.some((a) => RE_TS_NON_CHECK_FLAG.test(a))) {
-    return { kind: 'non_check_ts', raw: rawText };
-  }
-  const projectArgs = [];
   let buildMode = false;
+  let variableOption = false;
+  const projectArgs = [];
   const explicitFiles = [];
   for (let i = 0; i < args.length; i += 1) {
     const tok = args[i];
-    if (tok === '-p' || tok === '--project') {
-      if (args[i + 1]) projectArgs.push(args[++i]);
+    // --project is a scalar. Only positional build targets accumulate.
+    if (/^--?p(?:roject)?$/i.test(tok)) {
+      if (args[i + 1]) projectArgs[0] = args[++i];
       continue;
     }
     if (tok.startsWith('--project=')) {
-      projectArgs.push(tok.slice('--project='.length));
+      projectArgs[0] = tok.slice('--project='.length);
       continue;
     }
-    if (tok === '-b' || tok === '--build') {
-      buildMode = true;
-      while (i + 1 < args.length && !args[i + 1].startsWith('-')) {
-        projectArgs.push(args[++i]);
+    if (RE_TS_VALUE_FLAG.test(tok)) {
+      // A list ends before a following option, even when it has no entries.
+      const list = /^--?(?:types|typeRoots|lib|moduleSuffixes|customConditions|excludeDirectories|excludeFiles)$/i.test(tok);
+      if (!list || !args[i + 1]?.trimStart().startsWith('-')) {
+        i += 1;
+        if (args[i]?.includes('$')) variableOption = true;
       }
       continue;
     }
-    if (!tok.startsWith('-') && RE_TS_SOURCE_FILE.test(tok)) {
-      explicitFiles.push(tok);
+    // Unconsumed @arguments are response files. Their options are unknown.
+    if (tok.startsWith('@') || RE_TS_NON_CHECK_FLAG.test(tok) || (buildMode && /^--?d$/i.test(tok))) {
+      return { kind: 'non_check_ts', raw: rawText };
     }
+    if (RE_TS_BUILD_FLAG.test(tok)) {
+      buildMode = true;
+      continue;
+    }
+    // Boolean options can take an explicit value before any positional inputs.
+    // TypeScript can resolve a positional input even without an extension.
+    if (tok.startsWith('-')) {
+      if (/^(?:true|false|null)$/.test(args[i + 1])) i += 1;
+      continue;
+    }
+    if (buildMode) projectArgs.push(tok);
+    else explicitFiles.push(tok);
   }
   return {
     kind: 'ts_typecheck',
     segCwd,
     projectArgs,
     buildMode,
+    variableOption,
     explicitFiles,
     raw: rawText,
   };
 }
 
-function classifyDirectCommandTokens(tokens, segCwd, repoRoot, rawText, depth = 0) {
+// Script bodies such as `c8 node --test` or `cross-env CI=1 jest`.
+function isWrappedTestRunner(segments) {
+  return segments?.length === 1 && filtersKeepEnd(segments[0].filters) &&
+    segments[0].tokens.some((t) => t === '--test' || DIRECT_TEST_RUNNERS.has(basename(t)));
+}
+
+// `cmd` is also a common folder name, so it needs an option such as `/c`.
+function isWindowsShell(words, index) {
+  const name = basename(withoutToolExtension(words[index])).toLowerCase();
+  return name === 'pwsh' || name === 'powershell' || (name === 'cmd' && Boolean(words[index + 1]?.startsWith('/')));
+}
+
+// npm ends option parsing at two or more dashes, even after a missing value.
+const RE_NPM_SEPARATOR = /^-{2,}$/;
+
+// npm exec tries the package's own executables before node_modules/.bin.
+function declaresBin(pkg, name) {
+  if (!pkg?.bin) return false;
+  const names = typeof pkg.bin === 'string' ? [pkg.name] :
+    Array.isArray(pkg.bin) ? pkg.bin : Object.keys(pkg.bin);
+  return names.some(key => typeof key === 'string' &&
+    posix.basename(posix.normalize(key.replace(/[\\:]/g, '/'))) === name);
+}
+
+function classifyDirectCommandTokens(tokens, segCwd, repoRoot, rawText, depth = 0, timing, syntax) {
   let idx = 0;
   while (idx < tokens.length && RE_ENV_ASSIGN.test(tokens[idx])) idx += 1;
-  const rest = tokens.slice(idx);
-  if (rest.length === 0) return { kind: 'other', raw: rawText };
+  // The singular setting names a workspace, even if its name is "false".
+  const workspaceIndex = tokens.findIndex(token => {
+    const match = /^npm_config_workspace(s?)=(.+)$/i.exec(token);
+    return match && (!match[1] || match[2] !== 'false');
+  });
+  const workspaceSelected = workspaceIndex >= 0 && workspaceIndex < idx;
+  if (timing && workspaceIndex >= 0) timing.workspaceSelected = true;
+  // Inspect commands inside shell guards without using the guard's exit
+  // status as proof that the command ran.
+  if (timing && SHELL_PREFIXES.has(tokens[idx])) {
+    while (SHELL_PREFIXES.has(tokens[idx])) idx += 1;
+    const inner = unwrapCommand(tokens.slice(idx));
+    timing.exempt ||= inner.timeLimited;
+    return classifyDirectCommandTokens(inner.tokens, segCwd, repoRoot, rawText, depth, timing);
+  }
+  const invocation = tokens.slice(idx);
+  if (!invocation.length) return { kind: 'other', raw: rawText };
+  let rest = invocation;
+  let omittedScriptArgs = 0;
+  let firstExpansion = syntax?.expansionTail ? invocation.length - syntax.expansionTail : Infinity;
+  let firstWordExpansion = syntax?.wordExpansionTail ? invocation.length - syntax.wordExpansionTail : Infinity;
 
   const head = rest[0];
   const headBase = basename(head).toLowerCase();
-  if (['npm', 'pnpm', 'yarn', 'npx', 'bun', 'bunx'].includes(headBase) &&
-      rest.some(arg => /^(?:--if-present|--dry-run|--help|-h|--version|--workspaces?|-w|--filter)(?:=|$)/.test(arg))) {
-    return { kind: 'other', raw: rawText };
+  if (timing && headBase === 'corepack') {
+    const manager = /^(npm|pnpm|yarn)(?:@.+)?$/.exec(rest[1])?.[1];
+    if (manager) {
+      return classifyDirectCommandTokens([manager, ...rest.slice(2)], segCwd, repoRoot, rawText, depth, timing);
+    }
+  }
+  if (timing && PACKAGE_RUNNERS.has(headBase)) {
+    // Strip optional flags before deciding whether the separator precedes
+    // a script name or introduces arguments for an already selected script.
+    const separator = rest.indexOf('--');
+    const keep = arg => !['--if-present', '--silent', '-s'].includes(arg);
+    const args = (separator < 0 ? rest : rest.slice(0, separator)).filter(keep);
+    // Keep the expansion index aligned when timing strips flags and the
+    // separator. Forwarded words cannot change an earlier directory.
+    const adjustedIndex = index => index > 0 && Number.isFinite(index)
+      ? invocation.slice(0, index).filter((arg, i) => separator >= 0 && i >= separator ? i > separator : keep(arg)).length
+      : index;
+    firstExpansion = adjustedIndex(firstExpansion);
+    firstWordExpansion = adjustedIndex(firstWordExpansion);
+    rest = args;
+    if (separator >= 0) {
+      const run = args.findIndex(arg => ['run', 'run-script', 'rum', 'urn'].includes(arg));
+      const namedScript = run >= 0 ? run + 1 < args.length :
+        args.some(arg => ['test', 't', 'tst', 'start', 'stop', 'restart'].includes(arg));
+      if (namedScript) omittedScriptArgs = invocation.length - separator - 1;
+      else rest = args.concat(tokens.slice(idx + separator + 1));
+    }
+  }
+  // Keep wrapper inspection separate from exit-code evidence. A timeout
+  // left after unwrapping can have a duration supplied by the shell.
+  if (timing && (/^g?timeout$/.test(headBase) || RE_MIGRATION.test(headBase))) timing.exempt = true;
+  // Commands for `cmd` and PowerShell are not read. They may hide a migration or a background process.
+  if (timing && isWindowsShell(invocation, 0)) timing.exempt = true;
+  if (timing && headBase === 'env') {
+    let i = 1;
+    while (i < rest.length) {
+      const opt = rest[i];
+      if (opt === '-u' || opt === '--unset') i += 2;
+      else if (/^(?:-i|--ignore-environment|--unset=.+|-u.+)$/.test(opt)) i += 1;
+      else if (opt === '--') { i += 1; break; }
+      else break;
+    }
+    if (i > 1 && rest[i] && !rest[i].startsWith('-')) {
+      const { tokens: inner, timeLimited } = unwrapCommand(rest.slice(i));
+      timing.exempt ||= timeLimited;
+      return classifyDirectCommandTokens(inner, segCwd, repoRoot, rawText, depth, timing);
+    }
+  }
+  // A launcher can forward a deadline or run another package's scripts.
+  // Look at its arguments even when the outer command parsed successfully.
+  if (timing) {
+    const launcher = COMMAND_WRAPPERS.has(headBase);
+    // Arguments after -- can be executable even when they are not runner options.
+    for (let i = 1; i < invocation.length && !timing.exempt; i += 1) {
+      // A test name such as "timeout" is data, even after a package separator.
+      if (TEST_SELECTORS.has(invocation[i - 1]) &&
+          (PACKAGE_RUNNERS.has(headBase) || DIRECT_TEST_RUNNERS.has(headBase) || headBase === 'node')) continue;
+      const token = withoutToolExtension(invocation[i]);
+      const bin = basename(token).toLowerCase();
+      if (/^g?timeout$/.test(bin) && invocation[i + 1]) {
+        // A positive duration is recognizable even behind a custom launcher.
+        // Only use the normalized timeout name for timing. Windows timeout.exe
+        // can be a delay utility, so its exit code proves no nested check ran.
+        const nested = unwrapCommand([token, ...invocation.slice(i + 1)]);
+        timing.exempt = nested.timeLimited || (launcher && nested.tokens[0] === token);
+      }
+      if ((launcher || depth > 0) && (PACKAGE_RUNNERS.has(bin) || /^(?:ba|da|z|k)?sh$/.test(bin) || isWindowsShell(invocation, i))) {
+        timing.exempt = true;
+      }
+    }
+    if (headBase === 'cross-env-shell') {
+      const program = rest.slice(1).join(' ');
+      if (depth >= MAX_SCRIPT_RESOLVE_DEPTH || !program) timing.exempt = true;
+      else analyzeVerificationCommand(program, { cwd: segCwd, repoRoot, depth: depth + 1, timing });
+    }
+    const shell = /^(?:ba|da|z|k)?sh$/.test(headBase);
+    const npmExec = headBase === 'npx' || (headBase === 'npm' && (rest.includes('exec') || rest.includes('x')));
+    if (shell || npmExec) {
+      const option = rest.findIndex(arg => shell
+        ? /^-[a-zA-Z]*c[a-zA-Z]*$/.test(arg)
+        : /^(?:-c|--call)(?:=|$)/.test(arg));
+      if (option > 0) {
+        const flag = rest[option];
+        const body = flag.includes('=') ? flag.slice(flag.indexOf('=') + 1) : rest[option + 1];
+        if (depth >= MAX_SCRIPT_RESOLVE_DEPTH || !body) timing.exempt = true;
+        else analyzeVerificationCommand(body, { cwd: segCwd, repoRoot, depth: depth + 1, timing });
+      }
+    }
+  }
+  if (PACKAGE_RUNNERS.has(headBase)) {
+    if (timing) {
+      timing.packageCommand = true;
+      // These selectors can run a different package's scripts or several at once.
+      if ((headBase === 'yarn' && rest.some(arg => /^workspaces?$/.test(arg))) ||
+          (headBase === 'pnpm' && rest.some(arg =>
+            /^(?:--recursive|-r|--dir|--workspace-root|-W|-F|recursive|r)(?:=|$)/.test(arg)))) {
+        timing.exempt = true;
+      }
+    }
+    const separator = rest.indexOf('--');
+    // npx passes options after the executable to that program.
+    const optionEnd = separator < 0 ? rest.length : separator;
+    const npmArgs = headBase === 'npx' ? Math.min(optionEnd, npxCommandIndex(rest)) : optionEnd;
+    // Usage mode can exit without a check. An explicit script shell can
+    // replace the command entirely, including when selected by env.exe.
+    // npm accepts unique abbreviations of usage starting at -usa.
+    const uncertainNpm = (headBase === 'npm' || headBase === 'npx') && (
+      tokens.slice(0, idx).some(arg => /^npm_config_script[-_]shell=.+/i.test(arg) ||
+        (/^npm_config_usage=.+/i.test(arg) && arg.slice(arg.indexOf('=') + 1) !== 'false')) ||
+      rest.slice(1, npmArgs).some(arg => /^-+(?:usa(?:ge?)?|versions|[vhH?]|help|script-shell|shell)(?:=|$)/.test(arg))
+    );
+    // npm splits attached values before parsing options. A value such as
+    // --usage or -- can change whether the compiler runs or which flags it gets.
+    const attachedOption = headBase === 'npm' && rest.slice(1, npmArgs).some(arg => /^-[^=]+=-/.test(arg));
+    if (uncertainNpm || attachedOption || rest.some(arg => /^(?:--if-present|--dry-run|--help|-h|--version)(?:=|$)/.test(arg))) {
+      if (timing) timing.exempt = true;
+      return { kind: 'other', raw: rawText };
+    }
+    // Another package's script cannot be inspected here, so it proves only its exit code.
+    const selectsWorkspace = rest.some((arg, i) => {
+      if (headBase === 'npm' && /^(?:--workspaces|-ws)(?:=|$)/.test(arg)) {
+        return npmOptionWidth(arg, rest[i + 1]) === 0;
+      }
+      return /^(?:--workspaces?|-ws?|--filter)(?:=|$)/.test(arg);
+    });
+    if (workspaceSelected || selectsWorkspace) {
+      if (timing) timing.exempt = true;
+      const scriptName = rest[1] === 'run' ? rest[2] : rest[1];
+      return KNOWN_VERIFY_SCRIPTS.has(scriptName)
+        ? { kind: 'test_run', raw: rawText, scriptName, summaryIsFinal: false }
+        : { kind: 'other', raw: rawText };
+    }
   }
 
+  // The directory stack is private to the shell. Subsequent package paths
+  // cannot be resolved from the checkout alone.
+  if (headBase === 'pushd' || headBase === 'popd') return { kind: 'escaped', raw: rawText };
   if (head === 'cd') {
-    if (rest.length !== 2 || /^[-~$]/.test(rest[1])) return { kind: 'escaped', raw: rawText };
+    if (rest.length !== 2 || rest[1].startsWith('-') ||
+        (timing && !syntax && RE_DYNAMIC_TARGET.test(rest[1]))) {
+      return { kind: 'escaped', raw: rawText };
+    }
     return { kind: 'cd', targetDir: rest[1] ?? null, raw: rawText };
   }
   if (head === 'set') {
@@ -1106,11 +1317,7 @@ function classifyDirectCommandTokens(tokens, segCwd, repoRoot, rawText, depth = 
 
   // `npx` / `bunx`
   if (headBase === 'npx' || headBase === 'bunx') {
-    let j = 1;
-    while (j < rest.length && rest[j].startsWith('-')) {
-      if (rest[j] === '-p' || rest[j] === '--package') j += 2;
-      else j += 1;
-    }
+    const j = npxCommandIndex(rest);
     const sub = rest[j];
     if (!sub) return { kind: 'other', raw: rawText };
     const subBase = basename(sub).toLowerCase();
@@ -1130,100 +1337,251 @@ function classifyDirectCommandTokens(tokens, segCwd, repoRoot, rawText, depth = 
   if (headBase === 'npm' || headBase === 'pnpm' || headBase === 'yarn' || headBase === 'bun') {
     let subIdx = 1;
     let effectiveSegCwd = segCwd;
+    let trustLocalScript = true;
     // Skip flags like `--silent`, `--prefix`, `-s`; validate directory overrides stay inside checkout.
     while (subIdx < rest.length && rest[subIdx].startsWith('-')) {
       const flag = rest[subIdx];
+      // pnpm flags can select other packages. Keep the exit status of a known
+      // suite even when the local manifest cannot identify the compiler.
+      if (headBase === 'pnpm' && flag !== '-C') {
+        const literalWords = syntax ? firstWordExpansion - subIdx : 0;
+        const width = pnpmLocalOptionWidth(flag, rest[subIdx + 1], literalWords);
+        if (!width) {
+          trustLocalScript = false;
+          if (timing) timing.exempt = true;
+        }
+        subIdx += width || (['--dir', '-F', '--filter-prod', '--workspace-concurrency'].includes(flag) ? 2 : 1);
+        continue;
+      }
       let dirArg = null;
-      if (flag === '--prefix' || flag === '-C' || flag === '--cwd') {
+      const prefix = headBase === 'npm' && npmPrefixOption(flag, rest[subIdx + 1]);
+      if (prefix) {
+        if (!prefix.directory) {
+          if (timing) timing.exempt = true;
+          return { kind: 'other', raw: rawText };
+        }
+        dirArg = prefix.directory;
+        subIdx += prefix.width;
+      } else if (flag === '--prefix' || flag === '-C' || (headBase !== 'npm' && flag === '--cwd')) {
         dirArg = rest[subIdx + 1] ?? null;
         subIdx += 2;
       } else if (flag.startsWith('--prefix=')) {
         dirArg = flag.slice('--prefix='.length);
         subIdx += 1;
-      } else if (flag.startsWith('--cwd=')) {
+      } else if (headBase !== 'npm' && flag.startsWith('--cwd=')) {
         dirArg = flag.slice('--cwd='.length);
         subIdx += 1;
+      } else if (headBase === 'npm') {
+        // An early -- also ends npm parsing for options after the subcommand.
+        // Do not infer a script or project from that unsupported argument order.
+        const width = npmOptionWidth(flag, rest[subIdx + 1]);
+        if (!width || (width === 2 && RE_NPM_SEPARATOR.test(rest[subIdx + 1]))) {
+          if (timing) timing.exempt = true;
+          return { kind: 'other', raw: rawText };
+        }
+        subIdx += width;
+      } else if (timing && ['--loglevel', '--userconfig', '--registry', '--cache', '--config', '--store-dir'].includes(flag)) {
+        subIdx += 2;
       } else {
+        // Unknown options can consume the next word. Do not guess which
+        // package script runs if that would look like a subcommand.
+        if (timing && !flag.includes('=') && !/^(?:--|--verbose|-v|--offline|--ignore-scripts)$/.test(flag) &&
+            !(headBase === 'bun' && /^(?:-e|--eval|-p|--print|-)$/.test(flag))) timing.exempt = true;
         subIdx += 1;
       }
+      // npm can interpolate ${VAR} and expand ~/ even after shell quoting.
+      // Other special characters can name a literal directory.
+      if (dirArg !== null && (!dirArg || /\$\{|^~(?:[\\/]|$)/.test(dirArg) ||
+          (RE_DYNAMIC_TARGET.test(dirArg) && (!syntax || firstExpansion < subIdx)))) {
+        if (timing) timing.exempt = true;
+        return { kind: 'escaped', raw: rawText };
+      }
       if (dirArg && repoRoot && effectiveSegCwd) {
-        const nextDir = resolveInsideCheckout(repoRoot, resolve(effectiveSegCwd, dirArg));
+        // npm's last --prefix is relative to the original working directory.
+        const nextDir = resolveInsideCheckout(repoRoot, resolve(headBase === 'npm' ? segCwd : effectiveSegCwd, dirArg));
         if (!nextDir.ok) return { kind: 'escaped', raw: rawText };
         effectiveSegCwd = nextDir.absPath;
       }
     }
-    const sub = rest[subIdx];
+    let sub = rest[subIdx] ?? (timing && headBase === 'yarn' ? 'install' : null);
+    if (timing && headBase === 'npm' && sub) sub = npmTimingCommand(sub);
     if (!sub) return { kind: 'other', raw: rawText };
 
-    // `pnpm exec tsc ...` / `yarn exec tsc ...` / `yarn tsc ...`
-    if ((headBase === 'pnpm' || headBase === 'yarn') && sub === 'exec' && rest[subIdx + 1]) {
-      const bin = basename(rest[subIdx + 1]).toLowerCase();
+    // `npm exec -- tsc ...` / `pnpm exec tsc ...` / `yarn exec tsc ...`
+    if (trustLocalScript && headBase !== 'bun' && (sub === 'exec' || (headBase === 'npm' && sub === 'x'))) {
+      let execArgs = rest.slice(subIdx + 1);
+      let execCwd = effectiveSegCwd;
+      let skipImplicitWorkspace = false;
+      if (headBase === 'npm') {
+        // Parse the original argv, including the subcommand. A prefix directory
+        // may itself be named exec, and timing normalization removes `--`.
+        const parsed = parseNpmArgs(invocation.slice(1), { includeSubcommand: true });
+        execArgs = parsed?.forwarded[0] === sub ? parsed.forwarded.slice(1) : [];
+        skipImplicitWorkspace = parsed?.skipImplicitWorkspace;
+        execCwd = segCwd;
+      }
+      // npm can replace a package spec such as @scope/tsc with its manifest's binary.
+      const bin = headBase === 'npm' ? execArgs[0] : basename(execArgs[0] ?? '').toLowerCase();
       if (TS_COMPILER_BINS.has(bin)) {
-        return parseTscInvocation(rest.slice(subIdx + 2), effectiveSegCwd, rawText);
+        if (headBase === 'npm' && repoRoot && segCwd) {
+          // npm exec normally uses the caller's directory, but an implicit workspace
+          // can move it to the package root. A nested tsconfig would then be wrong.
+          for (const dir of new Set([segCwd, effectiveSegCwd])) {
+            const scan = { workspaceManifests: [] };
+            const pkg = readNearestPackageJson(repoRoot, dir, scan, 'npm');
+            if (scan.exempt || (!skipImplicitWorkspace && scan.workspaceManifests.length &&
+                (!pkg?.parsed || dirname(pkg.absPath) !== dir))) {
+              return { kind: 'other', raw: rawText };
+            }
+            if (dir === effectiveSegCwd &&
+                (declaresBin(pkg?.parsed, bin) || scan.workspaceManifests.some(manifest => declaresBin(manifest, bin)))) {
+              return { kind: 'other', raw: rawText };
+            }
+          }
+        }
+        return parseTscInvocation(execArgs.slice(1), execCwd, rawText);
       }
       if (NON_CHECK_TS_BINS.has(bin)) return { kind: 'non_check_ts', raw: rawText };
     }
-    if (headBase === 'yarn' && TS_COMPILER_BINS.has(sub.toLowerCase())) {
-      return parseTscInvocation(rest.slice(subIdx + 1), effectiveSegCwd, rawText);
-    }
+    // Yarn and pnpm run a same-named script before falling back to the compiler binary.
+    const compilerShortcut = (headBase === 'yarn' || headBase === 'pnpm') && TS_COMPILER_BINS.has(sub.toLowerCase());
 
     let scriptName = null;
     let extraArgs = [];
     if (sub === 'run' || sub === 'run-script') {
+      while (/^(?:-s|--silent)$/.test(rest[subIdx + 1])) subIdx += 1;
       scriptName = rest[subIdx + 1] ?? null;
       extraArgs = rest.slice(subIdx + 2);
     } else if (sub === 'test' || sub === 't') {
       scriptName = 'test';
       extraArgs = rest.slice(subIdx + 1);
-    } else if ((headBase === 'pnpm' || headBase === 'yarn') && !PKG_MANAGER_BUILTINS.has(sub)) {
+    } else if ((headBase === 'pnpm' || headBase === 'yarn' || (timing && headBase === 'bun' &&
+        !rest.slice(1, subIdx).some(arg => ['-e', '--eval', '-p', '--print'].includes(arg)))) &&
+        !PKG_MANAGER_BUILTINS.has(sub)) {
       scriptName = sub;
       extraArgs = rest.slice(subIdx + 1);
     }
 
-    if (!scriptName) return { kind: 'other', raw: rawText };
+    // A single package's summary cannot describe the entire suite.
+    if (!trustLocalScript) {
+      return isVerificationScriptName(scriptName)
+        ? { kind: 'test_run', raw: rawText, scriptName, summaryIsFinal: false }
+        : { kind: 'other', raw: rawText };
+    }
+
+    // npm supplies these scripts itself. Their hooks can still run when the
+    // main script is absent from the manifest.
+    const implicitScript = headBase === 'npm' && ['start', 'restart', 'env'].includes(scriptName);
+    const hooks = timing && (implicitScript || !scriptName) && LIFECYCLE_HOOKS.get(scriptName ?? sub);
+    if (!scriptName && !hooks) return { kind: 'other', raw: rawText };
+    if (hooks) extraArgs = rest.slice(subIdx + 1);
+    // npm pack and publish run hooks in the positional package directory.
+    // Multiple or indirect targets cannot be checked against a single manifest.
+    if (hooks && (sub === 'pack' || sub === 'publish')) {
+      const targets = extraArgs.filter(arg => !arg.startsWith('-'));
+      if (targets.length) {
+        const [target] = targets;
+        if (targets.length > 1 || !repoRoot || !effectiveSegCwd || RE_DYNAMIC_TARGET.test(target) ||
+            !/^(?:\.{1,2}(?:[/\\]|$)|[/\\]|[A-Za-z]:[/\\])/.test(target)) {
+          timing.exempt = true;
+          return { kind: 'other', raw: rawText };
+        }
+        const dir = resolveInsideCheckout(repoRoot, resolve(effectiveSegCwd, target));
+        if (!dir.ok) return { kind: 'escaped', raw: rawText };
+        effectiveSegCwd = dir.absPath;
+      }
+    }
     if (extraArgs.some(arg => /^(?:--prefix|--cwd|-C)(?:=|$)/.test(arg))) return { kind: 'escaped', raw: rawText };
-    const cleanExtra = extraArgs.filter((a) => a !== '--');
-    const extraHasNonCheckFlag = cleanExtra.some((a) => RE_TS_NON_CHECK_FLAG.test(a));
+    // A flag or shell expansion in the script position makes the target ambiguous.
+    if (timing && scriptName && (scriptName.startsWith('-') || RE_DYNAMIC_TARGET.test(scriptName))) timing.exempt = true;
+    if (hooks && (!repoRoot || !effectiveSegCwd)) timing.exempt = true;
+    const cleanExtra = headBase === 'npm' ? parseNpmArgs(extraArgs)?.forwarded : extraArgs.filter(a => a !== '--');
+
+    if (!cleanExtra) {
+      if (timing) timing.exempt = true;
+      return { kind: 'other', raw: rawText };
+    }
+    // An unresolved script chain may still run a migration or set a longer limit.
+    if (timing && depth >= MAX_SCRIPT_RESOLVE_DEPTH) timing.exempt = true;
 
     // Inspect package.json scripts when inside a checkout to verify real compiler invocation.
     if (repoRoot && effectiveSegCwd && depth < MAX_SCRIPT_RESOLVE_DEPTH) {
-      const pkg = readNearestPackageJson(repoRoot, effectiveSegCwd);
-      const scriptBody = pkg?.parsed?.scripts?.[scriptName];
-      if (typeof scriptBody === 'string' && scriptBody.trim()) {
-        if (!extraHasNonCheckFlag) {
-          const pkgDir = dirname(pkg.absPath);
-          const subAnalysis = analyzeVerificationCommand(scriptBody, {
-            cwd: pkgDir,
-            repoRoot,
-            depth: depth + 1,
-          });
-          if (subAnalysis && subAnalysis.tsTypecheckSegments.length > 0 && !subAnalysis.escapedCheckout) {
-            const firstTc = subAnalysis.tsTypecheckSegments[0];
-            // Merge any `-p`/`--project`/`-b` args forwarded via `-- -p ...`
-            const extraParsed = parseTscInvocation(cleanExtra, firstTc.segCwd ?? pkgDir, rawText);
-            return {
-              kind: 'ts_typecheck',
-              segCwd: firstTc.segCwd ?? pkgDir,
-              projectArgs: [...firstTc.projectArgs, ...(extraParsed.projectArgs ?? [])],
-              buildMode: Boolean(firstTc.buildMode || extraParsed.buildMode),
-              explicitFiles: [...firstTc.explicitFiles, ...(extraParsed.explicitFiles ?? [])],
-              raw: rawText,
-              scriptName,
-            };
+      const installManager = hooks === INSTALL_HOOKS || hooks === INSTALL_TEST_HOOKS ? headBase : null;
+      // An unreadable child manifest shadows parent scripts for evidence as well as timing.
+      const pkg = readNearestPackageJson(repoRoot, effectiveSegCwd, timing ?? {}, installManager);
+      if (hooks) {
+        for (const name of hooks) {
+          const body = pkg?.parsed?.scripts?.[name];
+          if (typeof body === 'string' && body.trim()) {
+            analyzeVerificationCommand(body, { cwd: dirname(pkg.absPath), repoRoot, depth: depth + 1, timing });
+            if (timing.exempt) break;
           }
         }
+        return { kind: 'other', raw: rawText };
+      }
+      if (compilerShortcut && pkg?.parsed && !Object.hasOwn(pkg.parsed.scripts ?? {}, scriptName)) {
+        return parseTscInvocation(extraArgs, effectiveSegCwd, rawText);
+      }
+      const scriptBody = pkg?.parsed?.scripts?.[scriptName];
+      if (typeof scriptBody === 'string' && scriptBody.trim()) {
+        const pkgDir = dirname(pkg.absPath);
+        const nested = { cwd: pkgDir, repoRoot, depth: depth + 1, timing };
+        // Hooks run under the same timer, but their results cannot certify the main script.
+        if (timing) {
+          for (const prefix of ['pre', 'post']) {
+            const hook = pkg.parsed.scripts[prefix + scriptName];
+            if (typeof hook === 'string' && hook.trim()) analyzeVerificationCommand(hook, nested);
+          }
+        }
+        // Package arguments apply only to the last command of a script.
+        // Keep any uncertainty in the launcher itself on the whole invocation.
+        // At every npm launcher, options before -- can stop the script running.
+        const separator = extraArgs.indexOf('--');
+        const forwardedCount = headBase !== 'npm' ? cleanExtra.length :
+          separator < 0 ? 0 : extraArgs.length - separator - 1;
+        const forwardExpansion = syntax?.expansionTail > 0 && syntax.expansionTail <= forwardedCount;
+        const subAnalysis = analyzeVerificationCommand(scriptBody, {
+          ...nested, forwardedArgs: cleanExtra, forwardedSyntax: forwardExpansion ? syntax : null,
+        });
+        // npm reports nothing when a command after the tests fails, so the runner's
+        // totals describe the script only when the runner is the last thing it runs.
+        const fallbackSegments = subAnalysis ? null : parseShellCommand(scriptBody)?.segments;
+        const scriptMasked = subAnalysis?.checksMasked ?? fallbackSegments?.some(seg => seg.masked);
+        const summaryIsFinal = !pkg.parsed.scripts[`post${scriptName}`] &&
+          (subAnalysis ? subAnalysis.endsWithSummary : isWrappedTestRunner(fallbackSegments));
+        const firstTc = subAnalysis?.tsTypecheckSegments[0];
+        if (firstTc && !subAnalysis.escapedCheckout) {
+          return {
+            kind: 'ts_typecheck',
+            segCwd: firstTc.segCwd ?? pkgDir,
+            projectArgs: firstTc.projectArgs,
+            buildMode: firstTc.buildMode,
+            explicitFiles: firstTc.explicitFiles,
+            variableOption: firstTc.variableOption,
+            scriptChecks: subAnalysis.tsTypecheckSegments,
+            // Timing omits arguments after a named script's separator.
+            // Expansions in those arguments do not change the launcher.
+            forwardExpansion: forwardExpansion || syntax?.expansionTail <= omittedScriptArgs,
+            raw: rawText,
+            scriptName,
+            summaryIsFinal,
+          };
+        }
         // Script exists in package.json but does NOT invoke a clean TS compiler check.
-        if (KNOWN_VERIFY_SCRIPTS.has(scriptName) || /^(?:test|check|lint|typecheck)[:_-]/.test(scriptName)) {
-          return { kind: 'test_run', raw: rawText, scriptName };
+        if (isVerificationScriptName(scriptName)) {
+          return { kind: 'test_run', raw: rawText, scriptName, summaryIsFinal, scriptMasked };
         }
         return { kind: 'other', raw: rawText };
       }
     }
 
+    // An unresolved shortcut can warrant a timer, but cannot prove a compiler ran.
+    if (timing && compilerShortcut) return parseTscInvocation(extraArgs, effectiveSegCwd, rawText);
+
     // Without package.json proof, NEVER classify a package script as verified `ts_typecheck`,
     // only as a generic `test_run` if it is a known verification script name.
     if (KNOWN_VERIFY_SCRIPTS.has(scriptName)) {
-      return { kind: 'test_run', raw: rawText, scriptName };
+      return { kind: 'test_run', raw: rawText, scriptName, summaryIsFinal: depth < MAX_SCRIPT_RESOLVE_DEPTH };
     }
     return { kind: 'other', raw: rawText };
   }
@@ -1239,7 +1597,11 @@ function classifyDirectCommandTokens(tokens, segCwd, repoRoot, rawText, depth = 
   if (headBase === 'go' && rest[1] === 'test') return { kind: 'test_run', raw: rawText };
   if (headBase === 'cargo' && rest[1] === 'test') return { kind: 'test_run', raw: rawText };
   if (headBase === 'mix' && (rest[1] === 'compile' || rest[1] === 'test')) {
-    return { kind: 'test_run', raw: rawText };
+    const skip = rest[1] === 'test' ? RE_MIX_NO_RESULT : RE_ELIXIR_NON_CHECK_CMD;
+    if (skip.test(rest.join(' '))) return { kind: 'other', raw: rawText };
+    // An umbrella project keeps testing after one app fails, and each app prints its own totals.
+    const umbrella = Boolean(segCwd && existsSync(join(segCwd, 'apps')));
+    return { kind: 'test_run', raw: rawText, summaryIsFinal: !umbrella, isMix: true };
   }
   if (DIRECT_TEST_RUNNERS.has(headBase)) {
     // Reject invalid tokens for legacy parity
@@ -1252,14 +1614,22 @@ function classifyDirectCommandTokens(tokens, segCwd, repoRoot, rawText, depth = 
 }
 
 /**
- * Analyze a shell command (standalone or `&&`-chained) to determine whether it executes
- * verification tests and/or trusted TypeScript compiler checks inside the checkout.
+ * Analyze a shell command to determine whether it executes verification tests and/or trusted
+ * TypeScript compiler checks inside the checkout. Returns null when it runs neither.
+ *
+ * `timeLimited` is true when `timeout` already bounds every check in the command.
  */
 export function analyzeVerificationCommand(command, options = {}) {
-  const chain = parseSafeShellChain(command);
-  if (!chain) return null;
-
+  const { timing } = options;
   const cwd = typeof options.cwd === 'string' && options.cwd ? options.cwd : null;
+  const chain = parseShellCommand(command, cwd, options.forwardedArgs);
+  if (!chain) {
+    // An unreadable nested script may hide a migration hook or its own timer.
+    if (timing && options.depth) timing.exempt = true;
+    else if (timing) timing.unparsed = true;
+    return null;
+  }
+
   const repoRoot = options.repoRoot
     ? canonicalPath(options.repoRoot)
     : cwd && existsSync(cwd)
@@ -1269,13 +1639,81 @@ export function analyzeVerificationCommand(command, options = {}) {
 
   let segCwd = cwd && existsSync(cwd) ? canonicalPath(cwd) : cwd;
   let escapedCheckout = false;
-  const tsTypecheckSegments = [];
-  const testRunSegments = [];
+  let conditionalDirectory = false;
+  let tsTypecheckSegments = [];
+  let testRunSegments = [];
   let hasNonCheckTs = false;
+  let exportedNpmConfig = false;
 
   for (const seg of chain.segments) {
-    const info = classifyDirectCommandTokens(seg.tokens, segCwd, repoRoot, seg.raw, depth);
+    if (options.forwardedSyntax && seg === chain.segments.at(-1) && !seg.filters.length) {
+      seg.expands ||= options.forwardedSyntax.expands;
+      seg.dynamicPath ||= options.forwardedSyntax.dynamicPath;
+      seg.expansionTail ||= options.forwardedSyntax.expansionTail;
+      seg.wordExpansionTail ||= options.forwardedSyntax.wordExpansionTail;
+    }
+    const info = {
+      ...classifyDirectCommandTokens(seg.tokens, segCwd, repoRoot, seg.raw, depth, timing, seg),
+      seg,
+    };
+    // A previous export can change npm's workspace or binary, or print usage.
+    // Alternate config files can do the same. Do not read them or use a
+    // successful exit as proof, but retain the timer and failure history.
+    const toolIndex = seg.tokens.findIndex(token => !RE_ENV_ASSIGN.test(token));
+    const tool = basename(seg.tokens[toolIndex] ?? '').toLowerCase();
+    // A standalone assignment keeps an existing variable's export attribute.
+    if (toolIndex < 0 || ['export', 'declare', 'typeset', 'readonly'].includes(tool)) {
+      exportedNpmConfig ||= seg.tokens.slice(toolIndex + 1).some(arg => {
+        const setting = /^npm_config_(workspaces?|package|usage|script[-_]shell|userconfig|globalconfig)(?:=(.*))?$/i.exec(arg);
+        if (!setting) return false;
+        // Singular workspace names a package even when its name is "false".
+        return setting[2] !== 'false' || !/^(?:workspaces|usage)$/i.test(setting[1]);
+      });
+    }
+    if (info.kind === 'ts_typecheck' && (tool === 'npm' || tool === 'npx')) {
+      const argv = seg.tokens.slice(toolIndex);
+      const end = tool === 'npx' ? npxCommandIndex(argv) : argv.indexOf('--');
+      if (exportedNpmConfig ||
+          seg.tokens.slice(0, toolIndex).some(arg => /^npm_config_(?:package|userconfig|globalconfig)=/i.test(arg)) ||
+          argv.slice(1, end < 0 ? undefined : end).some(arg => /^--(?:userconfig|globalconfig)(?:=|$)/.test(arg))) {
+        info.unresolvedFiles = true;
+      }
+    }
+    // Shell expansion can change the directory, introduce --version, or
+    // turn an apparent project check into a check of individual files.
+    if ((seg.expands || seg.dynamicPath) && info.kind === 'cd') info.kind = 'escaped';
+    if (info.kind === 'ts_typecheck' && !info.forwardExpansion) {
+      // Preserve the compiler's timer and failure history for positional
+      // source and build paths. An arbitrary variable can instead be a flag.
+      const pathOperand = info.variableOption || info.projectArgs.some(arg => arg.includes('$')) ||
+        info.explicitFiles.some(arg => arg.includes('$') && (arg.includes('/') || RE_TS_SOURCE_FILE.test(arg)));
+      if (seg.expands && !pathOperand) info.kind = 'non_check_ts';
+      else if (seg.expands || seg.dynamicPath) info.unresolvedFiles = true;
+    }
+    if (timing) {
+      // Test arguments can name files or selectors such as `pytest -k rollback`.
+      // For other segments include subcommands such as `prisma migrate deploy`.
+      const subject = info.scriptName ?? (info.kind === 'test_run' ? basename(seg.tokens[toolIndex]) : seg.raw);
+      timing.exempt ||= RE_MIGRATION.test(subject) ||
+        seg.filters.some((filter) => filter?.some((token) => RE_MIGRATION.test(token))) ||
+        seg.timeLimited;
+      // Pipeline stages share the timer even though they cannot certify a check.
+      for (const filter of seg.filters) {
+        if (!filter) {
+          if (depth > 0) timing.exempt = true;
+          else timing.unparsed = true;
+          continue;
+        }
+        const { tokens, timeLimited } = unwrapCommand(filter);
+        const stage = classifyDirectCommandTokens(tokens, segCwd, repoRoot, filter.join(' '), depth, timing);
+        timing.exempt ||= timeLimited || stage.kind === 'escaped';
+      }
+    }
+    // A package manager inherits its script's exit code, including a pipeline's final filter.
+    if (info.scriptMasked) seg.masked = true;
     if (info.kind === 'cd') {
+      // A failed or conditional cd leaves the next package in a different directory.
+      if (timing && (seg.masked || SHELL_PREFIXES.has(seg.tokens[0]))) conditionalDirectory = true;
       if (repoRoot && segCwd && info.targetDir) {
         const nextResolved = resolveInsideCheckout(repoRoot, resolve(segCwd, info.targetDir));
         if (!nextResolved.ok) {
@@ -1299,9 +1737,36 @@ export function analyzeVerificationCommand(command, options = {}) {
     }
   }
 
+  if (timing?.packageCommand && (escapedCheckout || conditionalDirectory || timing.workspaceSelected)) timing.exempt = true;
   if (tsTypecheckSegments.length === 0 && testRunSegments.length === 0) {
     return null;
   }
+
+  // Compiler evidence needs an exit code that covers the whole command.
+  if (chain.segments.some((seg) => seg.masked)) {
+    testRunSegments = [...testRunSegments, ...tsTypecheckSegments];
+    tsTypecheckSegments = [];
+  }
+  const checks = [...testRunSegments, ...tsTypecheckSegments];
+
+  // Totals printed by one of several runs say nothing about the others.
+  const suites = testRunSegments.filter((info) =>
+    (info.kind === 'test_run' || info.summaryIsFinal) && !['lint', 'typecheck'].includes(info.scriptName));
+  const [suite] = suites;
+  // A masked run shares its output with every command in the chain. A log
+  // reader before or after the run can supply unrelated passing totals.
+  const checksMasked = checks.some(info => info.seg.masked);
+  const isolatedOutput = !checksMasked || chain.segments.every(seg => {
+    if (seg === suite?.seg) return true;
+    if (seg.filters.length) return false;
+    return ['cd', 'set'].includes(seg.tokens[0]) || /^echo\s+[\w.-]+$/.test(seg.raw);
+  });
+  const summaryCheck = isolatedOutput && suites.length === 1 && !escapedCheckout && suite.summaryIsFinal !== false &&
+    filtersKeepEnd(suite.seg.filters) &&
+    checks.every((info) => info === suite || !info.seg.masked) &&
+    !suite.seg.tokens.some((t) => /^--no-(?:fail-fast|bail)$/.test(t))
+    ? suite
+    : null;
 
   return {
     command: command.trim(),
@@ -1310,12 +1775,164 @@ export function analyzeVerificationCommand(command, options = {}) {
     tsTypecheckSegments,
     testRunSegments,
     isTypecheck: tsTypecheckSegments.length > 0 && !escapedCheckout,
-    isTestRun: testRunSegments.length > 0 || tsTypecheckSegments.length > 0,
+    isTestRun: checks.length > 0,
+    timeLimited: checks.every((info) => info.seg.timeLimited),
+    canTimeOut: checks.some((info) => info.seg.timeLimited),
+    checksMasked,
+    filtersCanFail: chain.segments.some((seg) => !filtersKeepEnd(seg.filters)),
+    summaryCheck,
+    endsWithSummary: Boolean(summaryCheck && summaryCheck.seg === chain.segments.at(-1)),
   };
 }
 
 export function isVerificationCommand(command, cwd = null) {
   return Boolean(analyzeVerificationCommand(command, { cwd }));
+}
+
+const RE_COMMAND_START = String.raw`(?:^|[\n;&|(])[ \t]*(?:(?:\w+=\S*|if|then|elif|else|while|until|do|!|time|env|exec|sudo|npx|bunx|(?:-u|--unset)[ \t]+\w+|--unset=\w+|-i|(?:uv|poetry)[ \t]+run|(?:pnpm|bundle)[ \t]+exec)[ \t]+)*(?:[^\s;&|()]*\/)?`;
+// Code passed as an argument (`node -e`), or read from a heredoc or a pipe.
+const RE_INLINE_SCRIPT = new RegExp(
+  String.raw`${RE_COMMAND_START}(?:node|bun|tsx|python[\d.]*|ruby|perl|php|elixir)(?:[ \t]+(?:(?:-r|--require|--import|--loader)[ \t]+[^-\s]\S*|-[\w-]+(?:=\S*)?))*` +
+  String.raw`(?:[ \t]+(?:-[a-z]*[cep]|--eval|--print)(?=[\s=]|$)|[ \t]+-(?=\s|$)|[ \t]*<)`);
+const RE_PIPED_SCRIPT = /\|[ \t]*(?:\S*\/)?(?:node|bun|python[\d.]*|ruby|perl|php)(?:[ \t]+-[\w-]*(?:=\S*)?)*[ \t]*(?=$|[\n;&|)])/;
+const RE_BACKGROUND_JOB = /(?<![&<>|])&(?![&>])/;
+
+const RE_FIND_COMMAND = new RegExp(String.raw`${RE_COMMAND_START}find(?=\s|$)`);
+// `find` with `/` among its paths. Paths end at the first test, such as `-name`.
+const RE_ROOT_SEARCH = new RegExp(
+  String.raw`${RE_COMMAND_START}find(?:[ \t]+-(?:[HLPEXdsx]+|O\d|D[ \t]+\w+))*(?:[ \t]+--)?(?:[ \t]+[^\s;&|()<>!-][^\s;&|()<>]*)*[ \t]+/+(?=[\s;&|)<>]|$)`);
+// Commands that finish quickly or only read what a search prints.
+const RE_QUICK_COMMAND = new RegExp(
+  String.raw`^\s*(?:(?:if|then|elif|else|while|until|do|!|time|env|exec|sudo|\w+=\S*)(?:\s+|$))*(?:["\s]*$|` +
+  // Require a known consumer. With a bare wrapper such as env, xargs can
+  // supply an executable from the search results.
+  String.raw`xargs(?:\s+-(?:0|r|I\s*\{\}|[nP]\s*\d+))*\s+(?:/(?:usr/)?bin/)?(?:ls|stat|file|cat|head|echo|grep|egrep|wc|dirname|basename|realpath|readlink)(?=\s|$)|` +
+  // Only finite tail pipelines qualify. A log follower may need the full timer.
+  String.raw`(?:/(?:usr/)?bin/)?tail(?:\s+-(?:(?:n|c)\s*|-(?:lines|bytes)=)?[+-]?\d+)?\s*$|` +
+  String.raw`(?:/(?:usr/)?bin/)?(?:find|cd|pwd|echo|printf|ls|cat|head|tee|grep|egrep|sort|uniq|wc|cut|tr|which|type|test|\[\[?|true|false|:|for|read|done|fi|export|set|stat|file|dirname|basename|realpath|readlink)(?=\s|$)|` +
+  String.raw`(?:exit|return)(?=\s|$)|command\s+-[vV]\s+|(?:node|npm|pnpm|yarn|tsc|vue-tsc)\s+(?:--version|-v)\s*$|npm\s+(?:bin|config\s+get|ls|list|prefix|root)(?=\s|$))`);
+
+// Heredoc bodies, quoted text and comments can contain anything, so leave only shell syntax.
+function shellSyntax(command, keepSubstitutions = false) {
+  const expands = part => keepSubstitutions && /(?<!\\)(?:\$\(|\x60)/.test(part);
+  const expansions = [];
+  const syntax = command
+    .replace(/(<<-?[ \t]*(['"]?)(\w+)\2[^\n]*)\n[\s\S]*?\n[ \t]*\3(?=\n|$)/g, (part, header, quote) => {
+      // Quotes inside an expanding heredoc do not protect shell substitutions.
+      if (!quote && expands(part)) expansions.push(part);
+      return header;
+    })
+    .replace(/\$'(?:\\[\s\S]|[^'\\])*'|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|(?<=^|(?<!\\)\s)#[^\n]*/g, part => {
+      if (part.startsWith('"') && expands(part)) return part;
+      if (part.startsWith('#')) return '';
+      return 'x';
+    });
+  return normalizeToolNames([syntax, ...expansions].join('\n'));
+}
+
+// Read ordinary shell lists for timing only. Preserve arguments verbatim,
+// including quoted operators. A simple output path can contain variables.
+function simplifyForTiming(command) {
+  const list = command.trim().replace(
+    /'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|(?<=^|\s)#[^\n]*|(?:^|[ \t])(?:[12]|&)?>>?[ \t]*(?:[\w./$-]+|"[^"\n\x60()]*"|'[^'\n]*')(?=\s|$)|(?:&&|\|\||\|&?|;)[ \t\r\n]*|(?:\r?\n[ \t]*)+/g,
+    part => {
+      if (part.startsWith('#') || /^[ \t12&>]*>/.test(part)) return '';
+      if (part.startsWith('||') || /^[\r\n]/.test(part)) return ';';
+      if (/^(?:&&|[|;])/.test(part)) return part.trimEnd();
+      return part;
+    },
+  );
+  // Basic shell flags affect execution, but cannot supply a deadline.
+  return list.replace(/^(?:set[ \t]+[-+][euxvCaf]+[ \t]*(?:;|&&)[ \t]*)+/, '');
+}
+
+// Use the same command boundaries for root detection, action checks and
+// the quick-command list. A leading redirect must not hide a find action.
+function withoutSearchRedirects(command) {
+  // Keep quoted words intact unless they are the destination of a redirect.
+  return command.replace(/('[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S])|(?:&|\d)?>>?(?:&\d|[ \t]*(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^'"\s;&|()<>])*)/g,
+    (part, literal) => literal ?? ' ');
+}
+
+function searchSyntax(command) {
+  const syntax = shellSyntax(command.replace(/(?<=[ \t])(["'])(\/+|-[\w-]+|!|\{\})\1(?=[\s;&|)]|$)/g, '$2'), true);
+  return withoutSearchRedirects(syntax)
+    // Braces in command position group a list. Keep every command inside it.
+    .replace(/(^|[\n;&|(])([ \t]*)[{}](?=[\s;&|)]|$)/g, '$1$2')
+    .replace(/(^|[\n;&|(])([ \t]*)(?:command|env[ \t]+-i|sudo[ \t]+-n)[ \t]+(?=find[ \t])/g, '$1$2');
+}
+
+// A short limit stops the whole command. Use normal timing for mixed commands.
+function isQuickSearch(shell, command) {
+  // Redirect destinations can execute backticks before find starts.
+  if (RE_BACKGROUND_JOB.test(shell) || (command.includes('`') && shellSyntax(command, true).includes('`'))) return false;
+  // A find action can start any program. Check each command separately so a
+  // variable in a later echo cannot hide an otherwise simple search.
+  const parts = timingCommands(command);
+  if (!parts) return false;
+  for (const part of parts) {
+    if (!RE_FIND_COMMAND.test(searchSyntax(part))) continue;
+    const find = /\bfind\b/.exec(part);
+    if (!find) continue;
+    // Quoted arrays and "$@" can expand into several words, including actions.
+    if (/\$@|\$\{[^}]*@/.test(part)) return false;
+    // A quoted scalar pattern is one operand, including a regex anchor.
+    const args = withoutSearchRedirects(part.slice(find.index + find[0].length))
+      .replace(/\s-i?(?:name|path|regex|wholename|lname)\s+(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*")(?=\s|$)/g, ' x');
+    if (/(?:^|\s)-(?:exec|ok)(?:dir)?\b/.test(args.replace(/['"\\]/g, '')) ||
+        /\$[\w{(@#?!*$'"-]/.test(args)) return false;
+  }
+  return shell.split(/[\n;&|()]/).every(part => RE_QUICK_COMMAND.test(part));
+}
+
+/**
+ * Which time limit a command needs: `search` for a search of the whole disk, `check` for tests,
+ * lint, type checks and inline scripts, `other` for the rest, or null when it must run without one
+ * because it, or a package script it runs,
+ * - sets its own limit, which is the model's choice,
+ * - runs a migration, or
+ * - starts a background process. Pi stops the whole process group at the limit, including a
+ *   server that was meant to keep running, even after the shell itself has exited.
+ */
+function missingTimeLimit(command, cwd) {
+  // Join continued lines before interpreting newlines as shell separators.
+  // An escaped backslash is literal and does not continue the line.
+  command = command.replace(/\\\\|\\\r?\n/g, part => part.endsWith('\n') ? '' : part);
+  // Keep nested commands visible to both the search and exemption checks.
+  const exposed = command.includes('find') && command.includes('$(')
+    ? exposeCommandSubstitutions(command) : command;
+  // Before the exemptions: `find / -name migrate` is not a migration.
+  const syntax = exposed?.includes('find') ? searchSyntax(exposed) : '';
+  const search = RE_ROOT_SEARCH.test(syntax) ? syntax : '';
+  if (search && isQuickSearch(search, exposed)) return 'search';
+  const timing = { exempt: false, unparsed: false, packageCommand: false, workspaceSelected: false };
+  const analysis = analyzeVerificationCommand(command, { cwd, timing });
+  if (timing.exempt) return null;
+  const shell = shellSyntax(command);
+  if (RE_BACKGROUND_JOB.test(shell)) return null;
+  if (timing.unparsed) {
+    // Simple redirects, line breaks and `||` can hide a check result. Inspect the
+    // commands for exemptions only, never as evidence that a check ran.
+    const simplified = simplifyForTiming(command);
+    if (simplified !== command) {
+      timing.unparsed = false;
+      analyzeVerificationCommand(simplified, { cwd, timing });
+      if (timing.exempt) return null;
+    }
+    if (timing.unparsed) {
+      if (RE_MIGRATION.test(command)) return null;
+      // Command substitutions still execute inside double quotes. If the
+      // parser cannot isolate them, keep potential hazards visible.
+      const original = shellSyntax(command, true);
+      // A substitution boundary after a filename such as npm is a command
+      // separator, not whitespace introducing a package subcommand.
+      const source = search && exposed !== command ? original + ';' + search.replaceAll('\n', ';') : original;
+      if (RE_BACKGROUND_JOB.test(source) || /(?<![\w-])g?timeout\s/.test(source)) return null;
+      const programs = search ? source.replace(/(\bfind[ \t]+\/+(?=\s)[^;&|()\n]*?[ \t]+-i?name[ \t]+)[\w.-]+/g, '$1x') : source;
+      if (/\b(?:npm|npx|pnpm|yarn|bun(?!\s+(?:-|<))|(?:ba|da|z|k)?sh|pwsh|powershell|cmd(?=\s+\/))\s/i.test(programs)) return null;
+    }
+  }
+  return analysis?.isTestRun || RE_INLINE_SCRIPT.test(shell) || RE_PIPED_SCRIPT.test(shell) ? 'check' : 'other';
 }
 
 function matchTsconfigPattern(baseDirRel, pattern, fileRel) {
@@ -1330,7 +1947,7 @@ function matchTsconfigPattern(baseDirRel, pattern, fileRel) {
 }
 
 function collectReferencedTsconfigs(root, tcInfo, out = [], visited = new Set(), depth = 0) {
-  if (!tcInfo || depth > 8 || visited.size >= MAX_TS_INPUT_FILES) return null;
+  if (!tcInfo || depth > 8 || visited.size >= MAX_INPUT_FILES) return null;
   if (visited.has(tcInfo.absPath)) return out;
   visited.add(tcInfo.absPath);
   out.push(tcInfo);
@@ -1378,39 +1995,51 @@ function tsconfigCoversFile(tcInfo, fileRel) {
   return true;
 }
 
+// A package script has one exit status and summary, but its compiler
+// invocations can each cover a different project.
+function* compilerInvocations(segments) {
+  for (const seg of segments) {
+    if (seg.unresolvedFiles) continue;
+    if (seg.scriptChecks) yield* compilerInvocations(seg.scriptChecks);
+    else yield seg;
+  }
+}
+
 function evaluateTsTypecheckCoverage(root, typecheckSegments, changedFiles) {
   const checkedConfigs = [];
   const explicitFileSet = new Set();
 
-  for (const seg of typecheckSegments) {
+  invocation: for (const seg of compilerInvocations(typecheckSegments)) {
     const baseDir = seg.segCwd ?? root;
     if (seg.explicitFiles.length > 0 && seg.projectArgs.length === 0 && !seg.buildMode) {
       for (const f of seg.explicitFiles) {
         const res = resolveInsideCheckout(root, resolve(baseDir, f));
-        if (res.ok) explicitFileSet.add(res.relPath);
+        // Reading a config as JSON data does not check the project it describes.
+        if (res.ok && RE_TS_SOURCE_FILE.test(res.relPath)) explicitFileSet.add(res.relPath);
       }
       continue;
     }
 
+    // A complete invocation can establish coverage independently of a
+    // later emit-only or unresolved one. Keep each build's references together.
+    const projects = [];
     const targets = seg.projectArgs.length > 0 ? seg.projectArgs : ['.'];
     for (const target of targets) {
       const absTarget = resolve(baseDir, target);
       const inside = resolveInsideCheckout(root, absTarget);
-      if (!inside.ok) return { covers: false, targetLabel: null };
+      if (!inside.ok) continue invocation;
       const stat = lstatSync(inside.absPath, { throwIfNoEntry: false });
       const tsconfigAbs = stat?.isDirectory() ? join(inside.absPath, 'tsconfig.json') : inside.absPath;
       const info = loadTsconfigChain(root, tsconfigAbs);
-      if (!info) return { covers: false, targetLabel: null };
-      if (seg.buildMode) {
-        if (!collectReferencedTsconfigs(root, info, checkedConfigs)) return { covers: false, targetLabel: null };
-      } else {
-        checkedConfigs.push(info);
+      if (!info || (seg.buildMode && !collectReferencedTsconfigs(root, info, projects))) {
+        continue invocation;
       }
+      if (!seg.buildMode) projects.push(info);
     }
+    if (!projects.some(tc => tc.compilerOptions.noCheck === true)) checkedConfigs.push(...projects);
   }
 
-  if (checkedConfigs.some(tc => tc.compilerOptions.noCheck === true) ||
-      (checkedConfigs.length === 0 && explicitFileSet.size === 0)) {
+  if (checkedConfigs.length === 0 && explicitFileSet.size === 0) {
     return { covers: false, targetLabel: null };
   }
 
@@ -1437,10 +2066,36 @@ function evaluateTsTypecheckCoverage(root, typecheckSegments, changedFiles) {
   return { covers, targetLabel };
 }
 
+// Whether the shell's exit code describes the checks. A failing `grep` can cause a non-zero
+// code, and `timeout` exits with 124 or more when it stops the command or cannot start it.
+function exitCodeDecides(analysis, succeeded, exitCode) {
+  if (!analysis) return true;
+  if (analysis.checksMasked) return false;
+  return succeeded || (!analysis.filtersCanFail && !(analysis.canTimeOut && exitCode >= 124));
+}
+
+// Preserve one pass for each shared name so the limit cannot turn an ambiguous
+// failure into evidence that a previously passing test regressed.
+function boundedPassingCases(passed, failed) {
+  const limit = 400;
+  if (passed.length <= limit || !failed.length) return passed.slice(0, limit);
+  const names = new Set(failed.slice(0, 50).map(testCaseName).filter(Boolean));
+  const shared = [];
+  const others = [];
+  for (const line of passed) {
+    if (names.size && names.delete(testCaseName(line))) shared.push(line);
+    else if (others.length < limit) others.push(line);
+  }
+  return [...shared, ...others].slice(0, limit);
+}
+
 /**
  * Build a structured test-run observation from a shell tool result when the command
- * looks like a verification/test/typecheck/migration check (including safe `&&` chains).
- * Never marks `passed: true` on error, non-zero exit, cancellation, or timeout.
+ * looks like a verification/test/typecheck/migration check.
+ *
+ * `passed` is null when neither the exit code nor the visible output settles the result:
+ * for example, `npm test | tail` exits with the status of `tail`. It is never true on
+ * error, non-zero exit, cancellation, or timeout.
  */
 export function extractTestRunObservation({
   command,
@@ -1453,48 +2108,83 @@ export function extractTestRunObservation({
   cwd = null,
   target = null,
   allowExactCommand = false,
+  knownMixFailure = false,
 }) {
   if (typeof command !== 'string' || command.length > 4096) {
     return null;
   }
   const trimmed = command.trim();
   const analysis = analyzeVerificationCommand(trimmed, { cwd });
-  if (!analysis) {
-    if (!allowExactCommand || !parseSafeShellChain(trimmed)) {
-      return null;
-    }
+  if (!analysis && !knownMixFailure) {
+    const segments = allowExactCommand ? parseShellCommand(trimmed)?.segments : null;
+    if (!segments || segments.some((seg) => seg.masked)) return null;
   }
 
   if (!Number.isSafeInteger(exitCode) && !isError && !cancelled && !timedOut) return null;
-  const passed = !isError && exitCode === 0 && !cancelled && !timedOut;
-  const obs = {
+
+  const succeeded = !isError && exitCode === 0;
+  const conclusive = exitCodeDecides(analysis, succeeded, exitCode);
+
+  const text = typeof outputText === 'string' ? outputText : '';
+  // ExUnit does not use the case markers from Jest, TAP or node:test.
+  // A log line beginning with FAIL cannot override a successful Mix exit.
+  const mix = knownMixFailure || (conclusive && !analysis?.isTypecheck &&
+    analysis?.testRunSegments.length > 0 && analysis.testRunSegments.every(run => run.isMix));
+  const lines = mix ? [] : text.replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/);
+  const failedCases = [];
+  const passedCases = [];
+  let openFailures = []; // indentation of failures whose enclosing group is not printed yet
+  let lintErrors = false;
+  for (const [index, line] of lines.entries()) {
+    const trimmedLine = line.trim();
+    if (!trimmedLine || trimmedLine.length > 512 || RE_NODE_TODO_FAILURE.test(trimmedLine)) continue;
+    const lintTotals = RE_LINT_TOTALS.exec(trimmedLine);
+    if (trimmedLine.startsWith('ESLint found too many warnings')) {
+      lintErrors = true;
+      continue;
+    }
+    if (lintTotals) {
+      lintErrors ||= lintTotals[1] !== '0';
+      continue;
+    }
+    const indent = line.search(/\S/);
+    if (/^(?:✖|FAIL\b|not ok\b|✗|✕|×)/i.test(trimmedLine)) {
+      // Far into the output of a command that exited with 0, trust the exit code.
+      if (conclusive && succeeded && index >= 400) continue;
+      if (/^(?:✖|not ok\b)/i.test(trimmedLine)) {
+        // node:test and TAP print a group after its tests. A group that failed because of a
+        // listed test adds nothing, and would make a new failing test look like a regression.
+        const closesFailedGroup = openFailures.some((i) => i > indent);
+        openFailures = [...openFailures.filter((i) => i < indent), indent];
+        if (closesFailedGroup) continue;
+      }
+      failedCases.push(trimmedLine);
+    } else if (/^(?:✔|PASS\b|ok \d+\b|✓)/i.test(trimmedLine)) {
+      openFailures = openFailures.filter((i) => i <= indent);
+      passedCases.push(trimmedLine);
+    }
+  }
+
+  let passed;
+  if (knownMixFailure || cancelled || timedOut || lintErrors || failedCases.length > 0) {
+    passed = false;
+  } else if (conclusive) {
+    passed = succeeded;
+  } else {
+    passed = readTestSummary(lines);
+    if (passed && !(succeeded && analysis.summaryCheck)) passed = null;
+  }
+
+  return {
     command: trimmed.slice(0, 4096),
     passed,
     ...(exitCode !== undefined ? { exit_code: exitCode } : {}),
     ...(target ? { target: String(target).slice(0, 4096) } : {}),
     ...(revisionSha256 ? { revision_sha256: revisionSha256 } : {}),
+    ...(failedCases.length > 0 ? { failed_cases: failedCases.slice(0, 50) } : {}),
+    // Passing lines from an unsettled run may be a selection of its output.
+    ...(passedCases.length > 0 && passed !== null ? { passed_cases: boundedPassingCases(passedCases, failedCases) } : {}),
   };
-
-  if (typeof outputText === 'string' && outputText.length > 0) {
-    const failedCases = [];
-    const passedCases = [];
-    for (const line of outputText.split(/\r?\n/).slice(0, 400)) {
-      const trimmedLine = line.trim();
-      if (!trimmedLine || trimmedLine.length > 512) continue;
-      if (/^(?:✖|FAIL\b|not ok\b|✗)/i.test(trimmedLine)) {
-        failedCases.push(trimmedLine);
-      } else if (/^(?:✔|PASS\b|ok \d+\b|✓)/i.test(trimmedLine)) {
-        passedCases.push(trimmedLine);
-      }
-    }
-    if (failedCases.length > 0) {
-      obs.failed_cases = failedCases.slice(0, 50);
-      obs.passed = false;
-    }
-    if (passedCases.length > 0) obs.passed_cases = passedCases.slice(0, 50);
-  }
-
-  return obs;
 }
 
 // ---------------- Node ESM Import-Error & Clean-Fix Observations ----------------
@@ -1740,7 +2430,7 @@ function captureNodeEsmErrorObservation(root, command, outputExcerpt, effectiveC
       const importerInside = resolveInsideCheckout(root, importerRaw);
       if (!missingInside.ok || !importerInside.ok) continue;
 
-      let relSpec = posix.relative(posix.dirname(importerRaw), missingRaw);
+      let relSpec = posix.relative(posix.dirname(importerInside.relPath), missingInside.relPath);
       if (!relSpec.startsWith('.')) relSpec = `./${relSpec}`;
       if (!/^\.\.?\//.test(relSpec)) continue;
 
@@ -1865,10 +2555,23 @@ export function captureOutputSummary(rawText, maxChars = DEFAULT_MAX_OUTPUT_EXCE
 }
 
 /**
- * Determine if a shell command is reading `git diff`.
+ * Determine if any part of a shell command prints a `git diff` patch. Summaries
+ * such as `--stat` and `--name-only` do not show the changes.
  */
 export function isGitDiffCommand(command) {
-  return typeof command === 'string' && RE_GIT_DIFF_CMD.test(command.trim());
+  if (typeof command !== 'string' || !/\bdiff\b/.test(command)) return false;
+  return splitCommands(tokenizeShell(command)).some((tokens) => {
+    const parsed = commandAndArgs(tokens);
+    if (!parsed || !/^git(?:\.exe)?$/i.test(parsed.cmd)) return false;
+    let i = 0;
+    while (parsed.args[i]?.startsWith('-')) i += ['-C', '-c'].includes(parsed.args[i]) ? 2 : 1;
+    if (parsed.args[i] !== 'diff') return false;
+    const args = parsed.args.slice(i + 1);
+    const end = args.indexOf('--');
+    const flags = end < 0 ? args : args.slice(0, end);
+    return flags.some((arg) => RE_DIFF_PATCH_FLAG.test(arg)) ||
+      !flags.some((arg) => RE_DIFF_SUMMARY_FLAG.test(arg));
+  });
 }
 
 /**
@@ -1881,22 +2584,28 @@ export function captureObservationsForEvent({
   tool = null,
   path = null,
   command = null,
+  commandUnreadable = false,
   isError = false,
   exitCode = null,
   outputExcerpt = '',
+  outputText = outputExcerpt,
   cancelled = false,
   timedOut = false,
   finishStatus = null,
   elapsedMs = 0,
   maxElapsedMs = null,
-  diffReadSha = null,
+  diffReads,
   diffOutput = null,
+  diffTruncated = false,
   includeGit = false,
   extraFacts = null,
   extraMissing = null,
   previousTestRuns = null,
   gitTimeoutMs = DEFAULT_GIT_TIMEOUT_MS,
   tsContext,
+  elixirContext,
+  elixirStartDigest,
+  powerShellMix,
 }) {
   const safeElapsed = Math.max(0, Math.floor(Number.isFinite(elapsedMs) ? elapsedMs : 0));
   const observations = {
@@ -1909,6 +2618,7 @@ export function captureObservationsForEvent({
 
   const missing = Array.isArray(extraMissing) ? [...extraMissing] : [];
   const facts = extraFacts && typeof extraFacts === 'object' ? { ...extraFacts } : {};
+  if (commandUnreadable) facts.command_unreadable = true;
   const fileExcerpts = [];
   const dirListings = [];
   const testRuns = Array.isArray(previousTestRuns) ? [...previousTestRuns] : [];
@@ -1931,13 +2641,14 @@ export function captureObservationsForEvent({
     eventType === 'start' ||
     (eventType === 'tool_result' &&
       ((['edit', 'write'].includes(tool) && !isError) ||
-        (tool === 'bash' && (isGitDiffCommand(command) || Boolean(cmdAnalysis) || isPendingEsmRerun)))) ||
+        (tool === 'bash' && (isGitDiffCommand(command) || Boolean(cmdAnalysis) || Boolean(powerShellMix) || isPendingEsmRerun)))) ||
     (eventType === 'finish' && finishStatus === 'attempt' && (role === 'build' || role === 'review'));
 
   if (needsGit && cwd) {
     const gitRes = captureGitObservation(cwd, {
       timeoutMs: gitTimeoutMs,
-      diffReadSha: diffReadSha ?? undefined,
+      diffReads,
+      diffTruncated,
       diffOutput: tool === 'bash' && isGitDiffCommand(command) && !isError && !cancelled && !timedOut &&
         exitCode === 0 ? diffOutput : null,
     });
@@ -1952,41 +2663,11 @@ export function captureObservationsForEvent({
     }
   }
 
-  const needsTsDigest =
-    // The installed controller explicitly opts out with null when no TS rules need observations.
-    Boolean(cwd) && tsContext !== null &&
-    (eventType === 'start' ||
-      (eventType === 'tool_result' && (['edit', 'write', 'bash'].includes(tool) || Boolean(tsContext?.pendingEsmError))) ||
-      (eventType === 'finish' && finishStatus === 'attempt'));
-
-  let tsDigestInfo = null;
-  if (needsTsDigest) {
-    tsDigestInfo = computeTsInputDigest(cwd, {
-      timeoutMs: gitTimeoutMs,
-      force: Boolean(tsContext?.baselineDigest),
-    });
-    if (tsDigestInfo.missing) {
-      missing.push(tsDigestInfo.missing);
-    } else if (tsDigestInfo.hasTsInputs && tsDigestInfo.digest) {
-      facts.ts_input_digest = tsDigestInfo.digest;
-      const baseline = eventType === 'start'
-        ? tsDigestInfo.digest
-        : tsContext?.baselineDigest ?? null;
-      if (baseline) facts.ts_baseline_input_digest = baseline;
-      if (tsContext?.lastVerifiedDigest) {
-        facts.ts_last_verified_input_digest = tsContext.lastVerifiedDigest;
-      }
-      if (eventType === 'start') {
-        tsContext?.onTsState?.({ type: 'baseline', digest: tsDigestInfo.digest });
-      }
-      tsContext?.onTsState?.({ type: 'digest', digest: tsDigestInfo.digest });
-    }
-  } else if (eventType === 'tool_result' && tsContext?.lastDigest) {
-    facts.ts_input_digest = tsContext.lastDigest;
-    if (tsContext.baselineDigest) facts.ts_baseline_input_digest = tsContext.baselineDigest;
-    if (tsContext.lastVerifiedDigest) {
-      facts.ts_last_verified_input_digest = tsContext.lastVerifiedDigest;
-    }
+  if (eventType === 'tool_call' && tool === 'bash' && command) {
+    const missing = missingTimeLimit(command, cwd);
+    facts.unlimited_root_search = missing === 'search';
+    facts.unlimited_test_run = missing === 'check';
+    facts.unlimited_command = missing === 'other';
   }
 
   if (eventType === 'start' && cwd) {
@@ -2011,6 +2692,17 @@ export function captureObservationsForEvent({
       }
     }
 
+    if (tool === 'write' && !isError && path?.endsWith('.json')) {
+      // Without an excerpt the detector already answers "unknown". Reporting a missing observation
+      // here would also mark every other open expectation as unmeasured.
+      const { excerpt } = captureFileExcerpt(cwd, path);
+      // Detectors match an excerpt by the event's path, which Pi leaves as the model wrote it.
+      // The paths differ in another way only when the write went through a link: skip those.
+      if (excerpt && toPosixRel(cwd, resolve(cwd, toolPath(path))) === excerpt.path) {
+        fileExcerpts.push({ ...excerpt, path });
+      }
+    }
+
     if (isError && path && RE_PATH_NOT_FOUND.test(outputExcerpt)) {
       const cap = captureDirectoryListing(cwd, dirname(path));
       if (cap.listing) {
@@ -2020,7 +2712,117 @@ export function captureObservationsForEvent({
         missing.push(cap.missing);
       }
     }
+  }
 
+  captureStackObservations({
+    cwd, eventType, finishStatus, tool, command, isError, exitCode, cancelled, timedOut, outputExcerpt, outputText,
+    tsContext, elixirContext, elixirStartDigest, powerShellMix, gitTimeoutMs, gitObs, cmdAnalysis, isPendingEsmRerun,
+    facts, missing, testRuns,
+  });
+
+  if (fileExcerpts.length > 0) observations.file_excerpts = fileExcerpts;
+  if (dirListings.length > 0) observations.directory_listings = dirListings;
+  if (gitObs) observations.git = gitObs;
+  if (testRuns.length > 0) observations.test_runs = testRuns;
+  if (Object.keys(facts).length > 0) observations.facts = facts;
+  if (missing.length > 0) observations.missing_observations = [...new Set(missing)];
+
+  return observations;
+}
+
+// A missing observation leaves every open check unresolved, also those of other rules. So report
+// inputs that this project never lets us track as a fact that only the stack's own rules read.
+// After one successful read, a failure can be temporary and stays a missing observation.
+function reportInputProblem(stack, problem, context, facts, missing, hasInputs) {
+  const limit = INPUT_LIMITS[problem.replace(`${stack}_input_digest_`, '')];
+  if (limit || !(context.baselineDigest || context.lastDigest)) {
+    facts[`${stack}_inputs_untracked`] = limit ?? 'input files that cannot be listed or read';
+    // Below the limit again, compare with the last verified inputs, so an unchecked edit still counts.
+    if (stack === 'ts') context.onTsState?.({ type: 'untracked', hasInputs });
+    else context.lastDigest = null;
+  } else {
+    missing.push(problem);
+  }
+}
+
+// Pi and dsh share input snapshots and verification evidence. Host-specific
+// error handling, Git observations and output capture stay in each adapter.
+export function captureStackObservations({
+  cwd, eventType, finishStatus, tool, command, isError, exitCode, cancelled, timedOut, outputExcerpt, outputText,
+  tsContext, elixirContext, elixirStartDigest, powerShellMix, gitTimeoutMs, gitObs, cmdAnalysis, isPendingEsmRerun,
+  captureTestRun = true,
+  facts, missing, testRuns,
+}) {
+  const observeInputs = cwd && (eventType === 'start' ||
+    (eventType === 'tool_result' && ['edit', 'write', 'bash'].includes(tool)) ||
+    (eventType === 'finish' && finishStatus === 'attempt'));
+
+  const needsTsDigest = tsContext !== null &&
+    (observeInputs || (cwd && eventType === 'tool_result' && tsContext?.pendingEsmError));
+
+  // Both stacks should see the same tracked and untracked paths for this event.
+  const listed = needsTsDigest || (elixirContext && observeInputs)
+    ? listWorkspaceFilesBounded(cwd, gitTimeoutMs, {
+        ignoreDirs: needsTsDigest ? null : new Set(['deps']),
+      })
+    : null;
+
+  if (elixirContext && observeInputs) {
+    const { digest, missing: problem } = digestElixirInputs(listed);
+    if (problem) {
+      reportInputProblem('elixir', problem, elixirContext, facts, missing);
+    } else if (digest) {
+      // If the initial scan failed, the first readable sources are still unchecked.
+      elixirContext.baselineDigest ??= eventType === 'start' ? digest : sha256Prefixed('');
+      facts.elixir_input_digest = digest;
+      if (elixirContext.baselineDigest) facts.elixir_baseline_input_digest = elixirContext.baselineDigest;
+      if (elixirContext.lastVerifiedDigest) facts.elixir_last_verified_input_digest = elixirContext.lastVerifiedDigest;
+      if (eventType === 'tool_result' && elixirContext.lastDigest) {
+        facts.elixir_previous_input_digest = elixirContext.lastDigest;
+      }
+      elixirContext.lastDigest = digest;
+    }
+  } else if (eventType === 'tool_result' && elixirContext?.lastDigest) {
+    facts.elixir_input_digest = elixirContext.lastDigest;
+    facts.elixir_previous_input_digest = elixirContext.lastDigest;
+    if (elixirContext.baselineDigest) facts.elixir_baseline_input_digest = elixirContext.baselineDigest;
+    if (elixirContext.lastVerifiedDigest) {
+      facts.elixir_last_verified_input_digest = elixirContext.lastVerifiedDigest;
+    }
+  }
+
+  let tsDigestInfo = null;
+  if (needsTsDigest) {
+    tsDigestInfo = digestTsInputs(listed, Boolean(tsContext?.lastDigest || tsContext?.hadInputs));
+    if (tsDigestInfo.missing) {
+      reportInputProblem('ts', tsDigestInfo.missing, tsContext ?? {}, facts, missing, tsDigestInfo.hasTsInputs);
+    } else if (!tsDigestInfo.hasTsInputs && eventType === 'start') {
+      // Remember an empty baseline so creation of the first TS file is observable.
+      tsContext?.onTsState?.({ type: 'baseline', digest: sha256Prefixed('') });
+    } else if (tsDigestInfo.hasTsInputs && tsDigestInfo.digest) {
+      if (eventType === 'tool_result' && tsContext?.lastDigest) {
+        facts.ts_previous_input_digest = tsContext.lastDigest;
+      }
+      facts.ts_input_digest = tsDigestInfo.digest;
+      // A late first scan cannot establish that the sources are unchanged.
+      const baseline = tsContext?.baselineDigest ?? (eventType === 'start' ? tsDigestInfo.digest : sha256Prefixed(''));
+      facts.ts_baseline_input_digest = baseline;
+      if (tsContext?.lastVerifiedDigest) {
+        facts.ts_last_verified_input_digest = tsContext.lastVerifiedDigest;
+      }
+      if (!tsContext?.baselineDigest) tsContext?.onTsState?.({ type: 'baseline', digest: baseline });
+      tsContext?.onTsState?.({ type: 'digest', digest: tsDigestInfo.digest });
+    }
+  } else if (eventType === 'tool_result' && tsContext?.lastDigest) {
+    facts.ts_input_digest = tsContext.lastDigest;
+    facts.ts_previous_input_digest = tsContext.lastDigest;
+    if (tsContext.baselineDigest) facts.ts_baseline_input_digest = tsContext.baselineDigest;
+    if (tsContext.lastVerifiedDigest) {
+      facts.ts_last_verified_input_digest = tsContext.lastVerifiedDigest;
+    }
+  }
+
+  if (eventType === 'tool_result' && cwd) {
     if (tool === 'bash' && command) {
       const repoRoot = canonicalPath(checkoutRoot(cwd));
       const gitRevSha = gitObs?.diff_sha256 ?? (!gitObs?.dirty && gitObs?.head_sha ? sha256Prefixed(gitObs.head_sha) : null);
@@ -2042,7 +2844,7 @@ export function captureObservationsForEvent({
         // non-check command (e.g. `npm run typecheck && tsx smoke.ts`), use the clean
         // typecheck subcommand for the compiler check command while keeping full command
         // when the chain itself has no non-check tokens.
-        const cleanTypecheckCmd = RE_NON_CHECK_TS_CMD.test(runCommandForObs)
+        const cleanTypecheckCmd = isNonCheckTsCommand(runCommandForObs)
           ? cmdAnalysis.tsTypecheckSegments[0].raw
           : runCommandForObs;
 
@@ -2055,7 +2857,7 @@ export function captureObservationsForEvent({
             coverage.covers &&
             startDigest &&
             startDigest === endDigest &&
-            !RE_NON_CHECK_TS_CMD.test(cleanTypecheckCmd),
+            !isNonCheckTsCommand(cleanTypecheckCmd),
         );
 
         facts.ts_typecheck_verified = verified;
@@ -2069,7 +2871,7 @@ export function captureObservationsForEvent({
         if (verified) {
           facts.ts_last_verified_input_digest = endDigest;
           tsContext?.onTsState?.({ type: 'typecheck_passed', digest: endDigest });
-        } else if (!passed) {
+        } else if (!passed && exitCodeDecides(cmdAnalysis, false, exitCode)) {
           tsContext?.onTsState?.({ type: 'typecheck_failed', digest: endDigest });
         }
       } else if (cmdAnalysis?.escapedCheckout && cmdAnalysis.tsTypecheckSegments.length > 0 && tsDigest) {
@@ -2078,24 +2880,58 @@ export function captureObservationsForEvent({
       }
 
       const useTsRevision = Boolean(tsDigest && (cmdAnalysis?.isTypecheck || isPendingEsmRerun));
-      const tr = extractTestRunObservation({
-        command: runCommandForObs,
-        isError,
-        exitCode,
-        cancelled,
-        timedOut,
-        outputText: outputExcerpt,
-        revisionSha256: useTsRevision ? tsDigest : gitRevSha,
-        cwd,
-        target: typecheckTarget,
-        allowExactCommand: isPendingEsmRerun,
-      });
+      // A failed PowerShell check may revoke a pass even when its full
+      // syntax cannot earn one. A pipeline's exit status alone is ambiguous.
+      const knownMixFailure = powerShellMix?.command === command &&
+        (isError || (exitCode != null && exitCode !== 0)) &&
+        (!powerShellMix.needsSummary || hasExUnitFailures(outputText));
+      const mixCheck = elixirContext && ((knownMixFailure && powerShellMix.verifiesInputs) || isMixCheck(command, cwd));
+      const tr = captureTestRun
+        ? extractTestRunObservation({
+            command: runCommandForObs,
+            isError,
+            exitCode,
+            cancelled,
+            timedOut,
+            outputText,
+            revisionSha256: mixCheck ? facts.elixir_input_digest : useTsRevision ? tsDigest : gitRevSha,
+            cwd,
+            target: typecheckTarget,
+            allowExactCommand: isPendingEsmRerun,
+            knownMixFailure,
+          })
+        : null;
+      if (mixCheck && facts.elixir_input_digest) {
+        const digest = facts.elixir_input_digest;
+        if (!elixirStartDigest || !Number.isSafeInteger(exitCode)) {
+          missing.push('elixir_check_incomplete');
+        }
+        const stable = Boolean(elixirStartDigest && digest === elixirStartDigest);
+        const passed = Boolean(stable && tr?.passed === true);
+        // A check spanning an edit says nothing about the resulting revision.
+        if (!stable && tr) {
+          tr.passed = null;
+          delete tr.revision_sha256;
+          delete tr.passed_cases;
+          delete tr.failed_cases;
+        }
+        facts.elixir_check_verified = passed;
+        if (passed) {
+          facts.elixir_check_digest = digest;
+          facts.elixir_last_verified_input_digest = digest;
+          elixirContext.lastVerifiedDigest = digest;
+        } else if (stable && !cancelled && !timedOut && tr?.passed === false && digest === elixirContext.lastVerifiedDigest) {
+          facts.elixir_check_invalidated = true;
+          elixirContext.lastVerifiedDigest = null;
+          delete facts.elixir_last_verified_input_digest;
+        }
+      }
       if (tr) {
-        if (isPendingEsmRerun && (!tsDigest || tsContext.startDigest !== tsDigest)) {
+        if (isPendingEsmRerun && !facts.ts_inputs_untracked && (!tsDigest || tsContext.startDigest !== tsDigest)) {
           tr.passed = false;
           missing.push('esm_import_unstable_inputs');
         }
-        if (cmdAnalysis?.isTypecheck && !tr.passed) {
+        if (cmdAnalysis?.isTypecheck && tr.passed === false) {
           facts.ts_typecheck_verified = false;
           tsContext?.onTsState?.({ type: 'typecheck_failed', digest: tsDigest });
         }
@@ -2141,6 +2977,17 @@ export function captureObservationsForEvent({
     }
   }
 
+  if (
+    elixirContext &&
+    (eventType === 'tool_result' || (eventType === 'finish' && finishStatus === 'attempt')) &&
+    typeof facts.elixir_input_digest === 'string' &&
+    facts.elixir_input_digest.length > 0 &&
+    !Object.hasOwn(facts, 'elixir_check_verified') &&
+    elixirContext.lastVerifiedDigest !== facts.elixir_input_digest
+  ) {
+    facts.elixir_check_verified = false;
+  }
+
   // When observing a full session (`tsContext` present) and TS inputs are cleanly digested,
   // explicitly report `ts_typecheck_verified: false` if no verified typecheck has passed for
   // the current digest yet so unverified sessions resolve as `miss` rather than `unknown`.
@@ -2154,13 +3001,4 @@ export function captureObservationsForEvent({
   ) {
     facts.ts_typecheck_verified = false;
   }
-
-  if (fileExcerpts.length > 0) observations.file_excerpts = fileExcerpts;
-  if (dirListings.length > 0) observations.directory_listings = dirListings;
-  if (gitObs) observations.git = gitObs;
-  if (testRuns.length > 0) observations.test_runs = testRuns;
-  if (Object.keys(facts).length > 0) observations.facts = facts;
-  if (missing.length > 0) observations.missing_observations = [...new Set(missing)];
-
-  return observations;
 }

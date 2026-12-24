@@ -17,6 +17,7 @@ import {
   normalizePath,
   unknownResult,
 } from './helpers.mjs';
+import { testCheckKey } from '../shell-command.mjs';
 
 const RE_ROLLBACK_CASE = /\b(?:down|rollback|revert)\b/i;
 
@@ -72,7 +73,7 @@ export const TEAM_EXAMPLE_DETECTORS = Object.freeze([
       if (!runs.length) return unknownResult();
 
       const latest = latestRunsForRevision(runs, currentRevision, (run) =>
-        normalizePath(run.target) === targetMigration ? run.command.trim() : null);
+        normalizePath(run.target) === targetMigration ? testCheckKey(run.command) : null);
       if (!latest.length) {
         return runs.some(({ run }) => !run.target?.trim()) ? unknownResult() : detectorResult(false);
       }

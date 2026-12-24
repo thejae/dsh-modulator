@@ -156,13 +156,19 @@ function evaluateRuleTrigger(resolvedRule, event, session, registry, obligations
     if (!det || typeof det.run !== 'function') return { matched: false };
     const stateView = createDetectorStateView(session, event, { obligationsMap });
     const out = det.run(event, stateView, w.params);
+    if (event.type === 'tool_result' && rule.expect && det.events?.includes('finish')) {
+      const deferred = obligationsMap === session.observerObligations
+        ? session.deferredObserverTriggers : session.deferredTriggers;
+      if (out?.unverifiable) deferred.add(resolvedRule);
+      else deferred.delete(resolvedRule);
+    }
     if (typeof out === 'boolean') {
       return { matched: out, detectorFacts: null };
     }
     if (out && typeof out === 'object') {
       const matched = out.matched === true;
       const detectorFacts = out.facts && typeof out.facts === 'object' && !Array.isArray(out.facts) ? out.facts : null;
-      return { matched, detectorFacts };
+      return { matched, unknown: out.unknown === true, detectorFacts };
     }
     return { matched: false };
   }
@@ -765,10 +771,18 @@ export function createEngine({
 
       // 4. Match active rules against the event (skip non-obligation finish gates on ordinary chat replies).
       const matchedCandidates = [];
+      let reviewUndetermined = false;
       if (!isOrdinaryChatReply) {
         for (const resolvedRule of activeRules) {
           const trig = evaluateRuleTrigger(resolvedRule, event, session, registry);
-          if (!trig.matched) continue;
+          if (!trig.matched) {
+            // There are changes, but not enough evidence to tell whether they need a review.
+            if (trig.unknown && Object.hasOwn(resolvedRule.rule.do, 'review')) {
+              reviewUndetermined ||= session.hasUncommittedChanges ||
+                event.observations?.git?.unreviewable_commits === true;
+            }
+            continue;
+          }
 
           const info = describeActionForRule(resolvedRule.rule, budgets);
           const rendered = renderTemplateForEvent(info.template, event, trig.detectorFacts);
@@ -870,7 +884,7 @@ export function createEngine({
         const recordId = boundedId('rec', event.session_id, ++recordCounter);
 
         if (cand.action_type === 'review' && item.status === 'selected') {
-          session.pendingReview = { recordId, diffSha256: session.lastDiffSha256 };
+          session.pendingReview = { recordId, diffSha256: event.observations?.git?.review_sha256 ?? session.lastDiffSha256 };
         }
 
         // If a tool_call is refused in active mode, it will not execute, so remove it from openToolCalls.
@@ -981,6 +995,7 @@ export function createEngine({
         actions: isExecutable ? proposedActions : [],
         ...(!isExecutable && proposedActions.length > 0 ? { proposed_actions: proposedActions } : {}),
         ...(remainingGaps.length > 0 ? { remaining_gaps: remainingGaps } : {}),
+        ...(reviewUndetermined ? { review_undetermined: true } : {}),
         records: emittedRecords,
       };
     },

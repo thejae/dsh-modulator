@@ -183,6 +183,18 @@
     }
   },
   {
+    "name": "if-ignored-non-boolean-blocks-review",
+    "expected_code": "INVALID_TYPE",
+    "rule": {
+      "id": "text-blocks-review",
+      "pack": "team",
+      "when": { "event": "tool_result" },
+      "do": { "tell": "Check it." },
+      "expect": { "command": "npm test" },
+      "if_ignored": { "refuse": "Run the check.", "blocks_review": "false" }
+    }
+  },
+  {
     "name": "expect-both-detector-and-command",
     "expected_code": "INVALID_EXPECT_CHECK",
     "rule": {

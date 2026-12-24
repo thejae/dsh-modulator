@@ -360,8 +360,8 @@ export function buildDeterministicRuleDraft(cluster, options = {}) {
         when: {
           event: 'tool_result',
           role: 'build',
-          tool: ['edit', 'write'],
-          path: pathPattern ?? ['**/*.ts', '**/*.mts', '**/*.cts', '**/tsconfig*.json'],
+          tool: pathPattern ? ['edit', 'write'] : ['edit', 'write', 'bash'],
+          ...(pathPattern ? { path: pathPattern } : {}),
           detector: 'ts_source_edited',
         },
         do: {
@@ -421,8 +421,8 @@ export function buildDeterministicRuleDraft(cluster, options = {}) {
         when: {
           event: 'tool_result',
           role: 'build',
-          tool: ['edit', 'write'],
-          path: pathPattern ?? ['**/*.ex', '**/*.exs', '**/mix.exs'],
+          tool: pathPattern ? ['edit', 'write'] : ['edit', 'write', 'bash'],
+          ...(pathPattern ? { path: pathPattern } : {}),
           detector: 'elixir_source_edited',
         },
         do: {

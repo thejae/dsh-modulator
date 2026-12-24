@@ -46,6 +46,25 @@ function normalizeSelector(selector) {
   return `${prov}/${mod}`;
 }
 
+/** Every `provider/model` a profile accepts, normalized the way matching compares them. */
+export function profileModels(profile) {
+  const targets = new Set();
+  if (typeof profile.match.selector === 'string' && profile.match.selector) {
+    targets.add(normalizeSelector(profile.match.selector));
+  }
+  if (typeof profile.match.provider === 'string' && typeof profile.match.model_id === 'string') {
+    targets.add(`${normalizeSelectorPart(profile.match.provider)}/${stripThinkingSuffix(profile.match.model_id)}`);
+  }
+  if (Array.isArray(profile.match.aliases)) {
+    for (const alias of profile.match.aliases) {
+      if (typeof alias === 'string' && alias.trim()) {
+        targets.add(normalizeSelector(alias));
+      }
+    }
+  }
+  return targets;
+}
+
 export function matchesModel(profile, provider, modelId) {
   if (!profile || typeof profile !== 'object' || !profile.match) return false;
 
@@ -61,20 +80,7 @@ export function matchesModel(profile, provider, modelId) {
   if (!normProvider || !normModel) return false;
   const candidate = `${normProvider}/${normModel}`;
 
-  const targets = new Set();
-  if (typeof profile.match.selector === 'string' && profile.match.selector) {
-    targets.add(normalizeSelector(profile.match.selector));
-  }
-  if (typeof profile.match.provider === 'string' && typeof profile.match.model_id === 'string') {
-    targets.add(`${normalizeSelectorPart(profile.match.provider)}/${stripThinkingSuffix(profile.match.model_id)}`);
-  }
-  if (Array.isArray(profile.match.aliases)) {
-    for (const alias of profile.match.aliases) {
-      if (typeof alias === 'string' && alias.trim()) {
-        targets.add(normalizeSelector(alias));
-      }
-    }
-  }
+  const targets = profileModels(profile);
 
   // A namespace may itself equal the provider. Preserve the literal pair,
   // then allow callers that supplied a fully qualified selector as modelId.

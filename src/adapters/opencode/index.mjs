@@ -1,6 +1,7 @@
 // Barrel exports for the OpenCode Modulator v2 Adapter and Plugin.
 
 export {
+  OPENCODE_BUILT_IN_RULES,
   OPENCODE_VERIFIED_CAPABILITIES,
   buildOpenCodeAdapterCapabilities,
   computeOpenCodeCompatibleDisables,

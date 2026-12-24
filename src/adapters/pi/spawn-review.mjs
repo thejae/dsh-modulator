@@ -1,21 +1,51 @@
 // Run only this package's extension in the isolated copy. The child gets
 // file inspection and a fixed Git query instead of an arbitrary shell.
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { spawnPi, stopPi } from './pi-process.mjs';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 const extension = fileURLToPath(new URL('../../../extensions/modulator.ts', import.meta.url));
 export const REVIEW_TOOLS = ['read', 'grep', 'find', 'ls', 'modulator_review_diff', 'modulator_complete_review'];
 
-export function reviewDiff(cwd) {
-  const git = (...args) => execFileSync('git', args, {
-    cwd, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, timeout: 10_000,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  const status = git('status', '--short', '-uall');
-  const diff = git('diff', '--no-ext-diff', '--no-textconv', '--no-color', 'HEAD', '--');
-  const text = status + '\n' + diff;
-  return text.length <= 60000 ? text : text.slice(0, 60000) + '\n[Diff truncated. Inspect files with read.]';
+// Bounds one result, so that a very large diff cannot fill the reviewer's context.
+const DIFF_PART_CHARS = 60_000;
+
+/** Return status and diff from character `offset`, and say how to get the rest. */
+export async function reviewDiff(cwd, offset = 0) {
+  // Count the full text for the continuation notice, keeping only this page.
+  let page = '';
+  let length = 0;
+  function append(chunk) {
+    const start = Math.max(0, offset - length);
+    if (start < chunk.length && page.length < DIFF_PART_CHARS) {
+      page += chunk.slice(start, start + DIFF_PART_CHARS - page.length);
+    }
+    length += chunk.length;
+  }
+  function git(...args) {
+    return new Promise((resolve, reject) => {
+      const child = spawn('git', args, { cwd, timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'] });
+      child.stdout.setEncoding('utf8').on('data', append);
+      child.stdout.once('error', reject);
+      child.once('error', reject);
+      child.once('close', (code, signal) => {
+        if (code === 0) resolve();
+        else reject(new Error(`git ${args[0]} failed during review (${signal ?? code})`));
+      });
+    });
+  }
+  await git('status', '--short', '-uall');
+  append('\n');
+  await git('diff', '--no-ext-diff', '--no-textconv', '--no-color', 'HEAD', '--');
+  if (offset > 0 && offset >= length) return `[Nothing at offset ${offset}. The diff has ${length} characters.]`;
+  if (offset + page.length >= length) return page;
+  // End at a line, unless one line fills the whole part. Never split a surrogate pair.
+  const lineEnd = page.lastIndexOf('\n') + 1;
+  if (lineEnd) page = page.slice(0, lineEnd);
+  else if (/[\ud800-\udbff]$/.test(page)) page = page.slice(0, -1);
+  const end = offset + page.length;
+  return `${page}\n[Characters ${offset}-${end} of ${length}. The rest of the diff is not shown. Call modulator_review_diff with offset=${end} to see it.]`;
 }
 
 function mapReviewFindingSeverity(finding) {
@@ -71,7 +101,7 @@ export function parseReviewVerdict(message) {
 }
 
 export function runPiSubsessionReview(params) {
-  const { signal, workspacePath, model, reviewDepth, reviewBrief, prompt } = params;
+  const { signal, workspacePath, model, reviewDepth, task, reviewBrief, prompt } = params;
   const cancelled = { verdict: 'cancelled', findings: [], error: 'Isolated review cancelled' };
   if (signal?.aborted) return Promise.resolve(cancelled);
   if (!model || model === 'unknown-model') {
@@ -82,15 +112,18 @@ export function runPiSubsessionReview(params) {
     '--no-mcp', '--no-skills', '--no-prompt-templates', '--no-themes', '--no-context-files',
     '--tools', REVIEW_TOOLS.join(','), '--modulator-role', 'review', '--modulator-no-review',
     '--modulator-mode', 'active', '--model', model, '-p',
-    [
-      'Review the changes in this isolated workspace. Use modulator_review_diff for status and diff, then inspect files and callers.',
-      'Submit modulator_complete_review or return only JSON with verdict (pass or needs-fix), findings (array), and summary.',
-      reviewBrief, prompt !== reviewBrief ? prompt : null,
-    ].filter(Boolean).join('\n\n'),
   ];
+  const input = [
+    'Review the changes in this isolated workspace. Use modulator_review_diff for status and diff, then inspect files and callers.',
+    task && 'Judge whether the change does what the user asked, given below, and what it breaks. Do not ask for a change that contradicts it.',
+    'Submit modulator_complete_review or return only JSON with verdict (pass or needs-fix), findings (array), and summary.',
+    task, reviewBrief, prompt !== reviewBrief ? prompt : null,
+  ].filter(Boolean).join('\n\n');
   const env = { ...process.env };
   // A parent's Git directory or index would redirect probes to its checkout.
+  // Rules the user turned off stay off in the review.
   for (const key of Object.keys(env)) {
+    if (key === 'PI_MODULATOR_DISABLE_RULES') continue;
     if (key.startsWith('GIT_') || key.startsWith('PI_MODULATOR_') || key === 'MODULATOR_SHADOW') delete env[key];
   }
   Object.assign(env, {
@@ -100,21 +133,19 @@ export function runPiSubsessionReview(params) {
   });
 
   return new Promise(resolve => {
-    const group = process.platform !== 'win32';
-    const child = spawn('pi', args, {
-      cwd: workspacePath, env, detached: group, stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    function abort() {
-      // The adapter removes the workspace on cancellation. Stop Pi and its
-      // probes immediately, even when a tool ignores graceful termination.
-      if (group && child.pid) {
-        try {
-          process.kill(-child.pid, 'SIGKILL');
-          return;
-        } catch { /* Child may already have exited. */ }
-      }
-      child.kill('SIGKILL');
+    let child;
+    try {
+      child = spawnPi('pi', args, {
+        cwd: workspacePath, env, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      return resolve({ verdict: 'failed', findings: [], error: 'Failed to launch Pi review: ' + error.message });
     }
+    // Pi reads its prompt from stdin. A spec can exceed the argument size limit,
+    // and the reviewer cannot read files outside its copy.
+    child.stdin.on('error', () => {}); // An early exit is reported on close.
+    child.stdin.end(input);
+    const abort = () => stopPi(child);
     signal?.addEventListener('abort', abort, { once: true });
     let stderr = '';
     let verdict = null;

@@ -7,7 +7,7 @@ Declarative rule packs bundled with Modulator (`@pathguided/modulator`). Every p
 Rules resolve across three layers from highest precedence to lowest:
 
 1. **`team`** — repository-local rules (`.modulator/pack.json`) approved by exact repository path and SHA-256 digest.
-2. **`stack`** — language, runtime, or framework rules under `packs/stack/<name>/pack.json`.
+2. **`stack`** — language, runtime, or framework rules under `packs/stack/<name>/pack.json`, [loaded automatically](../docs/cli-and-configuration.md#automatic-stack-packs) when the project's files match.
 3. **`universal`** — default cross-language rules under `packs/universal/pack.json`.
 
 Resolution rules:
@@ -20,15 +20,19 @@ Resolution rules:
 
 | Pack | Layer | Guide & Manifest | Purpose |
 | --- | --- | --- | --- |
-| `pathguided-universal` | `universal` | **[Guide](universal/README.md)** · [`pack.json`](universal/pack.json) | 19 cross-language defaults for `chat`, `build`, and `review`. |
+| `pathguided-universal` | `universal` | **[Guide](universal/README.md)** · [`pack.json`](universal/pack.json) | 22 cross-language defaults for `chat`, `build`, and `review`. |
 | `pathguided-stack-typescript-node` | `stack` | **[Guide](stack/typescript-node/README.md)** · [`pack.json`](stack/typescript-node/pack.json) | TypeScript on Node.js typecheck enforcement and native ESM relative import recovery. |
 | `pathguided-stack-elixir` | `stack` | **[Guide](stack/elixir/README.md)** · [`pack.json`](stack/elixir/pack.json) | Conservative starter pack for Elixir projects using Mix and ExUnit. |
 
 ## Role Gating (`chat` vs. `build` / `review`)
 
 - **`chat`** receives only low-cost recovery and output-hygiene rules (`edit-mismatch`, `missing-path`, `recover-truncated-write`, `offload-large-output`, `shell-output-compact`, and workspace-root traversal safety). It never incurs start prompt bloat, heavy finish gates, `if_ignored` finish refusals, or isolated `Review` sessions.
-- **`build`** adds workspace facts, regression and diff-hygiene obligations, workhorse coding habits, stack verification checks, and gated isolated `Review` on finish.
+- **`build`** adds workspace facts, time limits for shell commands, regression and diff-hygiene obligations, workhorse coding habits, stack verification checks, and gated isolated `Review` on finish.
 - **`review`** runs in an isolated snapshot or worktree with review-focused start facts, caller tracing, live-probe nudges, and verdict consistency checks.
+
+## Unresolved Checks and Self-Review
+
+A rule with `if_ignored.refuse` holds a finish open. When the refusal limit is reached, the finish is accepted with the check still unresolved. By default an unresolved check also skips the automatic self-review, because the code may be broken or unverified. Set `"blocks_review": false` beside `refuse` when the check does not say that. Of the bundled rules, only `inspect-diff` does this: an unread diff is a reason to review.
 
 ## Model Exclusions
 

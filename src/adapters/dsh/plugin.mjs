@@ -11,6 +11,8 @@ import {
   SCHEMA_VERSIONS,
   validateEvent,
 } from '../../contracts/index.mjs';
+import { parseStackChoice, pickEnv } from '../env.mjs';
+import { createStackSession, finishStackEvidence, stackDigestRoles } from '../stack-session.mjs';
 import { createEngine } from '../../core/index.mjs';
 import { createDefaultRegistry } from '../../detectors/index.mjs';
 import {
@@ -23,6 +25,7 @@ import {
   resolvePacks,
 } from '../../packs/index.mjs';
 import {
+  DSH_BUILT_IN_RULES,
   DSH_COMPATIBLE_DISABLED_RULES,
   DSH_MESSAGE_SOURCE_KIND,
   buildDshAdapterCapabilities,
@@ -34,12 +37,13 @@ import {
   captureObservationsForEvent,
   captureOutputSummary,
   checkoutRoot,
-  extractCommandFromInput,
   extractDshErrorCode,
   extractDshExitCode,
   extractPathFromInput,
   isPathOutsideCheckout,
   normalizeDshToolName,
+  readDshCommand,
+  readDshResult,
   sha256Prefixed,
 } from './observations.mjs';
 
@@ -47,6 +51,9 @@ export const name = 'modulator';
 export const inject = ['systemPrompt', 'tools'];
 
 export { DSH_COMPATIBLE_DISABLED_RULES };
+
+// dsh cuts shell output at this size before the hook runs, and reports it only in the text.
+const DSH_BASH_CAPTURE_BYTES = 64 * 1024;
 
 const RE_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const RE_PHASE = /^[a-z0-9][a-z0-9._:-]{0,63}$/;
@@ -152,27 +159,21 @@ function detectOpenObligations(engine, sessionId) {
   return false;
 }
 
-function pickEnvValue(env, primary, fallback) {
-  if (env && Object.hasOwn(env, primary)) return env[primary];
-  return env ? env[fallback] : undefined;
-}
-
 /**
  * Resolve plugin configuration from explicit options and `DSH_MODULATOR_*` / `MODULATOR_*` env vars.
  */
 export function resolveDshPluginConfig(options = {}, env = process.env) {
   const cwd = resolve(options.cwd ?? process.cwd());
-  const role = parseRole(options.role ?? pickEnvValue(env, 'DSH_MODULATOR_ROLE', 'MODULATOR_ROLE'), 'chat');
-  const explicitMode = parseMode(options.mode ?? pickEnvValue(env, 'DSH_MODULATOR_MODE', 'MODULATOR_MODE'), null);
-  const stacks = parseCsvList(
-    options.stacks ?? options.stack ?? pickEnvValue(env, 'DSH_MODULATOR_STACK', 'MODULATOR_STACK'),
-  );
+  const role = parseRole(options.role ?? pickEnv(env, 'DSH_MODULATOR_ROLE', 'MODULATOR_ROLE'), 'chat');
+  const explicitMode = parseMode(options.mode ?? pickEnv(env, 'DSH_MODULATOR_MODE', 'MODULATOR_MODE'), null);
+  const rawStacks = options.stacks ?? options.stack ?? pickEnv(env, 'DSH_MODULATOR_STACK', 'MODULATOR_STACK');
+  const stacks = Array.isArray(rawStacks) ? parseCsvList(rawStacks) : parseStackChoice(rawStacks);
   const disabledRules = parseCsvList(
     options.disabledRules ??
       options.disabled_rules ??
-      pickEnvValue(env, 'DSH_MODULATOR_DISABLE_RULES', 'MODULATOR_DISABLE_RULES'),
+      pickEnv(env, 'DSH_MODULATOR_DISABLE_RULES', 'MODULATOR_DISABLE_RULES'),
   );
-  const rawStateEnv = pickEnvValue(env, 'DSH_MODULATOR_STATE_DIR', 'MODULATOR_STATE_DIR');
+  const rawStateEnv = pickEnv(env, 'DSH_MODULATOR_STATE_DIR', 'MODULATOR_STATE_DIR');
   const stateDir = resolve(
     options.stateDir ??
       options.state_dir ??
@@ -249,6 +250,8 @@ export function attachDshModulator(ctx, options = {}) {
     ...(options.packsDir ? { packsDir: options.packsDir } : {}),
     repoPath: repoRoot,
     stacks: cfg.stacks,
+    detectStacks: cfg.stacks === null &&
+      !options.extraPacks?.some?.((item) => (item?.pack ?? item)?.layer === 'stack'),
     ...(options.includeUniversal !== undefined ? { includeUniversal: options.includeUniversal } : {}),
     ...(Array.isArray(options.extraPackPaths) ? { extraPackPaths: options.extraPackPaths } : {}),
     registry,
@@ -307,6 +310,7 @@ export function attachDshModulator(ctx, options = {}) {
     interactive: false,
     disabledRules: mergedDisabledRules,
     disabledRulesSource,
+    builtInRules: DSH_BUILT_IN_RULES,
     repoBudgets: discovered.config?.budgets ?? null,
     sessionId: 'dsh-activation',
   });
@@ -392,7 +396,7 @@ export function attachDshModulator(ctx, options = {}) {
   const engine = createEngine({
     packs: [...basePackOpts.packs, ...extraLoadedPacks],
     approvedTeamDigests: [...new Set([...basePackOpts.approvedTeamDigests, ...extraApprovedDigests])],
-    disabledRules: mergedDisabledRules,
+    disabledRules: [...mergedDisabledRules, ...resolution.builtInRules],
     registry,
     capabilities: adapter.getCapabilities(),
     mode: effectiveMode,
@@ -409,6 +413,11 @@ export function attachDshModulator(ctx, options = {}) {
     },
   });
 
+  const digestRoles = stackDigestRoles(resolution.activeRules);
+  const stackOptions = {
+    observeTypeScript: digestRoles.typescript.has(cfg.role),
+    observeElixir: digestRoles.elixir.has(cfg.role),
+  };
   const maxElapsedMs = adapter.getCapabilities().budgets?.parent_task_limits?.max_elapsed_ms ?? null;
   const sessionStates = new Map();
   const callByToken = new Map();
@@ -446,7 +455,10 @@ export function attachDshModulator(ctx, options = {}) {
         turn: 0,
         seq: 0,
         turnCallIndex: 0,
-        lastDiffReadSha: null,
+        diffReads: new Map(),
+        stackSession: createStackSession(stackOptions),
+        pendingFinish: null,
+        pendingFinishObservations: null,
         startSettled: false,
       };
       sessionStates.set(id, st);
@@ -504,6 +516,7 @@ export function attachDshModulator(ctx, options = {}) {
     const observations = captureObservationsForEvent({
       cwd: st.cwd,
       eventType: 'start',
+      ...st.stackSession.contexts(),
       role: st.role,
       elapsedMs: elapsedMs(st),
       maxElapsedMs,
@@ -548,7 +561,7 @@ export function attachDshModulator(ctx, options = {}) {
         ? exec.arguments
         : {};
     const pathVal = extractPathFromInput(inputObj, st.cwd);
-    const commandVal = extractCommandFromInput(toolName, inputObj);
+    const { command: commandVal, readable, powerShell } = readDshCommand(exec.name, inputObj);
     const callIdx = st.turnCallIndex++;
     const turnCount = Math.max(1, callIdx + 1);
 
@@ -558,7 +571,7 @@ export function attachDshModulator(ctx, options = {}) {
       role: st.role,
       tool: toolName,
       path: pathVal ?? null,
-      command: commandVal ?? null,
+      command: readable,
       elapsedMs: elapsedMs(st),
       maxElapsedMs,
     });
@@ -594,6 +607,8 @@ export function attachDshModulator(ctx, options = {}) {
       input: structuredClone(inputObj),
       path: pathVal,
       command: commandVal,
+      readable,
+      startDigests: st.stackSession.beforeCall(st.cwd, toolName, readable, powerShell),
       callIndex: callIdx,
       turnCallCount: turnCount,
       blocked: effectiveMode === 'active' && Boolean(deliveryCtx.block?.block),
@@ -645,6 +660,7 @@ export function attachDshModulator(ctx, options = {}) {
       ensureStarted(st);
       st.turn += 1;
       st.pendingFinish = null;
+      st.pendingFinishObservations = null;
       st.turnCallIndex = 0;
       return next();
     });
@@ -736,7 +752,7 @@ export function attachDshModulator(ctx, options = {}) {
 
       const inputObj = tracked?.input ?? (exec.arguments && typeof exec.arguments === 'object' ? exec.arguments : {});
       const pathVal = tracked?.path ?? extractPathFromInput(inputObj, st.cwd);
-      const commandVal = tracked?.command ?? extractCommandFromInput(toolName, inputObj);
+      const { command: commandVal, readable } = tracked ?? readDshCommand(exec.name, inputObj);
       const originalContent = Array.isArray(downstream?.content)
         ? downstream.content.map((b) => structuredClone(b))
         : Array.isArray(result?.content)
@@ -746,6 +762,7 @@ export function attachDshModulator(ctx, options = {}) {
       const isError = Boolean(result?.isError);
       const errorCode = extractDshErrorCode(result);
       const exitCode = extractDshExitCode(result);
+      const checked = readDshResult(exec.name, readable, exitCode, rawText, isError);
       const outputSummary = captureOutputSummary(rawText);
       const annotatedExcerpt = annotateDshErrorExcerpt(outputSummary.output_excerpt, {
         tool: toolName,
@@ -756,26 +773,23 @@ export function attachDshModulator(ctx, options = {}) {
       const observations = captureObservationsForEvent({
         cwd: st.cwd,
         eventType: 'tool_result',
+        ...st.stackSession.contexts(tracked?.startDigests, exitCode, checked.exitCode),
         role: st.role,
         tool: toolName,
         path: pathVal ?? null,
-        command: commandVal ?? null,
+        command: checked.command,
+        commandUnreadable: Boolean(commandVal) && !checked.command,
         isError,
-        exitCode,
+        exitCode: checked.exitCode,
         errorCode,
         outputExcerpt: annotatedExcerpt,
+        outputText: rawText,
         elapsedMs: elapsedMs(st),
         maxElapsedMs,
-        diffReadSha: st.lastDiffReadSha,
+        diffReads: st.diffReads,
         diffOutput: rawText,
+        diffTruncated: outputSummary.output_bytes >= DSH_BASH_CAPTURE_BYTES,
       });
-
-      if (observations.git) {
-        st.lastDiffReadSha =
-          observations.git.diff_read_sha256 === observations.git.diff_sha256
-            ? observations.git.diff_sha256 ?? null
-            : null;
-      }
 
       const v2Event = recordEvent({
         schema_version: SCHEMA_VERSIONS.EVENT,
@@ -793,7 +807,7 @@ export function attachDshModulator(ctx, options = {}) {
         call_index: tracked?.callIndex ?? 0,
         turn_call_count: tracked?.turnCallCount ?? 1,
         is_error: isError,
-        exit_code: exitCode,
+        exit_code: checked.exitCode,
         output_excerpt: annotatedExcerpt,
         output_bytes: outputSummary.output_bytes,
         output_lines: outputSummary.output_lines,
@@ -858,6 +872,7 @@ export function attachDshModulator(ctx, options = {}) {
 
       // The host can still steer, cancel or truncate after this hook.
       st.pendingFinish = finishKind;
+      st.pendingFinishObservations = null;
 
       // Ordinary `chat` replies settle immediately unless an active obligation is open.
       if (st.role === 'chat' && !detectOpenObligations(engine, st.id)) {
@@ -867,12 +882,14 @@ export function attachDshModulator(ctx, options = {}) {
       const observations = captureObservationsForEvent({
         cwd: st.cwd,
         eventType: 'finish',
+        ...st.stackSession.contexts(),
         role: st.role,
         finishStatus: 'attempt',
         elapsedMs: elapsedMs(st),
         maxElapsedMs,
-        diffReadSha: st.lastDiffReadSha,
+        diffReads: st.diffReads,
       });
+      st.pendingFinishObservations = observations;
 
       const attemptEvent = recordEvent({
         schema_version: SCHEMA_VERSIONS.EVENT,
@@ -900,6 +917,7 @@ export function attachDshModulator(ctx, options = {}) {
 
       if (deliveryCtx.finishRefusal?.refused) {
         st.pendingFinish = null;
+        st.pendingFinishObservations = null;
         if (typeof agent?.steer === 'function') {
           agent.steer(
             createDshUserMessage(deliveryCtx.finishRefusal.reason, {
@@ -924,7 +942,11 @@ export function attachDshModulator(ctx, options = {}) {
         }
         const st = sessionStates.get(sid);
         const finishKind = st?.pendingFinish;
-        if (st) st.pendingFinish = null;
+        const finishAttemptObs = st?.pendingFinishObservations ?? null;
+        if (st) {
+          st.pendingFinish = null;
+          st.pendingFinishObservations = null;
+        }
         if (finishKind && event.data?.reason?.kind === 'completed') {
           engine.evaluate(recordEvent({
             schema_version: SCHEMA_VERSIONS.EVENT,
@@ -938,10 +960,13 @@ export function attachDshModulator(ctx, options = {}) {
             call_id: null,
             finish_status: 'accepted',
             finish_kind: finishKind,
-            observations: captureObservationsForEvent({
-              cwd: st.cwd, eventType: 'finish', role: st.role, finishStatus: 'accepted',
-              elapsedMs: elapsedMs(st), maxElapsedMs,
-            }),
+            observations: {
+              ...captureObservationsForEvent({
+                cwd: st.cwd, eventType: 'finish', role: st.role, finishStatus: 'accepted',
+                elapsedMs: elapsedMs(st), maxElapsedMs,
+              }),
+              ...finishStackEvidence(finishAttemptObs),
+            },
             timestamp: makeTimestamp(),
           }));
         }

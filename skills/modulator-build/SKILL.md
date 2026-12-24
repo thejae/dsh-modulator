@@ -41,6 +41,8 @@ Before making your **first production file edit** on a complex spec (4,000+ char
 
 Every `REQ-*` clause must map to a checkout-relative `planned_test_file` (or `verification_command`) and at least one concrete edge/error/fault case that fails if the behavior is missing or subtly wrong.
 
+An invalid matrix returns an error that says what to fix. Correct the payload and submit it again before you edit. Do not rely on Modulator to stop you if you skip this step: the default engine checks the matrix you submit, not whether you submitted one.
+
 ## Phase 3: Minimal, Native Implementation
 
 - **Use native `edit` and `write` tools exclusively** for file changes. Never patch or write source/test files through `bash` (`cat <<EOF`, `sed -i`, `perl -pi`, or inline `node`/`python` file writers).
@@ -66,7 +68,7 @@ Every `REQ-*` clause must map to a checkout-relative `planned_test_file` (or `ve
 
 Before finishing:
 
-1. Inspect your full diff (`git diff` or `git diff --stat`) and verify every `REQ-*` and `Shared Contracts` obligation is actually implemented and tested (not partially wired or stubbed).
+1. Read your full diff with `git diff HEAD` (`--stat` and `--name-only` do not show the changes), re-read any untracked files it leaves out, and verify every `REQ-*` and `Shared Contracts` obligation is actually implemented and tested (not partially wired or stubbed).
 2. On complex specs where you submitted a pre-edit `matrix`, record your completion checklist via `modulator_artifact({ kind: "certification", payload })` (JSON string) after your final passing test run:
 
 ```json
@@ -87,9 +89,18 @@ Before finishing:
 }
 ```
 
+   Include every requirement ID from the matrix. The certification is rejected if an entry is missing, not verified, or has no passing command. Fix the requirement and re-run its command; never mark an unverified requirement as verified. If a gap remains, skip the certification and report the gap in `notes`.
+
 3. Call `modulator_complete_build` with:
    - `summary`: concise summary mapping changed files to verified requirements,
    - `tests_run`: array of exact verification commands you executed and observed passing,
    - `notes`: optional residual caveats or follow-ups (omit if none).
-4. If `modulator_complete_build` returns a refusal, read the refusal carefully, fix the exact gap (missing matrix, missing certification, missing test coverage, hygiene issue, or regression), re-run verification, and call `modulator_complete_build` again.
+4. If `modulator_complete_build` returns a refusal, read the refusal carefully, fix the exact gap (for example a hygiene issue, a regression, a review finding, or, with an archived v1 profile, a missing matrix or certification), re-run verification, and call `modulator_complete_build` again.
 5. Always finish by calling `modulator_complete_build`—do not stop with a prose-only reply.
+
+If an isolated review returns `needs-fix`, check each finding against the spec and the user's requests before you change code. Fix the correct ones. For each incorrect finding, include its number in `rejected_findings` and supply one of these fields alongside `finding`.
+
+- Use `requirement` to quote the exact words of the spec or user request that contradict the finding.
+- For a factual error, use `evidence` to cite a repository-relative path, a line number and at least eight exact characters from that line, for example `src/main.js:12: import { run } from './run.js'`.
+
+The user sees each rejection and must verify your interpretation of the evidence.

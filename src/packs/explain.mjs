@@ -122,8 +122,11 @@ export function formatExplain(input, options = {}) {
       const pathStr = p.source_path ? ` path=${p.source_path}` : ' path=<in-memory>';
       const statusStr = p.status ? ` [${p.status}]` : '';
       lines.push(
-        `  - ${p.pack_id} (layer=${p.layer}, v${p.version}, digest=${digestStr}${pathStr})${statusStr}`,
+        `  - ${p.pack_id} (layer=${p.layer}, v${p.version}, digest=${digestStr}${pathStr})${statusStr}${p.detected_from ? ` loaded automatically because of ${p.detected_from}` : ''}`,
       );
+    }
+    if (report.packs.some((p) => p.detected_from)) {
+      lines.push('  To load no pack automatically, set "stacks": [] in .modulator/config.json or MODULATOR_STACK=none.');
     }
   }
 

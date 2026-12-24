@@ -19,6 +19,7 @@ import {
   validateAdapterCapabilities,
   validateEvent,
 } from '../../contracts/index.mjs';
+import { parseCommaList, parseStackChoice, pickEnv } from '../env.mjs';
 import { createEngine } from '../../core/index.mjs';
 import { createDefaultRegistry } from '../../detectors/index.mjs';
 import {
@@ -53,6 +54,14 @@ export const OPENCODE_VERIFIED_CAPABILITIES = Object.freeze({
   refuse_finish: false,
   isolated_review: false,
   cancel_observation: false,
+});
+
+const HAS_TIME_LIMIT = 'OpenCode already limits every bash command to 120 seconds by default';
+/** Rules the plugin turns off itself because OpenCode already does their job. */
+export const OPENCODE_BUILT_IN_RULES = Object.freeze({
+  'limit-command-time': HAS_TIME_LIMIT,
+  'limit-root-search-time': HAS_TIME_LIMIT,
+  'limit-test-time': HAS_TIME_LIMIT,
 });
 
 const UNSUPPORTED_CAPABILITY_FLAGS = Object.freeze([
@@ -633,11 +642,6 @@ function formatModelLabel(model) {
   return 'unknown-model';
 }
 
-function parseCsvEnv(raw) {
-  if (typeof raw !== 'string' || !raw.trim()) return [];
-  return [...new Set(raw.split(',').map((s) => s.trim()).filter(Boolean))];
-}
-
 function normalizeUsage(usage) {
   const result = {};
   if (!usage || typeof usage !== 'object') return result;
@@ -664,32 +668,29 @@ function normalizeUsage(usage) {
 export function resolveOpenCodePluginConfig(ctx = {}, options = {}, env = process.env) {
   const cwd = resolve(options.cwd ?? ctx?.directory ?? ctx?.worktree ?? process.cwd());
 
-  const pickEnv = (primary, fallback) =>
-    env && Object.hasOwn(env, primary) ? env[primary] : env?.[fallback];
-
-  const rawRole = options.role ?? pickEnv('OPENCODE_MODULATOR_ROLE', 'MODULATOR_ROLE') ?? 'chat';
+  const rawRole = options.role ?? pickEnv(env, 'OPENCODE_MODULATOR_ROLE', 'MODULATOR_ROLE') ?? 'chat';
   if (!ROLE_SET.has(rawRole)) {
     throw new Error(
       `Invalid OPENCODE_MODULATOR_ROLE "${rawRole}": expected chat, build, or review`,
     );
   }
 
-  const rawMode = options.mode ?? pickEnv('OPENCODE_MODULATOR_MODE', 'MODULATOR_MODE') ?? null;
+  const rawMode = options.mode ?? pickEnv(env, 'OPENCODE_MODULATOR_MODE', 'MODULATOR_MODE') ?? null;
   if (rawMode !== null && !RUN_MODE_SET.has(rawMode)) {
     throw new Error(
       `Invalid OPENCODE_MODULATOR_MODE "${rawMode}": expected active, silent, or off`,
     );
   }
 
-  const envStacks = parseCsvEnv(pickEnv('OPENCODE_MODULATOR_STACK', 'MODULATOR_STACK'));
-  const optStacks = Array.isArray(options.stacks) ? options.stacks : [];
-  const stacks = [...new Set([...optStacks, ...envStacks])];
+  const envStacks = parseStackChoice(pickEnv(env, 'OPENCODE_MODULATOR_STACK', 'MODULATOR_STACK'));
+  const optStacks = Array.isArray(options.stacks) ? options.stacks : null;
+  const stacks = optStacks || envStacks ? [...new Set([...(optStacks ?? []), ...(envStacks ?? [])])] : null;
 
-  const envDisabled = parseCsvEnv(pickEnv('OPENCODE_MODULATOR_DISABLE_RULES', 'MODULATOR_DISABLE_RULES'));
+  const envDisabled = parseCommaList(pickEnv(env, 'OPENCODE_MODULATOR_DISABLE_RULES', 'MODULATOR_DISABLE_RULES'));
   const optDisabled = Array.isArray(options.disabledRules) ? options.disabledRules : [];
   const disabledRules = [...new Set([...optDisabled, ...envDisabled])];
 
-  const rawStateEnv = pickEnv('OPENCODE_MODULATOR_STATE_DIR', 'MODULATOR_STATE_DIR');
+  const rawStateEnv = pickEnv(env, 'OPENCODE_MODULATOR_STATE_DIR', 'MODULATOR_STATE_DIR');
   const stateDir = resolve(
     options.stateDir ??
       (typeof rawStateEnv === 'string' && rawStateEnv.trim()
@@ -770,7 +771,7 @@ export function createOpenCodeHookController({
         seq: 0,
         turnCallIndex: 0,
         awaitingNextTurn: false,
-        lastDiffReadSha: null,
+        diffReads: new Map(),
         pendingUsage: {},
         usageByMessage: new Map(),
         openCalls: new Map(),
@@ -938,6 +939,7 @@ export function createOpenCodeHookController({
     rawText,
     isError,
     exitCode,
+    outputTruncated = false,
   }) {
     const pathVal = extractOpenCodePath(args, st.cwd) ?? tracked?.path;
     const commandVal = extractOpenCodeCommand(toolName, args) ?? tracked?.command;
@@ -953,18 +955,13 @@ export function createOpenCodeHookController({
       isError,
       exitCode,
       outputExcerpt: outputSummary.output_excerpt,
+      outputText: rawText,
       elapsedMs: elapsedMs(st),
       maxElapsedMs,
-      diffReadSha: st.lastDiffReadSha,
-      diffOutput: outputSummary.truncated ? null : rawText,
+      diffReads: st.diffReads,
+      diffOutput: rawText,
+      diffTruncated: outputTruncated,
     });
-
-    if (observations.git) {
-      st.lastDiffReadSha =
-        observations.git.diff_read_sha256 === observations.git.diff_sha256
-          ? (observations.git.diff_sha256 ?? null)
-          : null;
-    }
 
     const turnForResult = tracked?.turn ?? Math.max(1, st.turn);
     const effectiveTurnCount =
@@ -1161,6 +1158,7 @@ export function createOpenCodeHookController({
       rawText,
       isError,
       exitCode,
+      outputTruncated: output?.metadata?.truncated === true,
     });
 
     if (currentMode !== 'active' || notes.length === 0) return;
@@ -1345,6 +1343,7 @@ export async function createOpenCodePluginRuntime(ctx = {}, options = {}, env = 
     packsDir: config.packsDir,
     repoPath,
     stacks: config.stacks,
+    detectStacks: config.stacks === null,
     includeUniversal: config.includeUniversal,
     registry,
     includeFailedTeamPacks: true,
@@ -1401,6 +1400,7 @@ export async function createOpenCodePluginRuntime(ctx = {}, options = {}, env = 
     interactive: false,
     disabledRules: mergedDisabledRules,
     disabledRulesSource: 'opencode-config',
+    builtInRules: OPENCODE_BUILT_IN_RULES,
     repoBudgets: discovery.config?.budgets ?? null,
     sessionId: 'opencode-activation',
   });
@@ -1419,7 +1419,7 @@ export async function createOpenCodePluginRuntime(ctx = {}, options = {}, env = 
       const loadedDigests = new Set(
         resolution.packs.filter((p) => p.status === 'loaded').map((p) => p.digest),
       );
-      const loadedPacks = discovery.packs.filter((p) => loadedDigests.has(p.digest));
+      const loadedPacks = discovery.packs.filter((p) => loadedDigests.has(p.digest) && !p.detected_from);
       const compat = computeOpenCodeCompatibleDisables(loadedPacks, baseCapabilities);
       if (compat.disabled_rules.length > 0) {
         hint =
@@ -1445,7 +1445,7 @@ export async function createOpenCodePluginRuntime(ctx = {}, options = {}, env = 
   const engine = createEngine({
     packs: selectedPacks.map((p) => p.pack),
     approvedTeamDigests: selectedPacks.filter((p) => p.layer === 'team').map((p) => p.digest),
-    disabledRules: mergedDisabledRules,
+    disabledRules: [...mergedDisabledRules, ...resolution.builtInRules],
     registry,
     capabilities: effectiveCapabilities,
     mode: effectiveMode,

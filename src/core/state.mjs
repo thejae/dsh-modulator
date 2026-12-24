@@ -50,6 +50,7 @@ export function createSessionState(sessionId) {
     turnCallIds: new Map(),
     openToolCalls: new Set(),
     editedPaths: new Set(),
+    hasUncommittedChanges: false,
     lastDiffSha256: null,
     lastHeadSha: null,
     lastChangedFiles: null,
@@ -83,6 +84,8 @@ export function createSessionState(sessionId) {
       reviewSessions: 0,
       retryCount: 0,
     },
+    deferredTriggers: new Set(),
+    deferredObserverTriggers: new Set(),
     obligations: new Map(),
     supersededRevisions: new Map(),
     observerObligations: new Map(),
@@ -224,12 +227,15 @@ export function updateSessionFromEvent(session, event, { chargeReviewsAndRetries
       if (event.path) {
         session.editedPaths.add(event.path);
       }
+      session.hasUncommittedChanges = true;
       session.lastDiffSha256 = null;
       session.lastChangedFiles = null;
     }
   }
 
   const git = event.observations?.git;
+  // Git also sees shell edits and can confirm when the workspace is clean again.
+  if (typeof git?.dirty === 'boolean') session.hasUncommittedChanges = git.dirty;
   if (git?.head_sha && git.head_sha !== session.lastHeadSha) {
     if (session.lastHeadSha) {
       session.lastDiffSha256 = null;
@@ -247,7 +253,7 @@ export function updateSessionFromEvent(session, event, { chargeReviewsAndRetries
   if (review) {
     // The reviewer sees a frozen snapshot, even if the builder has moved on.
     if (review.verdict === 'pass' || review.verdict === 'needs-fix') {
-      session.lastReviewDiffSha256 = session.pendingReview?.diffSha256 ?? git?.diff_sha256 ?? session.lastReviewDiffSha256;
+      session.lastReviewDiffSha256 = session.pendingReview?.diffSha256 ?? git?.review_sha256 ?? git?.diff_sha256 ?? session.lastReviewDiffSha256;
     }
     session.pendingReview = null;
   }

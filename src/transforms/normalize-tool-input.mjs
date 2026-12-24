@@ -257,6 +257,18 @@ function applyInputTransform(transform) {
   };
 }
 
+/**
+ * Set the `bash` tool's `timeout` (seconds) unless the call already has one,
+ * including an invalid one, which the tool reports to the model itself.
+ *
+ * @param {object} input
+ * @param {{ seconds?: number }} [params]
+ */
+export function limitCommandTime(input = {}, params = {}) {
+  if (typeof input.command !== 'string' || Object.hasOwn(input, 'timeout')) return input;
+  return { ...input, timeout: params?.seconds ?? 600 };
+}
+
 export const NORMALIZE_TOOL_INPUT_TRANSFORM = Object.freeze({
   name: 'normalize_tool_input',
   description:
@@ -282,4 +294,14 @@ export const WIDEN_SMALL_READ_TRANSFORM = Object.freeze({
     max_file_lines: { type: 'integer', min: 50, max: 10000 },
   },
   apply: applyInputTransform(widenSmallRead),
+});
+
+export const LIMIT_COMMAND_TIME_TRANSFORM = Object.freeze({
+  name: 'limit_command_time',
+  description: 'Adds a time limit in seconds (`seconds`, default 600) to a shell call that has none.',
+  targets: ['input'],
+  params: {
+    seconds: { type: 'integer', min: 1, max: 86400 },
+  },
+  apply: limitCommandTime,
 });

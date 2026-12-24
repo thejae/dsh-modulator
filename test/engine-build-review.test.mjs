@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createModulatorSession } from '../src/engine.mjs';
+import { checkProtocolArtifact } from '../src/junior-protocol.mjs';
 
 const DEEPSEEK_PROFILE = JSON.parse(
   readFileSync(new URL('../profiles/deepseek-official-v2.profile.json', import.meta.url), 'utf8'),
@@ -474,5 +475,52 @@ test('cross-model review gates: verify_runtime_claim, require_reachable_witness,
     assert.ok(r4.refusal.includes('Dev record: missed 3 subtle production regressions.'));
   } finally {
     rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+// node --test --test-name-pattern='certification without a matrix' test/engine-build-review.test.mjs
+test('certification without a matrix is checked against its own entries', () => {
+  const valid = JSON.parse(makeValidCertificationPayload());
+  const check = (entries) => checkProtocolArtifact('certification', JSON.stringify({ ...valid, verified_requirements: entries }));
+  const [entry] = valid.verified_requirements;
+
+  assert.equal(check([entry]).ok, true);
+  for (const [entries, expected] of [
+    [[], /must list at least one requirement/],
+    [[{ ...entry, req_id: '  ' }], /missing req_id/],
+    [[{ ...entry, req_id: 42 }], /missing req_id/],
+    [[{ ...entry, req_id: undefined }], /verified_requirements\[0\] missing req_id/],
+    [[entry, { ...entry, req_id: 'REQ-2', last_run_passed: false }], /REQ-2 is not certified verified/],
+  ]) {
+    const result = check(entries);
+    assert.equal(result.ok, false);
+    assert.match(result.summary, expected);
+  }
+});
+
+// node --test --test-name-pattern='markdown matrix header' test/engine-build-review.test.mjs
+test('markdown matrix header is not counted as a requirement', () => {
+  const table = (header) => `${header}\n| --- | --- | --- | --- |\n| REQ-1 | Reject an empty name | empty string | test/name.test.mjs |`;
+  for (const header of ['| Requirement | Behavior | Edge cases | Test file |', '| ID | Clause | Edge cases | Test file |']) {
+    assert.deepEqual(checkProtocolArtifact('matrix', table(header)).requirementIds, ['REQ-1']);
+  }
+});
+
+// node --test --test-name-pattern='v2 normalizes' test/engine-build-review.test.mjs
+test('v2 normalizes shorthand without accepting empty cases or unproven passes', () => {
+  const matrix = edge_or_fault_cases => checkProtocolArtifact('matrix', JSON.stringify({
+    requirements: [{ id: 'R', clause: 'Reject bad input', edge_or_fault_cases, verification_command: 'npm test' }],
+  }));
+  assert.deepEqual(matrix('timeout').value.requirements[0].edge_or_fault_cases, ['timeout']);
+  for (const bad of [' ', [null], [' ']]) assert.equal(matrix(bad).ok, false);
+  const doc = JSON.parse(makeValidCertificationPayload());
+  const [entry] = doc.verified_requirements;
+  const certify = changes => checkProtocolArtifact('certification', JSON.stringify({
+    ...doc, verified_requirements: [{ ...entry, ...changes }],
+  }));
+  for (const status of ['pass', 'passed']) {
+    assert.equal(certify({ status }).value.verified_requirements[0].status, 'verified');
+    assert.equal(certify({ status, last_run_passed: false }).ok, false);
+    assert.equal(certify({ status, last_run_command: ' ' }).ok, false);
   }
 });

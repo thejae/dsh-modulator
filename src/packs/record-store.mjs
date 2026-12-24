@@ -330,7 +330,7 @@ export function describeDataFlow({
   if (mode === 'active') {
     disclosedItems.push('selected rule messages (tell/refuse)');
     if (includeFileExcerpts) disclosedItems.push('bounded interpolated file excerpts & error snippets');
-    if (includeReviewInputs) disclosedItems.push('isolated review subsession prompts and diff inputs');
+    if (includeReviewInputs) disclosedItems.push('isolated review inputs: attached spec, your messages in the session, the build report and the diff');
   }
 
   return {

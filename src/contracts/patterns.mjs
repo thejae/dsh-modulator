@@ -44,8 +44,18 @@ export function globMatch(pattern, targetPath) {
 export function commandMatch(pattern, command) {
   if (typeof pattern !== 'string' || typeof command !== 'string') return false;
   if (!pattern.length) return false;
-  const regexStr = '^' + escapeRegex(pattern).replace(/\*/g, '.*') + '$';
-  return new RegExp(regexStr, 's').test(command);
+  const [head, ...parts] = pattern.split('*');
+  if (!parts.length) return command === pattern;
+  const tail = parts.pop();
+  if (!command.startsWith(head) || !command.endsWith(tail)) return false;
+  // Taking the first match of each part keeps the time linear, unlike a regular expression.
+  let at = head.length;
+  for (const part of parts) {
+    const found = command.indexOf(part, at);
+    if (found < 0) return false;
+    at = found + part.length;
+  }
+  return at <= command.length - tail.length;
 }
 
 /**

@@ -23,16 +23,19 @@ import {
   REVIEW_OUTCOME_VERDICT_SET,
 } from '../../contracts/index.mjs';
 import {
+  captureFileExcerpt,
   captureGitObservation,
   isPathOutsideCheckout,
 } from './observations.mjs';
 
 const DEFAULT_GIT_TIMEOUT_MS = 10_000;
 const DEFAULT_GIT_MAX_BUFFER = 8 * 1024 * 1024;
+export const REVIEW_OPT_OUT_REASON = 'Additional review calls disabled by configuration';
 
 function runGit(cwd, args, options = {}) {
   return execFileSync('git', args, {
     cwd,
+    env: options.env,
     encoding: options.binary ? 'buffer' : 'utf8',
     timeout: options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS,
     maxBuffer: options.maxBuffer ?? DEFAULT_GIT_MAX_BUFFER,
@@ -82,6 +85,7 @@ export function createIsolatedWorkspace({
   cwd,
   scratchDir = null,
   sessionId = 'session',
+  baseSha = null,
   preferWorktree = true,
   timeoutMs = DEFAULT_GIT_TIMEOUT_MS,
 }) {
@@ -103,15 +107,22 @@ export function createIsolatedWorkspace({
     if (useGit) {
       // A linked worktree on the builder shares refs, hooks and config. Fetch
       // just the base commit into a private repository owned by this review.
+      // Everything the build changed since then, committed or not, is uncommitted
+      // in the copy, so `git diff HEAD` shows all of it.
+      const base = baseSha ?? git.head_sha;
       const repo = join(containerPath, 'repo.git');
-      runGit(containerPath, ['init', '--bare', '--template=', repo], { timeoutMs });
-      runGit(repo, ['fetch', '--no-tags', '--depth=1', root, git.head_sha], { timeoutMs });
-      runGit(repo, ['worktree', 'add', '--detach', workspace, git.head_sha], { timeoutMs });
+      // A hook may have exported the builder's index or Git directory.
+      const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+      runGit(containerPath, ['init', '--bare', '--template=', repo], { timeoutMs, env });
+      runGit(repo, ['config', 'core.autocrlf', 'false'], { timeoutMs, env });
+      // Older protocols refuse a commit that no ref points to.
+      runGit(repo, ['-c', 'protocol.version=2', 'fetch', '--no-tags', '--depth=1', root, base], { timeoutMs, env });
+      runGit(repo, ['worktree', 'add', '--detach', workspace, base], { timeoutMs, env });
       const patch = runGit(root, [
-        'diff', '--no-ext-diff', '--no-textconv', '--binary', git.head_sha, '--',
+        'diff', '--no-ext-diff', '--no-textconv', '--binary', base, '--',
       ], { timeoutMs, binary: true });
       if (patch.length) {
-        runGit(workspace, ['apply', '--whitespace=nowarn'], { timeoutMs, input: patch });
+        runGit(workspace, ['apply', '--whitespace=nowarn'], { timeoutMs, env, input: patch });
       }
 
       for (const path of git.untracked_files) {
@@ -125,6 +136,9 @@ export function createIsolatedWorkspace({
         mkdirSync(dirname(dest), { recursive: true });
         cpSync(src, dest, { verbatimSymlinks: true, force: false, errorOnExist: true });
       }
+      // The copy contains only the base, patch and non-ignored untracked files.
+      // Include additions in git diff HEAD even if a new ignore rule matches a committed path.
+      runGit(workspace, ['add', '--intent-to-add', '--all', '--force'], { timeoutMs, env });
     } else {
       cpSync(root, workspace, {
         recursive: true,
@@ -219,6 +233,55 @@ function normalizeFindings(rawFindings) {
   return findings;
 }
 
+// A `needs-fix` verdict without findings still leaves its summary to answer.
+export function listFindings(reviewResult) {
+  return reviewResult.findings?.length
+    ? reviewResult.findings
+    : [{ severity: 'blocking', summary: reviewResult.summary || 'No detail given.' }];
+}
+
+export function describeFinding(reviewResult, number) {
+  const f = listFindings(reviewResult)[number - 1];
+  const loc = f.path ? ` (${f.path}${f.line ? `:${f.line}` : ''})` : '';
+  return `${number}. [${f.severity}]${f.id ? ` ${f.id}` : ''}${loc}: ${f.summary}`;
+}
+
+/** Numbers of the findings a builder must fix or reject: the blocking ones, or all when none is blocking. */
+export function findingsToAnswer(reviewResult) {
+  const findings = listFindings(reviewResult);
+  const blocking = findings.some(f => f.severity === 'blocking');
+  return findings.flatMap((f, i) => !blocking || f.severity === 'blocking' ? [i + 1] : []);
+}
+
+// Shorter text, such as a bare REQ-1, would match without saying what the requirement is.
+const MIN_QUOTE_LENGTH = 8;
+
+function plainText(text) {
+  return String(text ?? '').toLowerCase().replace(/["'“”‘’`*]/g, '').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Whether `quote` is text from what the user asked for. This proves that the
+ * requirement exists, not that a finding contradicts it: the user judges that.
+ */
+export function quotesRequirement(quote, requirements) {
+  // Builders write "REQ-1: ..." although the spec has the ID in a heading.
+  const text = plainText(quote).replace(/^req-[\w.-]+\W*/, '').replace(/[\s.,;:…]+$/, '');
+  const sources = Array.isArray(requirements) ? requirements : [requirements];
+  return text.length >= MIN_QUOTE_LENGTH && sources.some(source => plainText(source).includes(text));
+}
+
+// Check that the cited source exists. The user judges whether it disproves the finding.
+export function citesSource(root, evidence) {
+  if (typeof evidence !== 'string' || /[\x00-\x1f\x7f]/.test(evidence)) return false;
+  const match = /^([^:]+):([1-9]\d*):(.+)$/.exec(evidence);
+  if (!match) return false;
+  const [, path, line, fragment] = match;
+  if (isAbsolute(path) || fragment.trim().length < MIN_QUOTE_LENGTH) return false;
+  const { excerpt } = captureFileExcerpt(root, path, { startLine: Number(line), maxLines: 1 });
+  return excerpt?.start_line === Number(line) && excerpt.content.includes(fragment.trim());
+}
+
 /**
  * Build a concise repair prompt from a structured `review_result` for returning
  * findings to the builder session.
@@ -229,16 +292,13 @@ export function formatReviewFindingsForBuilder(reviewResult) {
   const lines = [];
   if (reviewResult.verdict === 'needs-fix') {
     lines.push(
-      `[modulator review: needs-fix] Reviewer (${reviewResult.reviewer_session_id}) found issues to repair before finishing:`,
+      `[modulator review: needs-fix] Reviewer (${reviewResult.reviewer_session_id}) reported these problems:`,
     );
-    for (const f of reviewResult.findings ?? []) {
-      const loc = f.path ? ` (${f.path}${f.line ? `:${f.line}` : ''})` : '';
-      lines.push(`- [${f.severity}]${f.id ? ` ${f.id}` : ''}${loc}: ${f.summary}`);
-    }
+    listFindings(reviewResult).forEach((_, i) => lines.push(describeFinding(reviewResult, i + 1)));
     if (reviewResult.summary) {
       lines.push(`Summary: ${reviewResult.summary}`);
     }
-    lines.push('Fix the findings above, re-verify your changes, and attempt completion again.');
+    lines.push('The reviewer can be wrong. Before you change code, check each finding against the spec and the user\'s requests. Fix the findings that are correct, re-verify your changes, and attempt completion again.');
     return lines.join('\n');
   }
   lines.push(
@@ -269,6 +329,7 @@ export async function runIsolatedReview({
   allowReviewCalls = true,
   prompt = '',
   reviewBrief = null,
+  baseSha = null,
   budgetLimits = {},
   spentMs = 0,
   spentUsd = 0,
@@ -283,7 +344,7 @@ export async function runIsolatedReview({
       ok: false,
       delivered: false,
       optOut: true,
-      failure_reason: 'Additional review calls disabled by configuration',
+      failure_reason: REVIEW_OPT_OUT_REASON,
       review_result: null,
       elapsed_ms: 0,
       spend_usd: 0,
@@ -393,6 +454,7 @@ export async function runIsolatedReview({
       cwd,
       scratchDir,
       sessionId: reviewerSessionId,
+      baseSha,
       preferWorktree,
     });
   } catch (err) {

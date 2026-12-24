@@ -87,13 +87,16 @@ export const UNIVERSAL_REVIEW_DETECTORS = Object.freeze([
 
   Object.freeze({
     name: 'nothing_executed',
-    description: 'Matches when total tool calls reach `min` and no code/test/probe has been executed yet.',
+    description:
+      'Matches when total tool calls reach `min` and no code/test/probe has been executed yet. Never matches when the adapter reports that the session has no shell tool.',
     events: ['tool_result'],
     supportsExpect: false,
     params: {
       min: { type: 'integer', min: 1, max: 1000 },
     },
     run: (event, state, paramsOrOrigin) => {
+      // Only Pi reports its tools. Without the fact, assume the session has a shell.
+      if (event?.observations?.facts?.has_shell === false) return detectorResult(false);
       const min = extractParams(paramsOrOrigin).min ?? 4;
       const total = getTotalToolCalls(event, state);
       if (total === null) {

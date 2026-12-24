@@ -1,6 +1,7 @@
 // Universal build & chat detectors for Pi Modulator v2.
 // Pure, deterministic, zero external deps, zero live I/O/git/clock/network/model calls.
 
+import { createHash } from 'node:crypto';
 import {
   EDIT_TOOLS,
   LOOKUP_TOOLS,
@@ -30,6 +31,15 @@ import {
   testRunPassed,
   unknownResult,
 } from './helpers.mjs';
+import { testCaseName, testCheckKey } from '../shell-command.mjs';
+
+// Match the revision recorded by the shell adapters on a clean checkout.
+function observedTestRevision(event) {
+  if (hasMissingObservation(event, ['git'])) return null;
+  const git = event?.observations?.git;
+  if (git?.dirty !== false || git.diff_sha256) return git?.diff_sha256;
+  return git.head_sha ? 'sha256:' + createHash('sha256').update(git.head_sha).digest('hex') : null;
+}
 
 function extractNearbyFact(event) {
   const obs = event?.observations;
@@ -65,6 +75,10 @@ function extractCurrentExcerptFact(event) {
   return null;
 }
 
+function caseNames(lines) {
+  return new Set((lines ?? []).map(testCaseName).filter(Boolean));
+}
+
 function checkOutputSize(event, minBytes, minLines) {
   const bytes =
     typeof event?.output_bytes === 'number'
@@ -86,6 +100,13 @@ function checkOutputSize(event, minBytes, minLines) {
     return unknownResult();
   }
   return detectorResult(false);
+}
+
+// Any `timeout` counts, including an invalid one, which the tool reports to the model itself.
+function lacksTimeLimit(event, fact) {
+  if (!SHELL_TOOLS.has(event?.tool) || Object.hasOwn(event.input ?? {}, 'timeout')) return detectorResult(false);
+  const unlimited = event.observations?.facts?.[fact];
+  return typeof unlimited === 'boolean' ? detectorResult(unlimited) : unknownResult();
 }
 
 export const UNIVERSAL_BUILD_DETECTORS = Object.freeze([
@@ -333,6 +354,33 @@ export const UNIVERSAL_BUILD_DETECTORS = Object.freeze([
   }),
 
   Object.freeze({
+    name: 'root_search_unlimited',
+    description:
+      'Matches a shell call that searches the whole disk with `find /` and has no time limit. Commands that also run something which may need longer match another detector.',
+    events: ['tool_call'],
+    supportsExpect: false,
+    run: (event) => lacksTimeLimit(event, 'unlimited_root_search'),
+  }),
+
+  Object.freeze({
+    name: 'test_run_unlimited',
+    description:
+      'Matches a shell call that runs tests, lint, type checks or an inline script without a time limit, set through the tool or with `timeout`.',
+    events: ['tool_call'],
+    supportsExpect: false,
+    run: (event) => lacksTimeLimit(event, 'unlimited_test_run'),
+  }),
+
+  Object.freeze({
+    name: 'command_unlimited',
+    description:
+      'Matches any other shell call without a time limit, except database migrations and commands that start a background process.',
+    events: ['tool_call'],
+    supportsExpect: false,
+    run: (event) => lacksTimeLimit(event, 'unlimited_command'),
+  }),
+
+  Object.freeze({
     name: 'long_shell_output',
     description: 'Matches verbose shell tool outputs exceeding `min_lines` or `min_bytes`.',
     events: ['tool_result'],
@@ -436,7 +484,8 @@ export const UNIVERSAL_BUILD_DETECTORS = Object.freeze([
       if (!match || typeof match.parse_ok !== 'boolean') {
         return unknownResult();
       }
-      return detectorResult(match.parse_ok === true && match.truncated !== true);
+      // `truncated` describes the excerpt. The adapter parsed the whole file.
+      return detectorResult(match.parse_ok);
     },
   }),
 
@@ -461,40 +510,37 @@ export const UNIVERSAL_BUILD_DETECTORS = Object.freeze([
       const minRegressions = extractParams(paramsOrOrigin).min_regressions ?? 2;
       const allRuns = collectTestRuns(event, state);
 
-      const seenPassedCases = new Set(Array.isArray(state?.passedTestCases) ? state.passedTestCases : []);
-      const seenPassedCommands = new Set(Array.isArray(state?.passedTestCommands) ? state.passedTestCommands : []);
-      const caseFailCounts = new Map();
-      const cmdFailCounts = new Map();
-
+      // Per check: failures of each case since it last passed, with null for the whole check.
+      // A name has an entry only after it passed in that check. Names are not compared across
+      // checks because another test file can contain a new test with the same name.
+      const failsByCheck = new Map();
       for (const { run } of allRuns) {
-        for (const c of run.passed_cases ?? []) {
-          seenPassedCases.add(c);
-          caseFailCounts.set(c, 0);
+        const check = testCheckKey(run.command);
+        if (!failsByCheck.has(check)) failsByCheck.set(check, new Map());
+        const fails = failsByCheck.get(check);
+        const passedNames = caseNames(run.passed_cases);
+        const failedNames = caseNames(run.failed_cases);
+        if (testRunPassed(run)) passedNames.add(null);
+        // A run that lists failed cases can contain only new tests that never passed.
+        else if (run.passed === false && !run.failed_cases?.length) failedNames.add(null);
+
+        for (const name of failedNames) {
+          // Two tests share this name, so an earlier pass can belong to the other one.
+          if (passedNames.has(name)) fails.delete(name);
+          else if (fails.has(name)) fails.set(name, fails.get(name) + 1);
         }
-        for (const c of run.failed_cases ?? []) {
-          if (seenPassedCases.has(c)) {
-            caseFailCounts.set(c, (caseFailCounts.get(c) ?? 0) + 1);
-          }
-        }
-        if (testRunPassed(run)) {
-          seenPassedCommands.add(run.command);
-          cmdFailCounts.set(run.command, 0);
-        } else if (run.passed === false && seenPassedCommands.has(run.command) && (run.failed_cases ?? []).length === 0) {
-          cmdFailCounts.set(run.command, (cmdFailCounts.get(run.command) ?? 0) + 1);
+        for (const name of passedNames) {
+          if (!failedNames.has(name)) fails.set(name, 0);
         }
       }
 
       const regressed = new Set();
       for (const run of currentRuns) {
-        for (const c of run.failed_cases ?? []) {
-          if ((caseFailCounts.get(c) ?? 0) >= minRegressions) {
-            regressed.add(c);
-          }
-        }
-        if (run.passed === false && (run.failed_cases ?? []).length === 0) {
-          if ((cmdFailCounts.get(run.command) ?? 0) >= minRegressions) {
-            regressed.add(run.command);
-          }
+        if (run.passed === null) continue;
+        const fails = failsByCheck.get(testCheckKey(run.command));
+        const failedNames = run.failed_cases?.length ? caseNames(run.failed_cases) : [null];
+        for (const name of failedNames) {
+          if ((fails.get(name) ?? 0) >= minRegressions) regressed.add(name ?? run.command);
         }
       }
 
@@ -514,24 +560,38 @@ export const UNIVERSAL_BUILD_DETECTORS = Object.freeze([
       if (isCancelledOrTimedOut(event)) return unknownResult();
       if (hasMissingObservation(event, ['test_runs'])) return unknownResult();
 
-      const currentRev = getLatestDiffSha256(event, state);
+      const currentRev = event.observations?.git?.dirty === false
+        ? observedTestRevision(event) : getLatestDiffSha256(event, state);
       if (!currentRev) return unknownResult();
       const origin = extractOrigin(state, paramsOrOrigin);
       const runs = collectTestRuns(event, state).filter(({ event: ev }) =>
         origin?.seq == null || ev.seq > origin.seq);
       if (runs.length === 0) return unknownResult();
 
-      const latest = latestRunsForRevision(runs, currentRev, (run) =>
-        JSON.stringify([run.command, run.target]));
+      // Mix records the input digest used by the Elixir gate. Count that
+      // evidence only if both the Git diff and the Elixir inputs still match.
+      const inputs = event.observations?.facts?.elixir_input_digest;
+      const revisions = runs.map(entry => {
+        const { event: observed, run } = entry;
+        if (!inputs || run.revision_sha256 !== inputs || observedTestRevision(observed) !== currentRev) return entry;
+        const facts = observed.observations.facts;
+        if (facts?.elixir_input_digest !== inputs || !Object.hasOwn(facts, 'elixir_check_verified')) return entry;
+        if (run.passed && !(facts.elixir_check_verified && facts.elixir_check_digest === inputs)) return entry;
+        return { ...entry, run: { ...run, revision_sha256: currentRev } };
+      });
+      const latest = latestRunsForRevision(revisions, currentRev, (run) =>
+        JSON.stringify([testCheckKey(run.command), run.target]));
       const status = latestRunStatus(latest);
       if (!status.matched) return status;
+      const relevant = origin?.command
+        ? latest.filter(({ run }) => testCheckKey(run.command) === testCheckKey(origin.command))
+        : latest;
+      if (!relevant.length) return detectorResult(false);
       if (Array.isArray(origin?.regressed_cases) && origin.regressed_cases.length > 0) {
-        const passedCases = new Set(latest.flatMap(({ run }) => run.passed_cases ?? []));
-        if (passedCases.size === 0) return unknownResult();
-        return detectorResult(origin.regressed_cases.every((c) => passedCases.has(c)));
-      }
-      if (origin?.command && !latest.some(({ run }) => run.command === origin.command)) {
-        return detectorResult(false);
+        const passedCases = caseNames(relevant.flatMap(({ run }) => run.passed_cases ?? []));
+        const required = origin.regressed_cases.map(testCaseName);
+        if (passedCases.size === 0 || required.includes(null)) return unknownResult();
+        return detectorResult(required.every((name) => passedCases.has(name)));
       }
       return detectorResult(true);
     },
@@ -612,7 +672,7 @@ export const UNIVERSAL_BUILD_DETECTORS = Object.freeze([
 
   Object.freeze({
     name: 'diff_not_reviewed',
-    description: 'Matches a build finish attempt whose current diff revision has not yet been reviewed.',
+    description: 'Matches a build finish attempt whose changes, committed or not, have not yet been reviewed.',
     events: ['finish'],
     supportsExpect: false,
     run: (event, state) => {
@@ -622,10 +682,17 @@ export const UNIVERSAL_BUILD_DETECTORS = Object.freeze([
 
       const git = event?.observations?.git;
       if (!git) return unknownResult();
-      if (git.dirty === false && (git.diff_lines === 0 || !git.diff_sha256)) {
-        return detectorResult(false);
+      // Commits without a usable starting point leave work that no review covered.
+      const nothingElse = git.unreviewable_commits === true ? unknownResult() : detectorResult(false);
+      // A restore can leave a diff against HEAD but no change against the build base.
+      if (git.review_base_sha && !git.review_sha256) return nothingElse;
+      // Hosts that do not track the build's commits report only uncommitted changes.
+      const revisionOf = (g) => g?.review_sha256 ?? g?.diff_sha256;
+      const revision = revisionOf(git);
+      if (git.dirty === false && !git.review_sha256 && (git.diff_lines === 0 || !revision)) {
+        return nothingElse;
       }
-      if (typeof git.diff_sha256 !== 'string' || !git.diff_sha256) {
+      if (typeof revision !== 'string' || !revision) {
         return unknownResult();
       }
 
@@ -635,8 +702,8 @@ export const UNIVERSAL_BUILD_DETECTORS = Object.freeze([
       ) {
         return detectorResult(false);
       }
-      if (state?.reviewedDiffSha256 === git.diff_sha256) {
-        return detectorResult(false);
+      if (state?.reviewedDiffSha256 === revision) {
+        return nothingElse;
       }
       const history = getHistoryEvents(state);
       const alreadyReviewed = history.some(
@@ -644,10 +711,10 @@ export const UNIVERSAL_BUILD_DETECTORS = Object.freeze([
           ev &&
           ev.type === 'finish' && ev.seq < event.seq &&
           !isCancelledOrTimedOut(ev) &&
-          ev.observations?.git?.diff_sha256 === git.diff_sha256 &&
+          revisionOf(ev.observations?.git) === revision &&
           (ev.review_result?.verdict === 'pass' || ev.review_result?.verdict === 'needs-fix'),
       );
-      return detectorResult(!alreadyReviewed);
+      return alreadyReviewed ? nothingElse : detectorResult(true);
     },
   }),
 

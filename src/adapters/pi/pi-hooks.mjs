@@ -27,18 +27,26 @@ import {
   SCHEMA_VERSIONS,
   validateEvent,
 } from '../../contracts/index.mjs';
+import { captureReviewScope, markHead } from './session-commits.mjs';
 import {
+  captureGitObservation,
   captureObservationsForEvent,
   captureOutputSummary,
+  captureStackObservations,
   checkoutRoot,
-  computeTsInputDigest,
+  isGitDiffCommand,
   isPathOutsideCheckout,
-  isVerificationCommand,
   sha256Prefixed,
 } from './observations.mjs';
+import { citesSource, describeFinding, findingsToAnswer, quotesRequirement, REVIEW_OPT_OUT_REASON } from './isolated-review.mjs';
+import { createStackSession, finishStackEvidence } from '../stack-session.mjs';
+import { SHELL_TOOLS } from '../../detectors/helpers.mjs';
+import { powerShellToPosix, readPowerShellResult } from '../../shell-command.mjs';
 
 const RE_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const RE_PHASE = /^[a-z0-9][a-z0-9._:-]{0,63}$/;
+// Pi reports a stopped command only as the last line of an error without an exit code.
+const RE_COMMAND_TIMED_OUT = /(?:^|\n)Command timed out after [\d.]+ seconds(?:\. The shell exited with code [^\n]*)?$/;
 
 /**
  * Compute a collision-free, cross-platform-safe filename for a session's live v2 events JSONL,
@@ -218,7 +226,7 @@ export function createPiEventStore({ stateDir, eventsDir = null, repoPath = proc
 }
 
 // A shared prefix must not merge two long provider call IDs.
-function boundedCallId(id) {
+export function boundedCallId(id) {
   const value = String(id);
   return value.length > 128 ? sha256Prefixed(value) : value;
 }
@@ -264,18 +272,29 @@ function extractTextFromContent(content) {
     .join('\n');
 }
 
-function extractPathFromInput(input) {
+export function extractPathFromInput(input) {
   if (!input || typeof input !== 'object') return undefined;
   const candidate = input.path ?? input.file ?? input.file_path ?? input.target;
   return typeof candidate === 'string' && candidate.length > 0 ? candidate.slice(0, 4096) : undefined;
 }
 
-function extractCommandFromInput(toolName, input) {
+export function extractCommandFromInput(toolName, input) {
   if (!input || typeof input !== 'object') return undefined;
   if (toolName !== 'bash' && typeof input.command !== 'string') return undefined;
   return typeof input.command === 'string' && input.command.length > 0
     ? input.command.slice(0, 32768)
     : undefined;
+}
+
+// Rules and checks know one shell tool, `bash`. Pi's `powershell` takes the same input and returns
+// the same result, so only its commands need another reading.
+function shellToolName(hostTool) {
+  return hostTool === 'powershell' ? 'bash' : hostTool;
+}
+
+/** The command in the syntax that the checks read, or null when its effect is not known. */
+function readableCommand(hostTool, command) {
+  return hostTool === 'powershell' && command ? powerShellToPosix(command) : command ?? null;
 }
 
 function syncMutatedInput(target, normalized) {
@@ -356,9 +375,14 @@ export function createPiHookController({
   onEventError = null,
   retainEvents = true,
   observeTypeScript = true,
+  observeElixir = true,
+  stackRoles = null, // Roles that need stack digests. Null means every role.
   initialSeq = 0,
+  getActiveTools = null, // Names of the tools the model can call now. Omit when unknown.
   onEvent = null,
   onDelivery = null,
+  rejectionHelp = 'Call modulator_complete_build with rejected_findings. For a requirement conflict, use { "finding": <number>, "requirement": "<exact words from the spec or the user>" }. For a factual error, use { "finding": <number>, "evidence": "<path>:<line>: <exact source text, 8+ characters>" }. The user must verify your interpretation.',
+  onReviewSkipped = (message) => process.stderr.write(`modulator: ${message}\n`),
 } = {}) {
   if (!adapter || typeof adapter.getCapabilities !== 'function' || typeof adapter.applyDecision !== 'function') {
     throw new TypeError('createPiHookController requires a valid Pi adapter');
@@ -385,11 +409,14 @@ export function createPiHookController({
   let started = false;
   let repairRound = 0;
   let reviewRound = 0;
-  let lastDiffReadSha = null;
-  let tsBaselineInputDigest = null;
-  let tsLastInputDigest = null;
-  let tsLastVerifiedInputDigest = null;
-  let pendingEsmError = null;
+  let diffReads = new Map();
+  let buildStart = null; // Where HEAD was before the commits a review must still cover.
+  let pausedAt = null;
+  let reviewScope = null; // What the review of the current finish attempt must cover.
+  const reviewedRevisions = new Set();
+  let stackSession;
+  let watchingStacks = false;
+  const untrackedStacks = new Map(); // Stack name to the reason its checks are off.
   let turnCallIndex = 0;
   let plannedTurnCallCount = 1;
   let pendingTurnTailMessages = [];
@@ -397,6 +424,11 @@ export function createPiHookController({
   let startMetadata = {};
   let engineMode = null;
   let cancellationRecorded = false;
+  // The review whose findings the builder has not answered yet.
+  let openReview = null;
+  let lastReviewFailure = null;
+  const reviewSkipsTold = new Set();
+  let lastObservedRevision = null;
   const nextSessionSeq = new Map();
   const openCalls = new Map();
   const emittedEvents = [];
@@ -405,36 +437,6 @@ export function createPiHookController({
     eventSink = null;
     if (!onEventError) throw error;
     onEventError(error);
-  }
-
-  function makeTsContext(startDigest = null) {
-    return {
-      baselineDigest: tsBaselineInputDigest,
-      lastDigest: tsLastInputDigest,
-      lastVerifiedDigest: tsLastVerifiedInputDigest,
-      startDigest,
-      pendingEsmError,
-      onTsState(update) {
-        if (!update || typeof update !== 'object') return;
-        if (update.type === 'baseline' && update.digest) {
-          if (!tsBaselineInputDigest) tsBaselineInputDigest = update.digest;
-          tsLastInputDigest = update.digest;
-        } else if (update.type === 'digest' && update.digest) {
-          tsLastInputDigest = update.digest;
-        } else if (update.type === 'typecheck_passed' && update.digest) {
-          tsLastVerifiedInputDigest = update.digest;
-          tsLastInputDigest = update.digest;
-        } else if (update.type === 'typecheck_failed') {
-          if (!update.digest || tsLastVerifiedInputDigest === update.digest) {
-            tsLastVerifiedInputDigest = null;
-          }
-        } else if (update.type === 'esm_error' && update.pendingEsmError) {
-          pendingEsmError = update.pendingEsmError;
-        } else if (update.type === 'esm_resolved') {
-          pendingEsmError = null;
-        }
-      },
-    };
   }
 
   function elapsedMs() {
@@ -466,6 +468,15 @@ export function createPiHookController({
     if (!check.ok) {
       throw new Error(`Pi adapter built invalid v2 event (${event?.type}):\n- ${check.errors.join('\n- ')}`);
     }
+    // Without a current digest, deduplicate by the last observed change. A
+    // successful native edit still identifies a new revision when Git fails.
+    const git = event.observations?.git;
+    if (git?.review_sha256) lastObservedRevision = git.review_sha256;
+    else if (git?.dirty === false) lastObservedRevision = null;
+    else if (git?.diff_sha256) lastObservedRevision = git.diff_sha256;
+    else if (event.type === 'tool_result' && ['edit', 'write'].includes(event.tool) &&
+        !event.is_error && !event.timed_out && !event.cancelled) lastObservedRevision = event.seq;
+    noteUntrackedStacks(event.observations?.facts);
     if (retainEvents) emittedEvents.push(structuredClone(event));
     if (eventSink?.write) {
       try {
@@ -515,6 +526,94 @@ export function createPiHookController({
     }
   }
 
+  function isSuppressedReview(rec) {
+    return rec.mode === 'active' && rec.opportunity.action_type === 'review' && rec.decision.status === 'suppressed';
+  }
+
+  /** Explain why a build finished without a due review when automatic reviews were enabled. */
+  function describeSkippedReview(decision) {
+    if (role !== 'build') return null;
+    const skipped = decision.records?.find(isSuppressedReview);
+    if (!skipped) {
+      return decision.review_undetermined && !reviewScope?.problem
+        ? 'Git could not provide a complete diff of the changes' : null;
+    }
+    const reason = skipped.decision.suppression_reason;
+    if (reason === 'cost_budget_exhausted') return 'the spending limit for this task was reached';
+    if (reason === 'time_budget_exhausted') return 'the time limit for this task was reached';
+    const checks = (decision.remaining_gaps ?? []).filter(gap => gap.blocks_review).map(gap => gap.rule_id);
+    if (checks.length) return `finish checks are still unresolved (${checks.join(', ')})`;
+    if (lastReviewFailure) return `the last review attempt did not complete (${lastReviewFailure})`;
+    if (reason === 'cooldown') return 'the review rule is waiting for its cooldown to end';
+    if (reason === 'conflict_recursive_review') return 'the review depth limit does not allow a review here';
+    return 'the limit on automatic reviews for this session was reached';
+  }
+
+  /** Tell the user once per revision that it was accepted without a review. */
+  function tellReviewSkipped(reason, ctx) {
+    if (reviewSkipsTold.has(lastObservedRevision)) return;
+    reviewSkipsTold.add(lastObservedRevision);
+    warnUser(`The current changes did not get a self-review: ${reason}.`, ctx);
+  }
+
+  function warnUser(message, ctx) {
+    if (ctx?.hasUI) ctx.ui?.notify?.(`modulator: ${message}`, 'warning');
+    else onReviewSkipped(message);
+  }
+
+  /** Commits made while HEAD moves on from here belong to the build. */
+  function trackCommits() {
+    if (started && role === 'build') buildStart ??= markHead(sessionCwd);
+  }
+
+  // A role that needs no digest does not pay for it. Once a role does, keep watching: a check
+  // that runs in a later role still answers an open obligation.
+  function watchStacks() {
+    untrackedStacks.clear();
+    watchingStacks = !stackRoles || stackRoles.has(role);
+    stackSession = createStackSession(watchingStacks ? { observeTypeScript, observeElixir } : {});
+  }
+
+  function noteUntrackedStacks(facts = {}) {
+    for (const [stack, prefix] of [['TypeScript', 'ts'], ['Elixir', 'elixir']]) {
+      const reason = facts[`${prefix}_inputs_untracked`];
+      if (reason) untrackedStacks.set(stack, reason);
+      else if (facts[`${prefix}_input_digest`]) untrackedStacks.delete(stack);
+    }
+  }
+
+  function switchRole(next) {
+    if (role === 'build' && next !== 'build' && buildStart) {
+      // Remember pending changes before another role can mix them with its own commits.
+      const { git } = captureGitObservation(sessionCwd);
+      const scope = git && captureReviewScope(sessionCwd, buildStart, git);
+      pausedAt = {
+        head: git?.head_sha,
+        pending: scope?.revision ?? scope?.commits ?? buildStart.interrupted?.pending,
+        uncertain: !scope || Boolean(scope.problem || buildStart.interrupted?.uncertain),
+      };
+    }
+    role = next;
+    phase = defaultPhaseForRole(role);
+    if (role === 'build' && pausedAt) {
+      const now = markHead(sessionCwd);
+      if (now.head !== pausedAt.head) {
+        buildStart = now;
+        if (pausedAt.pending || pausedAt.uncertain) buildStart.interrupted = pausedAt;
+      }
+      pausedAt = null;
+    }
+    trackCommits();
+    if (started && !watchingStacks) {
+      watchStacks();
+      const facts = {};
+      captureStackObservations({
+        cwd: sessionCwd, eventType: 'start', ...stackSession.contexts(), facts, missing: [], testRuns: [],
+      });
+      noteUntrackedStacks(facts);
+    }
+  }
+
   // ---------------- Lifecycle Handlers ----------------
 
   async function onSessionStart(event = {}, ctx = {}) {
@@ -546,11 +645,15 @@ export function createPiHookController({
     cancellationRecorded = false;
     repairRound = 0;
     reviewRound = 0;
-    lastDiffReadSha = null;
-    tsBaselineInputDigest = null;
-    tsLastInputDigest = null;
-    tsLastVerifiedInputDigest = null;
-    pendingEsmError = null;
+    openReview = null;
+    lastReviewFailure = null;
+    reviewSkipsTold.clear();
+    lastObservedRevision = null;
+    diffReads = new Map();
+    buildStart = null;
+    pausedAt = null;
+    reviewedRevisions.clear();
+    watchStacks();
     turnCallIndex = 0;
     plannedTurnCallCount = 1;
     pendingTurnTailMessages = [];
@@ -576,6 +679,7 @@ export function createPiHookController({
   // The v2 event contract carries mode only on start. Re-entering a mode
   // keeps the session ID, sequence, accounting and original review depth.
   async function emitStart(currentMode, ctx, facts = null) {
+    trackCommits();
     if (eventSink?.nextSequence) {
       try {
         seq = Math.max(seq, eventSink.nextSequence(sessionId));
@@ -590,7 +694,7 @@ export function createPiHookController({
       elapsedMs: elapsedMs(),
       maxElapsedMs,
       extraFacts: facts,
-      tsContext: observeTypeScript ? makeTsContext() : null,
+      ...stackSession.contexts(),
     });
 
     const startEvent = recordAndValidateEvent({
@@ -619,6 +723,82 @@ export function createPiHookController({
     return { started: true, mode: currentMode, event: startEvent, decision, outcomes };
   }
 
+  /**
+   * Continue an earlier build at `turns`: rebuild limits, cooldowns, open checks and
+   * the last review from its events. Nothing is delivered and no tool runs again.
+   * Returns the last review whose verdict still applies, or null.
+   */
+  function restore(events, turns) {
+    turn = turns;
+    if (adapter.getMode() === 'off') return null;
+    let lastReview = null;
+    const { git: current } = captureGitObservation(sessionCwd);
+    // The last call that could change files stands for changes that no event recorded.
+    const unrecorded = stackSession.restore(events, [...(current?.changed_files ?? []), ...(current?.untracked_files ?? [])]);
+    const lastChange = events.findLast(event => event.type === 'tool_result' && ['bash', 'edit', 'write'].includes(event.tool));
+    const history = events.filter(event => event.type !== 'start');
+    const lastChangeIndex = history.lastIndexOf(lastChange);
+    const diffs = [];
+    let readCurrentDiff = false;
+    for (const [index, saved] of history.entries()) {
+      // Earlier cost and time do not count toward this run's limits.
+      const { usage, ...event } = structuredClone(saved);
+      if (event.observations) delete event.observations.elapsed_ms;
+      if (event.review_result) delete event.review_result.usage;
+      if (event.model) event.model = model;
+      if (lastChangeIndex >= 0 && index >= lastChangeIndex && Object.keys(unrecorded).length) {
+        if (saved === lastChange) {
+          event.observations = { ...event.observations, facts: { ...event.observations?.facts, ...unrecorded } };
+        }
+        // A saved result or finish must not disable a check restored from readable inputs.
+        for (const stack of ['ts', 'elixir']) {
+          if (unrecorded[`${stack}_input_digest`]) delete event.observations?.facts?.[`${stack}_inputs_untracked`];
+        }
+      }
+      event.session_id = sessionId;
+      event.seq = nextSeq();
+      recordAndValidateEvent(event);
+      const { actions } = engine.evaluate(event);
+      const reviewRan = history[index + 1]?.review_result;
+      if (actions.length) {
+        engine.reportDelivery(actions.map(({ record_id, rule_id, action_type }) => ({
+          record_id, rule_id, injected_bytes: 0,
+          ...(action_type === 'review' && !reviewRan
+            ? { status: 'failed', failure_reason: 'The saved session has no result for this review' }
+            : { status: 'delivered' }),
+        })));
+      }
+
+      const { git } = event.observations ?? {};
+      if (git?.diff_sha256 && git.diff_read_sha256 === git.diff_sha256 && git.diff_sha256 === current?.diff_sha256) {
+        readCurrentDiff = true;
+      }
+      if (event.type === 'tool_result' && event.exit_code === 0 && !event.truncated && isGitDiffCommand(event.command)) {
+        diffs.push(event.output_excerpt);
+      }
+      if (event.review_result) {
+        reviewRound += 1;
+        const { verdict } = event.review_result;
+        if (verdict !== 'pass') repairRound += 1;
+        if (verdict === 'pass' || verdict === 'needs-fix') {
+          lastReview = event.review_result;
+          if (git?.review_sha256) reviewedRevisions.add(git.review_sha256);
+        }
+        if (verdict === 'needs-fix') openReview = unanswered(event.review_result, currentChange(git));
+      } else if (event.type === 'finish' && event.finish_status === 'accepted') {
+        openReview = null;
+        if (lastReview?.verdict !== 'pass') lastReview = null;
+      }
+    }
+    if (repairRound) phase = sanitizePhase(`repair-${repairRound}`);
+
+    captureGitObservation(sessionCwd, { diffReads, diffOutput: diffs.join('\n'), diffTruncated: readCurrentDiff });
+    // A diff never prints untracked files. Whether they existed when it was read is
+    // known only when a saved observation matches the current changes.
+    if (!readCurrentDiff) for (const path of current?.untracked_files ?? []) diffReads.delete(path);
+    return lastReview;
+  }
+
   async function onModelSelect(event = {}, ctx = {}) {
     model = formatModelLabel(event.model ?? ctx.model ?? model);
     updateUiStatus(ctx);
@@ -629,8 +809,7 @@ export function createPiHookController({
     const text = typeof event.text === 'string' ? event.text.trim() : '';
     const skillMatch = /^\/skill:modulator-(build|review)\b/.exec(text);
     if (skillMatch) {
-      role = skillMatch[1];
-      phase = defaultPhaseForRole(role);
+      switchRole(skillMatch[1]);
       updateUiStatus(ctx);
       return { action: 'continue' };
     }
@@ -658,8 +837,7 @@ export function createPiHookController({
       return { ok: true, status: formatStatusLine() };
     }
     if (verb === 'chat' || verb === 'build' || verb === 'review') {
-      role = verb;
-      phase = defaultPhaseForRole(role);
+      switchRole(verb);
       updateUiStatus(ctx);
       ctx?.ui?.notify?.(`modulator: role set to ${verb}`, 'info');
       return { ok: true, status: formatStatusLine() };
@@ -783,7 +961,8 @@ export function createPiHookController({
     if (turn === 0) turn = 1;
 
     const callId = boundedCallId(event.toolCallId ?? `call-${seq + 1}`);
-    const toolName = String(event.toolName ?? 'unknown').slice(0, 128);
+    const hostTool = String(event.toolName ?? 'unknown').slice(0, 128);
+    const toolName = shellToolName(hostTool);
     const inputObj = event.input && typeof event.input === 'object' && !Array.isArray(event.input)
       ? event.input
       : {};
@@ -793,27 +972,19 @@ export function createPiHookController({
       typeof event.turnCallCount === 'number' ? event.turnCallCount : Math.max(plannedTurnCallCount, callIdx + 1),
     );
     const pathVal = extractPathFromInput(inputObj);
-    const commandVal = extractCommandFromInput(toolName, inputObj);
-
-    const tsStartDigest =
-      observeTypeScript &&
-      toolName === 'bash' &&
-      commandVal &&
-      sessionCwd &&
-      (isVerificationCommand(commandVal, sessionCwd) ||
-        (pendingEsmError && commandVal.trim() === pendingEsmError.originalCommand))
-        ? computeTsInputDigest(sessionCwd, { force: Boolean(tsBaselineInputDigest) }).digest ?? null
-        : null;
+    const rawCommand = extractCommandFromInput(toolName, inputObj);
+    const readable = readableCommand(hostTool, rawCommand);
+    const commandVal = readable ?? rawCommand;
 
     openCalls.set(callId, {
-      tool: toolName,
+      hostTool,
       input: structuredClone(inputObj),
       path: pathVal,
       command: commandVal,
       callIndex: callIdx,
       turnCallCount: turnCount,
       startedAtMs: clock(),
-      tsStartDigest,
+      startDigests: stackSession.beforeCall(sessionCwd, toolName, readable, hostTool === 'powershell'),
     });
 
     const observations = captureObservationsForEvent({
@@ -822,7 +993,7 @@ export function createPiHookController({
       role,
       tool: toolName,
       path: pathVal ?? null,
-      command: commandVal ?? null,
+      command: readable,
       elapsedMs: elapsedMs(),
       maxElapsedMs,
     });
@@ -866,6 +1037,8 @@ export function createPiHookController({
         tracked.input = structuredClone(deliveryCtx.toolInput);
         tracked.path = extractPathFromInput(deliveryCtx.toolInput);
         tracked.command = extractCommandFromInput(toolName, deliveryCtx.toolInput);
+        const updated = readableCommand(hostTool, tracked.command);
+        tracked.startDigests = stackSession.beforeCall(sessionCwd, toolName, updated, hostTool === 'powershell');
       }
       // Transformed input already passed adapter.runApprovalCheck inside applyDecision.
       return undefined;
@@ -905,17 +1078,28 @@ export function createPiHookController({
     const tracked = openCalls.get(callId) ?? null;
     openCalls.delete(callId);
 
-    const toolName = String(event.toolName ?? tracked?.tool ?? 'unknown').slice(0, 128);
+    const hostTool = String(event.toolName ?? tracked?.hostTool ?? 'unknown').slice(0, 128);
+    const toolName = shellToolName(hostTool);
     const inputObj = event.input && typeof event.input === 'object' ? event.input : tracked?.input ?? {};
     const pathVal = extractPathFromInput(inputObj) ?? tracked?.path;
-    const commandVal = extractCommandFromInput(toolName, inputObj) ?? tracked?.command;
+    const rawCommand = extractCommandFromInput(toolName, inputObj) ?? tracked?.command;
+    const readable = readableCommand(hostTool, rawCommand);
+    const commandVal = readable ?? rawCommand;
     const rawText = extractTextFromContent(event.content);
     const isError = Boolean(event.isError);
-    const rawExit = event.exitCode ?? event.details?.exitCode ?? event.structuredContent?.exit_code;
-    const exitCode = Number.isSafeInteger(rawExit) ? rawExit : null;
     const cancelled = Boolean(event.cancelled);
-    const timedOut = Boolean(event.timedOut);
+    // Pi drops `structuredContent`, and with it the exit code, when another extension replaces the
+    // output. A shell result that is not an error exited with 0: Pi reports every failed, stopped
+    // or timed-out command as an error.
+    const rawExit = event.exitCode ?? event.details?.exitCode ?? event.structuredContent?.exit_code ??
+      (toolName === 'bash' && !isError && !cancelled && !event.timedOut ? 0 : null);
+    const exitCode = Number.isSafeInteger(rawExit) ? rawExit : null;
+    const timedOut = Boolean(event.timedOut) ||
+      (toolName === 'bash' && isError && exitCode === null && RE_COMMAND_TIMED_OUT.test(rawText));
     const outputSummary = captureOutputSummary(rawText);
+    const checked = hostTool === 'powershell'
+      ? readPowerShellResult(readable, exitCode, rawText, isError)
+      : { command: readable, exitCode };
 
     const observations = captureObservationsForEvent({
       cwd: sessionCwd,
@@ -923,24 +1107,24 @@ export function createPiHookController({
       role,
       tool: toolName,
       path: pathVal ?? null,
-      command: commandVal ?? null,
+      command: checked.command,
+      commandUnreadable: Boolean(commandVal) && !checked.command,
       isError,
-      exitCode,
+      exitCode: checked.exitCode,
       outputExcerpt: outputSummary.output_excerpt,
+      outputText: rawText,
       cancelled,
       timedOut,
       elapsedMs: elapsedMs(),
       maxElapsedMs,
-      diffReadSha: lastDiffReadSha,
-      diffOutput: event.details?.truncation?.truncated ? null : rawText,
-      tsContext: observeTypeScript ? makeTsContext(tracked?.tsStartDigest ?? null) : null,
+      diffReads,
+      diffOutput: rawText,
+      diffTruncated: Boolean(event.details?.truncation?.truncated),
+      extraFacts: getActiveTools && {
+        has_shell: getActiveTools().some((name) => SHELL_TOOLS.has(shellToolName(name))),
+      },
+      ...stackSession.contexts(tracked?.startDigests, exitCode, checked.exitCode),
     });
-
-    if (observations.git) {
-      lastDiffReadSha = observations.git.diff_read_sha256 === observations.git.diff_sha256
-        ? observations.git.diff_sha256 ?? null
-        : null;
-    }
 
     const v2Event = recordAndValidateEvent({
       schema_version: SCHEMA_VERSIONS.EVENT,
@@ -958,7 +1142,7 @@ export function createPiHookController({
       call_index: tracked?.callIndex ?? 0,
       turn_call_count: tracked?.turnCallCount ?? Math.max(1, plannedTurnCallCount),
       is_error: isError,
-      exit_code: exitCode,
+      exit_code: checked.exitCode,
       output_excerpt: outputSummary.output_excerpt,
       output_bytes: outputSummary.output_bytes,
       output_lines: outputSummary.output_lines,
@@ -1022,12 +1206,32 @@ export function createPiHookController({
     };
   }
 
+  async function onFinishAttempt(event = {}, ctx = {}) {
+    reviewScope = null;
+    const result = await attemptFinish(event, ctx);
+    const scope = reviewScope;
+    if (!scope) return result;
+    // An earlier review can cover these changes when a session continues after it.
+    if (reviewedRevisions.has(scope.revision)) result.alreadyReviewed = true;
+    if (scope.revision && ['pass', 'needs-fix'].includes(result.reviewResult?.verdict)) reviewedRevisions.add(scope.revision);
+    if (!result.accepted || result.mode === 'silent') return result;
+
+    const { decision } = result;
+    const reviewApplies = adapter.getAllowReviewCalls() && (decision.review_undetermined ||
+      decision.records?.some(rec => rec.mode === 'active' && rec.opportunity.action_type === 'review'));
+    const commitReason = scope.problem && reviewApplies ? scope.problem : null;
+    if (commitReason) warnUser(`Commits made during this build did not get a self-review: ${commitReason}.`, ctx);
+    // A commit arriving during verdict delivery still needs a review.
+    if (scope.end && (scope.problem || !result.reviewSkipReason)) buildStart = scope.end;
+    return commitReason ? { ...result, reviewSkipReason: result.reviewSkipReason ?? commitReason } : result;
+  }
+
   /**
    * Handle a finish attempt (from explicit completion tool OR `agent_before_settle`).
    * Enforces `chat` vs `build`/`review` gating, combined finish refusals,
    * isolated-worktree same-model `Review`, review-result event recording, and repair return.
    */
-  async function onFinishAttempt(event = {}, ctx = {}) {
+  async function attemptFinish(event, ctx) {
     const currentMode = adapter.getMode();
     if (currentMode === 'off') {
       return { accepted: true, refused: false, mode: 'off' };
@@ -1041,27 +1245,10 @@ export function createPiHookController({
     const finishKind = event.finish_kind ?? (role === 'chat' ? 'reply' : role === 'review' ? 'review_verdict' : 'completion_tool');
     // Review verdicts and acceptance both evaluate pending obligations. Reuse the
     // attempt snapshot without forwarding the review brief or inventing a chat snapshot.
-    function finishEvidence(attempt) {
-      if (!attempt) return {};
-      const facts = {};
-      for (const key of [
-        'ts_input_digest',
-        'ts_baseline_input_digest',
-        'ts_last_verified_input_digest',
-        'ts_typecheck_verified',
-        'esm_specifier_resolved',
-        'ts_module_settings_preserved',
-        'esm_original_command',
-      ]) {
-        if (Object.hasOwn(attempt.facts ?? {}, key)) facts[key] = attempt.facts[key];
-      }
-      return {
-        ...(Object.keys(facts).length ? { facts } : {}),
-        ...(attempt.missing_observations ? { missing_observations: [...attempt.missing_observations] } : {}),
-      };
-    }
+    const finishEvidence = finishStackEvidence;
 
     function recordAccepted(attempt, reason) {
+      if (role === 'build') openReview = null;
       const accepted = recordAndValidateEvent({
         schema_version: SCHEMA_VERSIONS.EVENT,
         session_id: sessionId, phase, role, turn, seq: nextSeq(),
@@ -1096,10 +1283,32 @@ export function createPiHookController({
       finishStatus: 'attempt',
       elapsedMs: elapsedMs(),
       maxElapsedMs,
-      diffReadSha: lastDiffReadSha,
-      extraFacts: event.review_brief ? { review_brief: event.review_brief } : null,
-      tsContext: observeTypeScript ? makeTsContext() : null,
+      diffReads,
+      extraFacts: {
+        ...(event.review_brief ? { review_brief: event.review_brief } : {}),
+        ...(adapter.getAllowReviewCalls() ? {} : { reviews_disabled: true }),
+      },
+      ...stackSession.contexts(),
     });
+    const { git } = observations;
+    // Without a complete diff the review is already reported as undetermined.
+    if (role === 'build' && buildStart && git && (git.dirty === false || git.diff_sha256)) {
+      reviewScope = captureReviewScope(sessionCwd, buildStart, git);
+      if (reviewScope) {
+        if (buildStart.interrupted && !reviewScope.problem) {
+          reviewScope.problem = 'HEAD moved while another role was active';
+          reviewScope.commits = buildStart.interrupted.pending;
+        }
+        if (reviewedRevisions.has(reviewScope.commits)) reviewScope.problem = null;
+        if (reviewScope.problem || !git.dirty) {
+          const end = markHead(sessionCwd);
+          if (end.head === git.head_sha && (!end.entry || end.entry.startsWith(end.head))) reviewScope.end = end;
+        }
+        if (reviewScope.base) git.review_base_sha = reviewScope.base;
+        if (reviewScope.revision) git.review_sha256 = reviewScope.revision;
+        if (reviewScope.problem) git.unreviewable_commits = true;
+      }
+    }
 
     const attemptEvent = recordAndValidateEvent({
       schema_version: SCHEMA_VERSIONS.EVENT,
@@ -1154,6 +1363,8 @@ export function createPiHookController({
 
     if (deliveryCtx.reviewOutcome) {
       const reviewOut = deliveryCtx.reviewOutcome;
+      lastReviewFailure = reviewOut.ok
+        ? null : String(reviewOut.failure_reason ?? 'unknown error').replace(/\s+/g, ' ').trim().slice(0, 300);
       if (reviewOut.review_result) {
         reviewRound += 1;
         const rr = reviewOut.review_result;
@@ -1200,6 +1411,9 @@ export function createPiHookController({
           };
         }
 
+        if (rr.verdict === 'needs-fix') {
+          openReview = unanswered(rr, currentChange(observations.git));
+        }
         // Return to builder for repair (needs-fix, failed, timeout, cancelled NEVER count as pass).
         if (rr.verdict === 'cancelled' && (cancellationRecorded || deliveryCtx.signal?.aborted)) {
           return { accepted: false, refused: true, reviewResult: rr, decision, outcomes };
@@ -1210,7 +1424,10 @@ export function createPiHookController({
         return {
           accepted: false,
           refused: true,
-          reason: [verdictCtx.finishRefusal?.reason, reviewOut.repairPrompt].filter(Boolean).join('\n') ||
+          reason: [
+            verdictCtx.finishRefusal?.reason, reviewOut.repairPrompt,
+            rr.verdict === 'needs-fix' && `Reject incorrect findings with evidence. ${rejectionHelp}`,
+          ].filter(Boolean).join('\n') ||
             reviewOut.failure_reason || 'Isolated review did not pass.',
           reviewResult: rr,
           enteredRepairPhase: phase,
@@ -1245,17 +1462,120 @@ export function createPiHookController({
       };
     }
 
+    const answer = openReview && role === 'build'
+      ? answerOpenReview(event, observations.git, ctx)
+      : null;
+    if (answer?.refused) return { ...answer, decision, outcomes };
+
     if (deliveryCtx.turnTailMessages.length > 0) {
       pendingTurnTailMessages.push(...deliveryCtx.turnTailMessages);
     }
 
-    recordAccepted(observations);
+    // One rule may have hit its own limit while another was still eligible.
+    const reviewsDisabled = observations.facts?.reviews_disabled === true;
+    const optedOut = role === 'build' && reviewsDisabled && decision.records?.some(rec =>
+      isSuppressedReview(rec) && rec.decision.suppression_reason === 'rule_disabled');
+    // The quoted requirements stay out of the event log, like the spec itself.
+    recordAccepted(observations, answer?.rejectedFindings.length
+      ? `Builder rejected review findings: ${answer.rejectedFindings.map(r => r.number).join(', ')}`
+      : optedOut ? REVIEW_OPT_OUT_REASON : undefined);
+    const reviewSkipReason = reviewsDisabled ? null : describeSkippedReview(decision);
+    if (reviewSkipReason) tellReviewSkipped(reviewSkipReason, ctx);
     return {
       accepted: true,
       refused: false,
+      ...(optedOut ? { reviewSkipped: true, reason: REVIEW_OPT_OUT_REASON, reviewResult: null } : {}),
+      ...(reviewSkipReason ? { reviewSkipReason } : {}),
+      ...answer,
       decision,
       outcomes,
     };
+  }
+
+  function unanswered(result, reviewedDiff) {
+    return {
+      result, reviewedDiff, lastDiff: reviewedDiff,
+      open: findingsToAnswer(result), rejected: [], refused: false, stopped: false,
+    };
+  }
+
+  /** Identify the build's work. Committing or rebasing it without edits is not a repair. */
+  function currentChange(git) {
+    // A clean checkout has no diff. Missing or incomplete Git data cannot prove a repair.
+    return reviewScope?.revision ?? reviewScope?.commits ?? git?.review_sha256 ?? (git?.dirty === false ? null : git?.diff_sha256);
+  }
+
+  /**
+   * Check that each finding of the last review was answered. Nothing reviews a
+   * repair here, so a changed diff answers every finding the builder does not
+   * reject. Refuses once, then stops without accepting: a builder that cannot
+   * answer must not loop, and must not finish either.
+   */
+  function answerOpenReview({ rejected_findings: rejections = [], requirements = '' }, git, ctx) {
+    const review = openReview;
+    const diffSha256 = currentChange(git);
+    const changed = diffSha256 !== undefined && diffSha256 !== review.lastDiff;
+    const isRejected = number => review.rejected.some(r => r.number === number);
+    const problems = [];
+    for (const { finding: number, requirement, evidence } of rejections) {
+      if (!review.open.includes(number) || isRejected(number)) continue;
+      if (evidence !== undefined) {
+        if (requirement !== undefined) {
+          problems.push(`Finding ${number}: give either a requirement or factual evidence, not both.`);
+        } else if (citesSource(checkoutRoot(sessionCwd), evidence)) {
+          review.rejected.push({ number, evidence, verified: false });
+        } else {
+          problems.push(`Finding ${number}: cite a repository-relative path, line number and at least 8 exact characters from that line.`);
+        }
+      } else if (quotesRequirement(requirement, requirements)) {
+        review.rejected.push({ number, requirement: String(requirement) });
+      } else {
+        problems.push(`Finding ${number} was not rejected: "${requirement}" is not in the spec or the user's messages. Quote the requirement's own words, not only its ID.`);
+      }
+    }
+    const open = review.open.filter(number => !isRejected(number) &&
+      (!changed || rejections.some(r => r.finding === number)));
+
+    if (open.length === 0) {
+      const { result, rejected } = review;
+      if (rejected.length) {
+        const details = rejected.map(r => {
+          const reason = r.evidence ? `Factual rejection (unverified): ${r.evidence}` : `Requirement quoted: "${r.requirement}"`;
+          return `${describeFinding(result, r.number)}\n${reason}`;
+        });
+        tellUser(ctx, `modulator: the build finished without applying these review findings. Check each rejection.\n${details.join('\n')}`);
+      }
+      return { rejectedFindings: rejected, changedSinceReview: diffSha256 !== review.reviewedDiff };
+    }
+
+    // A later attempt must answer what is still open, not repeat this change.
+    review.open = open;
+    if (changed) review.lastDiff = diffSha256;
+    const list = open.map(number => describeFinding(review.result, number)).join('\n');
+    if (!review.refused) {
+      review.refused = true;
+      return {
+        accepted: false, refused: true,
+        reason: [
+          'Cannot finish yet. These review findings are neither fixed nor rejected:', list, ...problems,
+          `Fix each correct finding. ${rejectionHelp}`,
+          'If you finish again without doing either, the build stops and the user is told that these findings are open.',
+        ].join('\n'),
+      };
+    }
+    if (!review.stopped) {
+      review.stopped = true;
+      tellUser(ctx, `modulator: the build stopped and was not accepted. These review findings are still open:\n${list}\nTell the agent to fix them, or which ones to skip.`);
+    }
+    return {
+      accepted: false, refused: true, stopped: true,
+      reason: ['Build stopped, not accepted. These review findings are still open:', list, ...problems].join('\n'),
+    };
+  }
+
+  function tellUser(ctx, message) {
+    if (ctx?.hasUI) ctx.ui.notify(message, 'warning');
+    else if (ctx?.hasUI === false) process.stderr.write(message + '\n');
   }
 
   /**
@@ -1277,7 +1597,7 @@ export function createPiHookController({
     const finishKind = role === 'chat' ? 'reply' : 'stop';
     const result = await onFinishAttempt({ finish_kind: finishKind }, ctx);
     if (currentMode === 'silent' || adapter.getMode() !== 'active' || cancellationRecorded ||
-        ctx.signal?.aborted || result.accepted) return undefined;
+        ctx.signal?.aborted || result.accepted || result.stopped) return undefined;
 
     const entries = Array.isArray(event.entries) ? event.entries : [];
     return {
@@ -1395,6 +1715,7 @@ export function createPiHookController({
   return {
     attachToPi,
     onSessionStart,
+    restore,
     onModelSelect,
     onInput,
     onBeforeAgentStart,
@@ -1419,6 +1740,7 @@ export function createPiHookController({
         mode: adapter.getMode(),
         allowReviewCalls: adapter.getAllowReviewCalls(),
         statusLine: formatStatusLine(),
+        untrackedStacks: Object.fromEntries(untrackedStacks),
         openCalls: [...openCalls.keys()],
         promptPrefixSha256: adapter.getPromptPrefixSha256(sessionId),
       };

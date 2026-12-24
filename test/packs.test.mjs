@@ -1,5 +1,6 @@
 import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
@@ -23,6 +24,7 @@ import {
   validateEvent,
   validateRecord,
 } from '../src/contracts/index.mjs';
+import { createDefaultRegistry } from '../src/detectors/index.mjs';
 
 import {
   assertPackNoPrivilegeExpansion,
@@ -133,6 +135,88 @@ describe('Pack discovery, `.modulator/` loading, and digest verification (loader
     assert.equal(discovered.packs[2].repo_path, canonicalizeRepoPath(repoDir));
     assert.deepEqual(discovered.config.disabled_rules, ['widen-narrow-read']);
     assert.equal(discovered.config.local_only, true);
+  });
+
+  describe('stack detection', () => {
+    // node --test --test-name-pattern="stack detection" test/packs.test.mjs
+    const MIX = 'defmodule App.MixProject do\nend\n';
+    function makeProject(files, { tracked = true } = {}) {
+      const dir = makeTempDir();
+      for (const [path, content] of Object.entries(files)) {
+        mkdirSync(dirname(join(dir, path)), { recursive: true });
+        writeFileSync(join(dir, path), content);
+      }
+      if (tracked) {
+        execFileSync('git', ['init', '-q'], { cwd: dir });
+        execFileSync('git', ['add', '-f', '.'], { cwd: dir });
+      }
+      return dir;
+    }
+    const detected = (repoPath, options = {}) => {
+      const found = discoverPacks({ repoPath, detectStacks: true, ...options });
+      assert.equal(found.ok, true, found.errors.join('; '));
+      return Object.fromEntries(found.packs.filter((p) => p.layer === 'stack')
+        .map((p) => [p.pack_id.replace('pathguided-stack-', ''), p.detected_from ?? 'named']));
+    };
+
+    it('loads each bundled pack that the project files point to', () => {
+      const phoenix = makeProject({ 'mix.exs': MIX, 'assets/tsconfig.json': '{ /* comment */ }' });
+      assert.deepEqual(detected(phoenix), { 'typescript-node': 'assets/tsconfig.json', elixir: 'mix.exs' });
+      const umbrella = makeProject({ 'apps/web/assets/package.json': '{"devDependencies":{"typescript":"5"}}', 'apps/web/mix.exs': MIX });
+      assert.deepEqual(detected(umbrella), { 'typescript-node': 'apps/web/assets/package.json', elixir: 'apps/web/mix.exs' });
+      const newProject = makeProject({ 'package.json': '{"dependencies":{"typescript":"5"}}' }, { tracked: false });
+      assert.deepEqual(detected(newProject), { 'typescript-node': 'package.json' });
+    });
+
+    it('loads nothing for dependencies, sample projects, untracked folders, deep files or unreadable manifests', () => {
+      const dir = makeProject({
+        'package.json': '{"devDependencies": {"typescript"',
+        'big/package.json': `{"devDependencies":{"typescript":"5"},"x":"${'x'.repeat(1024 * 1024)}"}`,
+        'odd/package.json': '{"dependencies":["typescript"],"devDependencies":null}',
+        'node_modules/a/tsconfig.json': '{}', 'deps/b/mix.exs': MIX, 'test/fixtures/c/mix.exs': MIX, 'a/b/c/d/mix.exs': MIX,
+      });
+      mkdirSync(join(dir, 'scratch'));
+      writeFileSync(join(dir, 'scratch', 'mix.exs'), MIX);
+      assert.deepEqual(detected(dir), {});
+    });
+
+    it('does not report a path that contains terminal control characters', { skip: process.platform === 'win32' }, () => {
+      assert.deepEqual(detected(makeProject({ 'a\u001b[2Jb/mix.exs': MIX })), {});
+    });
+
+    it('does not follow a link out of the project', () => {
+      const dir = makeProject({ 'README.md': 'x' });
+      const outside = makeTempDir();
+      writeFileSync(join(outside, 'mix.exs'), MIX);
+      symlinkSync(join(outside, 'mix.exs'), join(dir, 'mix.exs'));
+      assert.deepEqual(detected(dir), {});
+    });
+
+    it('uses the literal tracked filename when it starts with @', () => {
+      const dir = makeProject({ '@app/tsconfig.json': '{}' });
+      assert.deepEqual(detected(dir), { 'typescript-node': '@app/tsconfig.json' });
+    });
+
+    it('yields to every explicit choice and to a packs folder without the stack', () => {
+      const dir = makeProject({ 'mix.exs': MIX, 'tsconfig.json': '{}' });
+      assert.deepEqual(detected(dir, { detectStacks: undefined }), {}, 'replay and evaluation do not ask for detection');
+      const named = discoverPacks({ repoPath: dir, stacks: ['elixir'], detectStacks: true });
+      assert.equal(named.ok, true, named.errors.join('; '));
+      assert.deepEqual(named.packs.filter(pack => pack.layer === 'stack').map(pack => pack.pack_id),
+        ['pathguided-stack-elixir']);
+      const elixir = resolve(HERE, '../packs/stack/elixir/pack.json');
+      assert.deepEqual(detected(dir, { extraPackPaths: [elixir] }), { elixir: 'named' });
+      const packsDir = makeTempDir();
+      writeJson(join(packsDir, 'universal', 'pack.json'), makePack());
+      assert.deepEqual(detected(dir, { packsDir, registry }), {});
+      const config = join(dir, '.modulator', 'config.json');
+      writeJson(config, { stacks: ['elixir'] });
+      assert.deepEqual(detected(dir), { elixir: 'named' });
+      writeJson(config, { stacks: [] });
+      assert.deepEqual(detected(dir), {});
+      writeJson(config, { disabled_rules: [] });
+      assert.deepEqual(Object.keys(detected(dir)), ['typescript-node', 'elixir']);
+    });
   });
 
   // node --test --test-name-pattern="linked pack" test/packs.test.mjs
@@ -612,6 +696,47 @@ describe('Layer resolution, collision rejection, safety ceilings, model matching
     assert.equal(effective.retries.max_tool_refusals_per_session, 0);
     assert.equal(effective.parent_task_limits.max_spend_usd, 0.5);
     assert.equal(resolvePacks([], { repoBudgets: { start: { max_bytes: -1 } } }).ok, false);
+  });
+
+  // node --test --test-name-pattern='timeout exemption' test/packs.test.mjs
+  it('applies the host timeout exemption to shorthand team rules only for the timeout transform', () => {
+    const id = 'limit-command-time';
+    const registry = createDefaultRegistry();
+    const resolveOverride = change => {
+      const team = withDigest(makePack({
+        layer: 'team',
+        rules: [{
+          id, pack: 'team',
+          when: { event: 'tool_call', role: 'build', tool: ['bash'], detector: 'command_unlimited' },
+          do: { change },
+        }],
+      }));
+      return resolvePacks([team], {
+        registry, capabilities: limitedCaps, approvedTeamDigests: [team.digest],
+        builtInRules: { [id]: 'host timeout' },
+      });
+    };
+    const timeout = resolveOverride('limit_command_time');
+    assert.equal(timeout.ok, true);
+    assert.deepEqual(timeout.builtInRules, [id]);
+    const other = resolveOverride('widen_small_read');
+    assert.equal(other.ok, false);
+    assert.ok(other.issues.some(issue => issue.code === CONTRACT_ERROR_CODES.UNSUPPORTED_CAPABILITY));
+  });
+
+  // node --test --test-name-pattern='timeout exemption' test/packs.test.mjs
+  it('does not apply the timeout exemption to an unsupported team replacement', () => {
+    const fixture = loadFixture('pack.universal.valid.json');
+    const refusal = fixture.rules.find((rule) => rule.id === 'block-root-traversal');
+    const team = withDigest(makePack({
+      layer: 'team', rules: [{ ...refusal, id: 'limit-test-time', pack: 'team' }],
+    }));
+    const result = resolvePacks([team], {
+      registry, capabilities: limitedCaps, approvedTeamDigests: [team.digest],
+      builtInRules: { 'limit-test-time': 'host timeout' },
+    });
+    assert.equal(result.ok, false);
+    assert.ok(result.issues.some((issue) => issue.code === CONTRACT_ERROR_CODES.UNSUPPORTED_CAPABILITY));
   });
 
   it('fails closed on unsupported adapter capabilities without downgrading refusals', () => {

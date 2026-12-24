@@ -4,7 +4,7 @@
   "layer": "universal",
   "version": "2.0.0",
   "owner": "pathguided",
-  "digest": "sha256:e6f0a17315e703e1502604810618e6a45454c8f1760cfa0d1bb211a720eb5159",
+  "digest": "sha256:152accf86d0919f078ee7775d6f1a6f7359dc1ee8dbb39b29bb2878def29c312",
   "description": "Clean, hint-free universal defaults for chat, build, and review sessions. Provides low-cost recovery and output hygiene in chat, workhorse habit reminders with frontier model exclusions, and verification and gated isolated self-review in build and review.",
   "rules": [
     {
@@ -222,6 +222,79 @@
       ]
     },
     {
+      "id": "limit-root-search-time",
+      "pack": "universal",
+      "description": "Stop a search of the whole disk (`find /`) after 2 minutes when the model set no time limit, because some of these searches never finish.",
+      "when": {
+        "event": "tool_call",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "root_search_unlimited"
+      },
+      "do": {
+        "change": {
+          "transform": "limit_command_time",
+          "params": {
+            "seconds": 120
+          }
+        }
+      },
+      "tags": [
+        "shell"
+      ]
+    },
+    {
+      "id": "limit-test-time",
+      "pack": "universal",
+      "description": "Stop a test, lint, type-check or inline-script command after 10 minutes when the model set no time limit, so a hanging test cannot block the session.",
+      "when": {
+        "event": "tool_call",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "test_run_unlimited"
+      },
+      "do": {
+        "change": {
+          "transform": "limit_command_time",
+          "params": {
+            "seconds": 600
+          }
+        }
+      },
+      "tags": [
+        "verification",
+        "shell"
+      ]
+    },
+    {
+      "id": "limit-command-time",
+      "pack": "universal",
+      "description": "Stop any other command after 30 minutes when the model set no time limit. Database migrations and commands with a background process keep running.",
+      "when": {
+        "event": "tool_call",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "command_unlimited"
+      },
+      "do": {
+        "change": {
+          "transform": "limit_command_time",
+          "params": {
+            "seconds": 1800
+          }
+        }
+      },
+      "tags": [
+        "shell"
+      ]
+    },
+    {
       "id": "use-edit-tools",
       "pack": "universal",
       "description": "Remind affordable workhorse models to prefer native edit and write tools over shell source rewrites.",
@@ -235,10 +308,19 @@
           "exclude": [
             "claude-opus-*",
             "claude-sonnet-*",
+            "claude-fable-*",
+            "claude-mythos-*",
             "gpt-5*",
+            "gpt-6*",
+            "gpt-*-latest",
             "o3*",
+            "o4*",
             "gemini-2.5-pro*",
-            "gemini-3*-pro*"
+            "gemini-3*-pro*",
+            "gemini-pro-latest",
+            "gemini-*argon*",
+            "gemini-*carbon*",
+            "gemini-*neon*"
           ]
         },
         "detector": "shell_rewrote_source"
@@ -273,10 +355,19 @@
           "exclude": [
             "claude-opus-*",
             "claude-sonnet-*",
+            "claude-fable-*",
+            "claude-mythos-*",
             "gpt-5*",
+            "gpt-6*",
+            "gpt-*-latest",
             "o3*",
+            "o4*",
             "gemini-2.5-pro*",
-            "gemini-3*-pro*"
+            "gemini-3*-pro*",
+            "gemini-pro-latest",
+            "gemini-*argon*",
+            "gemini-*carbon*",
+            "gemini-*neon*"
           ]
         },
         "detector": "single_call_streak",
@@ -363,10 +454,19 @@
           "exclude": [
             "claude-opus-*",
             "claude-sonnet-*",
+            "claude-fable-*",
+            "claude-mythos-*",
             "gpt-5*",
+            "gpt-6*",
+            "gpt-*-latest",
             "o3*",
+            "o4*",
             "gemini-2.5-pro*",
-            "gemini-3*-pro*"
+            "gemini-3*-pro*",
+            "gemini-pro-latest",
+            "gemini-*argon*",
+            "gemini-*carbon*",
+            "gemini-*neon*"
           ]
         },
         "detector": "tests_passed_diff_unread",
@@ -381,7 +481,8 @@
         "detector": "diff_read"
       },
       "if_ignored": {
-        "refuse": "Inspect your current diff against the task requirements before finishing."
+        "refuse": "Inspect your current diff against the task requirements before finishing.",
+        "blocks_review": false
       },
       "limit": {
         "per_session": 1
@@ -403,10 +504,19 @@
           "exclude": [
             "claude-opus-*",
             "claude-sonnet-*",
+            "claude-fable-*",
+            "claude-mythos-*",
             "gpt-5*",
+            "gpt-6*",
+            "gpt-*-latest",
             "o3*",
+            "o4*",
             "gemini-2.5-pro*",
-            "gemini-3*-pro*"
+            "gemini-3*-pro*",
+            "gemini-pro-latest",
+            "gemini-*argon*",
+            "gemini-*carbon*",
+            "gemini-*neon*"
           ]
         },
         "detector": "calls_made",
@@ -440,10 +550,19 @@
           "exclude": [
             "claude-opus-*",
             "claude-sonnet-*",
+            "claude-fable-*",
+            "claude-mythos-*",
             "gpt-5*",
+            "gpt-6*",
+            "gpt-*-latest",
             "o3*",
+            "o4*",
             "gemini-2.5-pro*",
-            "gemini-3*-pro*"
+            "gemini-3*-pro*",
+            "gemini-pro-latest",
+            "gemini-*argon*",
+            "gemini-*carbon*",
+            "gemini-*neon*"
           ]
         },
         "detector": "nothing_executed",
@@ -479,10 +598,19 @@
           "exclude": [
             "claude-opus-*",
             "claude-sonnet-*",
+            "claude-fable-*",
+            "claude-mythos-*",
             "gpt-5*",
+            "gpt-6*",
+            "gpt-*-latest",
             "o3*",
+            "o4*",
             "gemini-2.5-pro*",
-            "gemini-3*-pro*"
+            "gemini-3*-pro*",
+            "gemini-pro-latest",
+            "gemini-*argon*",
+            "gemini-*carbon*",
+            "gemini-*neon*"
           ]
         },
         "detector": "blocking_findings_over",
@@ -517,10 +645,19 @@
           "exclude": [
             "claude-opus-*",
             "claude-sonnet-*",
+            "claude-fable-*",
+            "claude-mythos-*",
             "gpt-5*",
+            "gpt-6*",
+            "gpt-*-latest",
             "o3*",
+            "o4*",
             "gemini-2.5-pro*",
-            "gemini-3*-pro*"
+            "gemini-3*-pro*",
+            "gemini-pro-latest",
+            "gemini-*argon*",
+            "gemini-*carbon*",
+            "gemini-*neon*"
           ]
         },
         "detector": "only_test_findings"
@@ -574,10 +711,19 @@
           "exclude": [
             "claude-opus-*",
             "claude-sonnet-*",
+            "claude-fable-*",
+            "claude-mythos-*",
             "gpt-5*",
+            "gpt-6*",
+            "gpt-*-latest",
             "o3*",
+            "o4*",
             "gemini-2.5-pro*",
-            "gemini-3*-pro*"
+            "gemini-3*-pro*",
+            "gemini-pro-latest",
+            "gemini-*argon*",
+            "gemini-*carbon*",
+            "gemini-*neon*"
           ]
         },
         "detector": "diff_not_reviewed"

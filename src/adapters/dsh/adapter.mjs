@@ -20,6 +20,7 @@ import {
   isPathOutsideCheckout,
   sha256Prefixed,
 } from './observations.mjs';
+import { normalizeWindowsStoredPathInMessage } from '../../transforms/store-and-reference.mjs';
 
 export const DSH_ADAPTER_ID = 'dsh';
 export const DSH_ADAPTER_VERSION = '0.3.0-rc.4';
@@ -48,11 +49,25 @@ const UNSUPPORTED_DSH_CAPABILITIES = Object.freeze([
 
 /**
  * Bundled universal rule IDs that require capabilities absent on `dsh` headless
- * (`fresh-self-review` requires `isolated_review`). Operators pass this explicitly
- * via `DSH_MODULATOR_DISABLE_RULES` or `.modulator/config.json` rather than bypassing
+ * (`fresh-self-review` requires `isolated_review`, the three time-limit rules
+ * require `change_input`).
+ * Operators pass this explicitly via `DSH_MODULATOR_DISABLE_RULES` or `.modulator/config.json` rather than bypassing
  * Guarantee 2 fail-closed validation.
  */
-export const DSH_COMPATIBLE_DISABLED_RULES = Object.freeze(['fresh-self-review']);
+export const DSH_COMPATIBLE_DISABLED_RULES = Object.freeze([
+  'fresh-self-review',
+  'limit-command-time',
+  'limit-root-search-time',
+  'limit-test-time',
+]);
+
+const HAS_TIME_LIMIT = 'dsh already limits every foreground bash command to 120 seconds by default';
+/** Rules the plugin turns off itself because `dsh` already does their job. */
+export const DSH_BUILT_IN_RULES = Object.freeze({
+  'limit-command-time': HAS_TIME_LIMIT,
+  'limit-root-search-time': HAS_TIME_LIMIT,
+  'limit-test-time': HAS_TIME_LIMIT,
+});
 
 function sanitizeFileSegment(raw, fallback = 'artifact') {
   const cleaned = String(raw ?? '').replace(/[^A-Za-z0-9._-]/g, '_');
@@ -207,6 +222,9 @@ function transformOutput({ action, transformDef, cwd, scratchDir, event, origina
   }
 
   let finalText = typeof transformed === 'string' ? transformed : transformed?.text;
+  if (store && storedPath) {
+    finalText = normalizeWindowsStoredPathInMessage(finalText, storedPath);
+  }
   if (store && !finalText?.includes(storedPath)) {
     finalText = defaultStoreReferenceText(originalText, storedPath, originalIsError);
   } else if (transformed?.compacted && finalText === originalText) {
