@@ -6,10 +6,10 @@ Read this file before changing the repository. For any DSH-specific work, also l
 
 ## Current state
 
-- Upstream sync point: `PathGuided/pi-modulator` @ `1c3a4970b80a81f197480ffbf3adcd75fde9c5cf` (2026-12-24). **Update this line after every sync.**
+- Upstream sync point: `PathGuided/pi-modulator` @ `450cfe3184bfd28aba30fb7554cff3407520ebae` (2026-12-25). **Update this line after every sync.**
 - The vendored snapshot includes upstream's v2 engine, rule packs, CLI/harness, and reference adapters (`src/core/`, `src/packs/`, `src/cli/`, `src/harness/`, `src/adapters/`). `plugin/` remains the fork-owned DSH adapter and does not use them.
 - DSH plugin: implemented as a host-only bundle under `plugin/` (entry `plugin/index.js`, adapter `plugin/lib/`, Config, `/modulator` command, skills registration, locale/icon, docs, tests; `engines.dsh: >=0.3.0-rc.4`). Verify with:
-  `node --test test/engine-ambient.test.mjs test/engine-build-review.test.mjs test/profile-loader.test.mjs test/spec-parser.test.mjs test/hygiene-syntax.test.mjs test/contracts.test.mjs test/core-engine.test.mjs test/detectors-transforms.test.mjs test/packs.test.mjs test/replay-eval.test.mjs test/transforms.test.mjs` and `node --test plugin/test/*.test.mjs`.
+  `node --test test/engine-ambient.test.mjs test/engine-build-review.test.mjs test/profile-loader.test.mjs test/spec-parser.test.mjs test/hygiene-syntax.test.mjs test/contracts.test.mjs test/core-engine.test.mjs test/detectors-transforms.test.mjs test/packs.test.mjs test/replay-eval.test.mjs test/transforms.test.mjs test/edit-target.test.mjs test/source-end.test.mjs` and `node --test plugin/test/*.test.mjs`.
 - Locked decisions (2026-12-23, user-approved):
   1. Maintain as a layered fork: vendored upstream engine/data + a fork-owned DSH adapter. Do not evolve a Pi compatibility shim.
   2. DSH-native first; port a rule only when no DSH-native mechanism covers it.
@@ -105,7 +105,8 @@ git ls-tree --name-only upstream/main test/        # pick engine tests only
 git checkout upstream/main -- test/engine-ambient.test.mjs test/engine-build-review.test.mjs \
   test/profile-loader.test.mjs test/spec-parser.test.mjs test/hygiene-syntax.test.mjs \
   test/contracts.test.mjs test/core-engine.test.mjs test/detectors-transforms.test.mjs \
-  test/packs.test.mjs test/replay-eval.test.mjs test/transforms.test.mjs test/fixtures
+  test/packs.test.mjs test/replay-eval.test.mjs test/transforms.test.mjs \
+  test/edit-target.test.mjs test/source-end.test.mjs test/fixtures
 git show upstream/main:LICENSE > LICENSE-APACHE
 git show upstream/main:NOTICE > NOTICE
 ```
@@ -119,7 +120,8 @@ Then:
    node --test test/engine-ambient.test.mjs test/engine-build-review.test.mjs \
      test/profile-loader.test.mjs test/spec-parser.test.mjs test/hygiene-syntax.test.mjs \
      test/contracts.test.mjs test/core-engine.test.mjs test/detectors-transforms.test.mjs \
-     test/packs.test.mjs test/replay-eval.test.mjs test/transforms.test.mjs
+     test/packs.test.mjs test/replay-eval.test.mjs test/transforms.test.mjs \
+     test/edit-target.test.mjs test/source-end.test.mjs
    ```
 
 3. Commit the vendored update alone, e.g. `vendor: sync upstream <short-sha>`. Keep adapter changes in separate commits.
@@ -133,7 +135,7 @@ Notes:
 
 - Pi-only tests (`test/pi-integration.test.mjs`, `test/ab.test.mjs`, `test/visualize-ab.test.mjs`) exercise the Pi adapter/scripts. Do not treat their failure as a DSH regression; `pi-integration` needs a global Pi install.
 - `test/pack-catalog.test.mjs`, `test/cli-adapters.test.mjs`, and `test/cli-distill.test.mjs` are not synced: they assert the upstream root package manifest/exports (renamed to `@pathguided/modulator`), which the fork intentionally leaves as the old Pi reference manifest.
-- `test/transforms.test.mjs` is synced because it covers the pure v2 `store-and-reference` transform. `test/test-runs.test.mjs`, `test/session-commits.test.mjs`, `test/hangup.test.mjs`, and `test/harness.test.mjs` exercise the upstream Pi/DSH/OpenCode reference adapters or CLI harness and stay upstream-only.
+- Pure suites `test/transforms.test.mjs`, `test/edit-target.test.mjs`, and `test/source-end.test.mjs` are synced. Other upstream tests that exercise reference adapters, CLI/harness, distill, or root manifests (`test/check-commands.test.mjs`, `test/file-checks.test.mjs`, `test/review-brief.test.mjs`, `test/session-habits.test.mjs`, `test/checkpoint-runner.test.mjs`, `test/skill-rule-author.test.mjs`, `test/v2-e2e.test.mjs`, `test/pg17-replay.test.mjs`, and the older adapter/harness suites) stay upstream-only.
 - Upstream's `src/adapters/` (Pi, DSH, OpenCode), `src/cli/`, and `src/harness/` are vendored reference only. The fork's active DSH implementation is `plugin/`.
 - Rollback a bad sync with `git checkout <previous-sha> -- src profiles schema skills packs` (and the copied tests/fixtures); remove `packs/` if the previous snapshot predates it.
 - Local patches to vendored paths: **none**. If one becomes unavoidable, keep it minimal, in its own commit, list it here, and re-apply after every sync. Prefer fixing it upstream.
