@@ -91,6 +91,9 @@ export function parseShellCommand(rawCommand, cwd, forwardedArgs) {
     const filters = piped.map(part => tokenizeShellSegment(part));
 
     const head = tokens.find((t) => !RE_ENV_ASSIGN.test(t));
+    // Activating a Python virtual environment only changes PATH.
+    if (['source', '.'].includes(tokens[0]) && tokens.length === 2 && !piped.length && !syntax.expands &&
+      /(?:^|\/)(?:bin|Scripts)\/activate$/.test(tokens[1])) continue;
     if (['exit', 'exec', 'return', 'source', '.', 'eval', 'alias', 'trap'].includes(head)) return null;
     // Compare absolute launcher paths with the directory of this segment.
     if (cwd && head === 'cd' && tokens.length === 2) cwd = resolve(cwd, tokens[1]);
@@ -111,7 +114,7 @@ export function parseShellCommand(rawCommand, cwd, forwardedArgs) {
       ),
     });
   }
-  return { segments };
+  return segments.length ? { segments } : null;
 }
 
 /**
@@ -120,7 +123,7 @@ export function parseShellCommand(rawCommand, cwd, forwardedArgs) {
  * `&`, `|`, a newline or null. `nested` is true when the command contains a
  * substitution, a subshell, a comment or an unusual redirection. Returns null when it cannot be split.
  */
-function splitShellCommand(command, onSubstitution) {
+export function splitShellCommand(command, onSubstitution) {
   const commands = [];
   const open = []; // Unclosed `"`, `(` and backticks.
   const substitutionDepths = [];
@@ -599,6 +602,89 @@ function normalizeInvocation(tokens, cwd) {
   return words;
 }
 
+// Python project managers with `<name> run <command>`: their options that take a value, and those of
+// them that choose the project. An unknown option that takes a value hides the command.
+const PYTHON_MANAGERS = new Map([
+  ['uv', {
+    takesValue: new RegExp('^(?:-[wifPCp]|--(?:' + [
+      'extra', 'no-extra', 'group', 'no-group', 'only-group', 'env-file', 'with', 'with-editable', 'with-requirements', 'package',
+      'python-platform', 'index', 'default-index', 'index-url', 'extra-index-url', 'find-links', 'index-strategy', 'keyring-provider',
+      'upgrade-package', 'resolution', 'prerelease', 'fork-strategy', 'exclude-newer', 'exclude-newer-package', 'no-sources-package',
+      'reinstall-package', 'link-mode', 'config-setting', 'config-settings-package', 'no-build-isolation-package', 'no-build-package',
+      'no-binary-package', 'cache-dir', 'refresh-package', 'python', 'color', 'allow-insecure-host', 'directory', 'project', 'config-file',
+    ].join('|') + '))$'),
+    project: /^--(?:directory|project|package)$/,
+  }],
+  ['poetry', {
+    aliases: new Map([['-C', '--directory'], ['-P', '--project']]),
+    takesValue: /^(?:--directory|--project)$/, project: /^(?:--directory|--project)$/,
+  }],
+  ['pdm', {
+    aliases: new Map([['-p', '--project']]),
+    takesValue: /^(?:-c|--project|--config|--venv)$/, project: /^--project$/,
+  }],
+  ['pipenv', { takesValue: /^--(?:python|pypi-mirror)$/, project: /^$/ }],
+]);
+
+/**
+ * Read a command that runs pytest directly, as a Python module or through a project manager. Returns
+ * pytest's `args` and the launcher options that choose the `project`, or null for any other command.
+ */
+export function pytestInvocation(words) {
+  return pythonToolInvocation(words, 'pytest');
+}
+
+/** Identify the program after launcher options, keeping project selectors separate from tool arguments. */
+export function pythonToolInvocation(words, target) {
+  const toolName = word => isCurrentDirectoryTool(word) ? '' : posix.basename(withoutToolExtension(word).replaceAll('\\', '/')).toLowerCase();
+  const project = [];
+  let index = 0;
+  const tool = words.length ? toolName(words[0]) : '';
+  const manager = PYTHON_MANAGERS.get(tool);
+  if (manager) {
+    let run = false;
+    for (index = 1; index < words.length; index += 1) {
+      const word = words[index];
+      if (!word.startsWith('-')) {
+        if (run) break;
+        if (word !== 'run') return null;
+        run = true;
+        continue;
+      }
+      if (word === '--') {
+        index += 1;
+        break;
+      }
+      const [, option, value] = /^(--[^=]+)=(.*)$/.exec(word) ?? [null, word];
+      const name = manager.aliases?.get(option) ?? option;
+      // These print something, or read the next word as a script.
+      if (/^(?:-[hsV]|--(?:help|version|script|gui-script))$/.test(name) && !(tool === 'pdm' && name === '-s')) return null;
+      if (run && /^(?:-m|--module)$/.test(name)) {
+        return words[index + 1] === target ? { project, args: words.slice(index + 2) } : null;
+      }
+      const separate = value === undefined && manager.takesValue.test(name);
+      if (manager.project.test(name)) project.push(name, value ?? words[index + 1]);
+      if (separate) index += 1;
+    }
+    if (!run) return null;
+  }
+  if (index >= words.length) return null;
+  const program = toolName(words[index]);
+  if (program === target) return { project, args: words.slice(index + 1) };
+  if (!/^(?:python[\d.]*|py)$/.test(program)) return null;
+  for (index += 1; index < words.length; index += 1) {
+    const module = /^-[bBdEIOPqRsSuvx]*m(.*)$/.exec(words[index]);
+    if (module) {
+      if (!module[1]) index += 1;
+      return (module[1] || words[index]) === target ? { project, args: words.slice(index + 1) } : null;
+    }
+    // `-W` and `-X` take a value, and `py -3.12` chooses a version. Any other word ends the options.
+    if (/^-[bBdEIOPqRsSuvx]*[WX]$/.test(words[index])) index += 1;
+    else if (!/^-(?:[bBdEIOPqRsSuvx]+|[bBdEIOPqRsSuvx]*[WX].+|\d[\d.]*)$/.test(words[index])) return null;
+  }
+  return null;
+}
+
 // Remove wrappers that keep the exit code. Retain the original invocation
 // for shells where the launcher extension determines the result.
 export function unwrapCommand(words, cwd) {
@@ -750,9 +836,19 @@ export function filtersKeepEnd(filters) {
   });
 }
 
+/** True when every filter passes through all of the output, which has `lineCount` lines at the end. */
+export function filtersKeepAll(filters, lineCount) {
+  return filters.every((filter) => {
+    const [name, ...args] = filter ?? [];
+    if (name !== 'tail') return ['tee', 'cat'].includes(name);
+    const count = args.length ? /^-(?:n|-lines=?)?(\d+)$/.exec(args.join(''))?.[1] : 10;
+    return lineCount < Number(count ?? 0);
+  });
+}
+
 /**
  * Key that is equal for commands running the same check, whatever wrappers,
- * redirections, output filters or `echo` markers surround it.
+ * redirections, output filters, `echo` markers or launchers of pytest surround it.
  */
 export function testCheckKey(command) {
   const checks = parseShellCommand(command)?.segments
@@ -774,7 +870,9 @@ export function testCheckKey(command) {
       if (/(?:^|\/)mix\.ps1$/i.test(tool) && !isCurrentDirectoryTool(tool)) {
         tokens[index] = tool.replace(/mix\.ps1$/i, 'mix');
       }
-      return tokens;
+      // Without a list of passing tests, a pass through another launcher could not settle a failure.
+      const pytest = pytestInvocation(tokens.slice(index));
+      return pytest ? [...tokens.slice(0, index), ...pytest.project, 'pytest', ...pytest.args] : tokens;
     });
   return checks?.length ? JSON.stringify(checks) : String(command).trim();
 }
@@ -815,6 +913,20 @@ export function readTestSummary(lines) {
   return trimmed.some((line) => RE_PASSED_SUMMARY.test(line)) ? true : null;
 }
 
+// Printed by node:test, TAP, Jest and Vitest when every test is skipped or removed.
+const RE_NOTHING_PASSED = /^(?:[#ℹ] pass\s+0$|Tests:?\s+(?!.*\bpassed\b)\d)/;
+// Vitest prints one line for a file that passes: `✓ a.test.js (2 tests) 5ms`.
+const RE_FILE_TOTAL = /^✓ (?!.* > ).*\.\w+ \(\d+(?: tests?\b[^)]*)?\)/;
+
+/**
+ * True when a passing run's output shows which tests passed, so a test it does not name did not
+ * pass. Jest and Vitest often name only the files, and may add just the slow tests.
+ */
+export function listsPassedCases(lines, passedCases) {
+  if (passedCases.some((line) => RE_FILE_TOTAL.test(line))) return false;
+  return passedCases.some(testCaseName) || lines.some((line) => RE_NOTHING_PASSED.test(line.trim()));
+}
+
 const DURATION = '\\d+(?:\\.\\d+)?\\s?(?:ms|s|m|h|[µu]s|ns)';
 const RE_CASE_MARK = /^(?:[✔✓✖✗✕×]\s*|(?:not )?ok\b\s*\d*\s*(?:[-+](?:\s+|$))?|(?:PASS|FAIL)\b:?\s*)/i;
 const RE_TAP_TIME = new RegExp([
@@ -829,8 +941,9 @@ const RE_CASE_TIME = new RegExp([
 /**
  * Name of the test in one line of `passed_cases` or `failed_cases`, without the result mark,
  * TAP number and duration that change between runs. Returns null when the line does not name
- * a single test: a skipped or todo test, a TAP group header, a file (`FAIL a.test.js`), or a
- * TAP line with only a number. A file fails when a new test in it fails.
+ * a single test: a skipped or todo test, a TAP group header, a file (`FAIL a.test.js` or
+ * `✓ a.test.js (2 tests)`), or a TAP line with only a number. A file fails when a new test in
+ * it fails.
  */
 export function testCaseName(line) {
   const text = line.trim();
@@ -840,5 +953,6 @@ export function testCaseName(line) {
   if (/^[✔✖] .*\([\d.]+ms\) # /.test(text) && !/\([\d.]+ms\)$| # EXPECTED FAILURE$/.test(text)) return null;
   // Only Vitest names a test after FAIL: `FAIL  a.test.js > group > test`.
   if (/^(?:PASS|FAIL)\b/i.test(text) && !text.includes(' > ')) return null;
+  if (RE_FILE_TOTAL.test(text)) return null;
   return text.replace(tap ? RE_TAP_TIME : RE_CASE_TIME, '').replace(RE_CASE_MARK, '').trim() || null;
 }

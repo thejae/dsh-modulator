@@ -10,6 +10,8 @@ import {
   RE_SHELL_REWRITE,
   SHELL_TOOLS,
   basenamePosix,
+  caseNames,
+  collectTestChecks,
   collectTestRuns,
   countLines,
   detectorResult,
@@ -28,9 +30,11 @@ import {
   latestRunsForRevision,
   latestRunStatus,
   normalizePath,
+  sourceEditedSinceCheck,
   testRunPassed,
   unknownResult,
 } from './helpers.mjs';
+import { sourceLanguage } from '../source-end.mjs';
 import { testCaseName, testCheckKey } from '../shell-command.mjs';
 
 // Match the revision recorded by the shell adapters on a clean checkout.
@@ -39,6 +43,37 @@ function observedTestRevision(event) {
   const git = event?.observations?.git;
   if (git?.dirty !== false || git.diff_sha256) return git?.diff_sha256;
   return git.head_sha ? 'sha256:' + createHash('sha256').update(git.head_sha).digest('hex') : null;
+}
+
+function currentTestRevisions(event) {
+  const { ts_input_digest: ts, elixir_input_digest: elixir } = event.observations?.facts ?? {};
+  return [observedTestRevision(event), ts, elixir].filter(Boolean);
+}
+
+/**
+ * Checks that passed earlier and failed in their latest run, for a finish attempt. One failure
+ * while working is normal, so nothing reports it before the finish.
+ */
+function failedChecksAtFinish(event, state) {
+  // A reviewer does not answer for the builder's checks.
+  if (event.finish_status !== 'attempt' || event.role !== 'build') return detectorResult(false);
+  const held = new Set(state?.openOrigins?.map((origin) => origin.check));
+  const current = currentTestRevisions(event);
+  const matches = [];
+  for (const [check, { command, cases, failing, passedRevision }] of collectTestChecks(event, state)) {
+    // The same code also passed, so the test is flaky or the builder undid a trial change.
+    if (!failing || held.has(check) || current.includes(passedRevision)) continue;
+    const regressed = [...cases].filter(([name, { count }]) => name !== null && count > 0);
+    matches.push({
+      facts: { regressed: regressed.map(([name]) => name).sort().join(', ') || command, regressed_check: command },
+      origin: {
+        check, command, finish_only: true,
+        ...(regressed.length ? { regressed_cases: regressed.map(([, { line }]) => line) } : {}),
+      },
+    });
+  }
+  const [first, ...additionalMatches] = matches;
+  return first ? { matched: true, ...first, additionalMatches } : detectorResult(false);
 }
 
 function extractNearbyFact(event) {
@@ -73,10 +108,6 @@ function extractCurrentExcerptFact(event) {
     }
   }
   return null;
-}
-
-function caseNames(lines) {
-  return new Set((lines ?? []).map(testCaseName).filter(Boolean));
 }
 
 function checkOutputSize(event, minBytes, minLines) {
@@ -424,7 +455,7 @@ export const UNIVERSAL_BUILD_DETECTORS = Object.freeze([
     description: 'Matches when adapter-captured file parse checks detect a truncated or unparseable written file.',
     events: ['tool_result'],
     supportsExpect: false,
-    providesFacts: ['file', 'parse_error'],
+    providesFacts: ['file', 'parse_error', 'repair'],
     run: (event) => {
       if (isCancelledOrTimedOut(event)) return unknownResult();
       if (hasMissingObservation(event, ['file_excerpts', 'parse'])) return unknownResult();
@@ -451,6 +482,10 @@ export const UNIVERSAL_BUILD_DETECTORS = Object.freeze([
               typeof failed.parse_error === 'string' && failed.parse_error.trim()
                 ? failed.parse_error.trim()
                 : 'File appears truncated or failed to parse',
+            // A long file written in full again can be cut off again.
+            repair: sourceLanguage(targetPath)
+              ? 'If it was cut off, keep the existing text and add only the rest.'
+              : 'Rewrite the complete file cleanly.',
           },
         });
       }
@@ -491,15 +526,17 @@ export const UNIVERSAL_BUILD_DETECTORS = Object.freeze([
 
   Object.freeze({
     name: 'tests_regressed_twice',
-    description: 'Matches when previously passing test checks fail repeatedly (`min_regressions`, default 2).',
+    description: 'Matches when previously passing test checks fail repeatedly (`min_regressions`, default 2). A rule with `if_ignored` also holds the finish when the latest run of such a check failed, even once.',
     events: ['tool_result'],
     supportsExpect: false,
-    providesFacts: ['regressed'],
+    providesFacts: ['regressed', 'regressed_check'],
     params: {
       min_regressions: { type: 'integer', min: 1, max: 20 },
     },
+    recheckAtFinish: true,
     run: (event, state, paramsOrOrigin) => {
       if (isCancelledOrTimedOut(event)) return unknownResult();
+      if (event?.type === 'finish') return failedChecksAtFinish(event, state);
       if (hasMissingObservation(event, ['test_runs'])) return unknownResult();
 
       const currentRuns = event?.observations?.test_runs;
@@ -508,71 +545,80 @@ export const UNIVERSAL_BUILD_DETECTORS = Object.freeze([
       }
 
       const minRegressions = extractParams(paramsOrOrigin).min_regressions ?? 2;
-      const allRuns = collectTestRuns(event, state);
-
-      // Per check: failures of each case since it last passed, with null for the whole check.
-      // A name has an entry only after it passed in that check. Names are not compared across
-      // checks because another test file can contain a new test with the same name.
-      const failsByCheck = new Map();
-      for (const { run } of allRuns) {
-        const check = testCheckKey(run.command);
-        if (!failsByCheck.has(check)) failsByCheck.set(check, new Map());
-        const fails = failsByCheck.get(check);
-        const passedNames = caseNames(run.passed_cases);
-        const failedNames = caseNames(run.failed_cases);
-        if (testRunPassed(run)) passedNames.add(null);
-        // A run that lists failed cases can contain only new tests that never passed.
-        else if (run.passed === false && !run.failed_cases?.length) failedNames.add(null);
-
-        for (const name of failedNames) {
-          // Two tests share this name, so an earlier pass can belong to the other one.
-          if (passedNames.has(name)) fails.delete(name);
-          else if (fails.has(name)) fails.set(name, fails.get(name) + 1);
-        }
-        for (const name of passedNames) {
-          if (!failedNames.has(name)) fails.set(name, 0);
-        }
-      }
-
-      const regressed = new Set();
+      const checks = collectTestChecks(event, state);
+      // A tool result may report several commands and need not have a command of its own.
+      const regressions = new Map();
       for (const run of currentRuns) {
         if (run.passed === null) continue;
-        const fails = failsByCheck.get(testCheckKey(run.command));
+        const check = testCheckKey(run.command);
+        const cases = checks.get(check)?.cases;
+        if (!cases) continue; // Later runs in this batch evicted the check.
         const failedNames = run.failed_cases?.length ? caseNames(run.failed_cases) : [null];
         for (const name of failedNames) {
-          if ((fails.get(name) ?? 0) >= minRegressions) regressed.add(name ?? run.command);
+          if ((cases.get(name)?.count ?? 0) < minRegressions) continue;
+          if (!regressions.has(check)) regressions.set(check, { command: run.command, names: new Set() });
+          regressions.get(check).names.add(name ?? run.command);
         }
       }
+      if (!regressions.size) return detectorResult(false);
 
-      if (regressed.size === 0) return detectorResult(false);
-      return detectorResult(true, {
-        facts: { regressed: [...regressed].sort().join(', ') },
-      });
+      const matches = [];
+      for (const [check, { command, names }] of regressions) {
+        // A partial pass resets the failure count, but the open check still needs every
+        // regressed case to pass together on the revision that clears it.
+        const previous = state?.openOrigins?.find((origin) => origin.check === check);
+        const unresolved = new Map();
+        for (const line of previous?.regressed_cases ?? []) unresolved.set(testCaseName(line), line);
+        for (const [name, { count, line }] of checks.get(check).cases) {
+          if (name !== null && count >= minRegressions) unresolved.set(name, line);
+        }
+        matches.push({
+          facts: {
+            regressed: [...new Set([...names, ...unresolved.keys()])].sort().join(', '),
+            regressed_check: command,
+          },
+          origin: { check, command, ...(unresolved.size > 0 ? { regressed_cases: [...unresolved.values()] } : {}) },
+        });
+      }
+      const [first, ...additionalMatches] = matches;
+      return { matched: true, ...first, additionalMatches };
     },
   }),
 
   Object.freeze({
     name: 'tests_green',
-    description: 'Expectation detector confirming trusted test runs are green for the current revision.',
+    description: 'Expectation detector confirming trusted test runs are green for the current revision and name each regressed test as passed.',
     events: ['tool_result', 'finish'],
     supportsExpect: true,
     run: (event, state, paramsOrOrigin) => {
       if (isCancelledOrTimedOut(event)) return unknownResult();
       if (hasMissingObservation(event, ['test_runs'])) return unknownResult();
 
+      const origin = extractOrigin(state, paramsOrOrigin);
+      // A retry after a refused finish has the same exceptions as the first attempt.
+      // A repeated failure replaces this origin and still requires its own command.
+      if (origin?.finish_only && event.type === 'finish' && event.finish_status === 'attempt') {
+        const entry = collectTestChecks(event, state).get(origin.check);
+        if (entry?.coveredBySuite || (entry?.failing && currentTestRevisions(event).includes(entry.passedRevision))) {
+          return detectorResult(true);
+        }
+      }
       const currentRev = event.observations?.git?.dirty === false
         ? observedTestRevision(event) : getLatestDiffSha256(event, state);
       if (!currentRev) return unknownResult();
-      const origin = extractOrigin(state, paramsOrOrigin);
       const runs = collectTestRuns(event, state).filter(({ event: ev }) =>
         origin?.seq == null || ev.seq > origin.seq);
       if (runs.length === 0) return unknownResult();
 
       // Mix records the input digest used by the Elixir gate. Count that
       // evidence only if both the Git diff and the Elixir inputs still match.
-      const inputs = event.observations?.facts?.elixir_input_digest;
+      // The same applies to a compiler run and the TypeScript inputs.
+      const { elixir_input_digest: inputs, ts_input_digest: tsInputs } = event.observations?.facts ?? {};
       const revisions = runs.map(entry => {
         const { event: observed, run } = entry;
+        if (tsInputs && run.revision_sha256 === tsInputs && observedTestRevision(observed) === currentRev) {
+          return { ...entry, run: { ...run, revision_sha256: currentRev } };
+        }
         if (!inputs || run.revision_sha256 !== inputs || observedTestRevision(observed) !== currentRev) return entry;
         const facts = observed.observations.facts;
         if (facts?.elixir_input_digest !== inputs || !Object.hasOwn(facts, 'elixir_check_verified')) return entry;
@@ -581,17 +627,28 @@ export const UNIVERSAL_BUILD_DETECTORS = Object.freeze([
       });
       const latest = latestRunsForRevision(revisions, currentRev, (run) =>
         JSON.stringify([testCheckKey(run.command), run.target]));
-      const status = latestRunStatus(latest);
-      if (!status.matched) return status;
-      const relevant = origin?.command
-        ? latest.filter(({ run }) => testCheckKey(run.command) === testCheckKey(origin.command))
+      // Judge only the check that regressed. Another check that regressed is held separately.
+      const check = origin?.check ?? (origin?.command && testCheckKey(origin.command));
+      const relevant = check
+        ? latest.filter(({ run }) => testCheckKey(run.command) === check)
         : latest;
-      if (!relevant.length) return detectorResult(false);
+      const status = latestRunStatus(relevant);
+      if (!status.matched) return status;
       if (Array.isArray(origin?.regressed_cases) && origin.regressed_cases.length > 0) {
         const passedCases = caseNames(relevant.flatMap(({ run }) => run.passed_cases ?? []));
         const required = origin.regressed_cases.map(testCaseName);
+        if (required.every((name) => passedCases.has(name))) return detectorResult(true);
+        // The same check passes, but its output cannot show whether these cases ran. A correct
+        // fix can look the same as a removed test, so stop waiting without reporting a pass.
+        if (relevant.some(({ run }) => run.cases_omitted)) {
+          return {
+            ...unknownResult(),
+            unverifiable: true,
+            detail: 'The check passed, but its output does not list every test that passed, so nothing confirms that the regressed tests passed.',
+          };
+        }
         if (passedCases.size === 0 || required.includes(null)) return unknownResult();
-        return detectorResult(required.every((name) => passedCases.has(name)));
+        return detectorResult(false);
       }
       return detectorResult(true);
     },
@@ -667,6 +724,30 @@ export const UNIVERSAL_BUILD_DETECTORS = Object.freeze([
       if (git.dirty === false && git.diff_lines === 0) return detectorResult(true);
       if (typeof git.diff_sha256 !== 'string' || !git.diff_sha256) return unknownResult();
       return detectorResult(git.diff_read_sha256 === git.diff_sha256);
+    },
+  }),
+
+  Object.freeze({
+    name: 'edits_unchecked',
+    description: 'Matches a finish attempt when source files changed after the last command that could check them: tests, a type check, lint, a build or the program. The result of that command does not matter. Never matches while another verification rule holds the finish.',
+    events: ['finish'],
+    supportsExpect: false,
+    providesFacts: ['unchecked_files'],
+    run: (event, state) => {
+      if (isCancelledOrTimedOut(event)) return unknownResult();
+      if (event?.finish_status !== 'attempt') return detectorResult(false);
+      const git = event.observations?.git;
+      if (!git || hasMissingObservation(event, ['git'])) return unknownResult();
+      // Without a shell the model cannot run anything. Only Pi reports its tools.
+      if (event.observations.facts?.has_shell === false || state?.openVerification) return detectorResult(false);
+      // Hosts that do not track the build's commits report only uncommitted changes.
+      if (git.dirty === false && !git.review_sha256) return detectorResult(false);
+      const files = sourceEditedSinceCheck(event, state);
+      if (files.length === 0) return detectorResult(false);
+      const shown = files.slice(0, 5).join(', ');
+      return detectorResult(true, {
+        facts: { unchecked_files: files.length > 5 ? `${shown} and ${files.length - 5} more` : shown },
+      });
     },
   }),
 
@@ -761,7 +842,8 @@ export const UNIVERSAL_BUILD_DETECTORS = Object.freeze([
           : (Array.isArray(changed) && changed.length > 0) ||
             history.some((e) => e && e.type === 'tool_result' && EDIT_TOOLS.has(e.tool) && e.is_error === false);
 
-      const hasGreenTest = collectTestRuns(event, state).some(({ run }) => testRunPassed(run));
+      // A check has a null case only after a run of it passed.
+      const hasGreenTest = [...collectTestChecks(event, state).values()].some(({ cases }) => cases.has(null));
 
       if (hasEdits && hasGreenTest) {
         return detectorResult(false);
@@ -779,12 +861,9 @@ export const UNIVERSAL_BUILD_DETECTORS = Object.freeze([
     supportsExpect: false,
     run: (event) => {
       if (!['find', 'ls', 'grep'].includes(event?.tool)) return detectorResult(false);
-      const rawPath =
-        typeof event.path === 'string'
-          ? event.path.trim()
-          : typeof event.input?.path === 'string'
-            ? event.input.path.trim()
-            : '';
+      // The event's path can already be relative to the project. Judge what the model wrote.
+      const written = event.input?.path ?? event.path;
+      const rawPath = typeof written === 'string' ? written.trim() : '';
       if (!rawPath) return detectorResult(false);
       const norm = normalizePath(rawPath);
       return detectorResult(

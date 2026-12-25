@@ -291,6 +291,7 @@ const GIT_OBS_ALLOWED = new Set([
 ]);
 const TEST_RUN_ALLOWED = new Set([
   'command', 'passed', 'exit_code', 'target', 'revision_sha256', 'failed_cases', 'passed_cases',
+  'cases_omitted',
 ]);
 const REVIEW_RESULT_ALLOWED = new Set(['reviewer_session_id', 'verdict', 'findings', 'summary', 'error', 'usage']);
 const REVIEW_FINDING_ALLOWED = new Set(['id', 'severity', 'summary', 'path', 'line']);
@@ -439,6 +440,9 @@ function validateObservations(obs, path, issues) {
         }
         if (Object.hasOwn(tr, 'revision_sha256')) {
           checkPatternString(tr.revision_sha256, RE_SHA256_PREFIXED, 'sha256:<64-hex>', `${tp}.revision_sha256`, issues);
+        }
+        if (Object.hasOwn(tr, 'cases_omitted') && typeof tr.cases_omitted !== 'boolean') {
+          addIssue(issues, CONTRACT_ERROR_CODES.INVALID_TYPE, `${tp}.cases_omitted`, `${tp}.cases_omitted: expected boolean`);
         }
         for (const f of ['failed_cases', 'passed_cases']) {
           if (Object.hasOwn(tr, f) && (!Array.isArray(tr[f]) || !tr[f].every((s) => typeof s === 'string' && s.length > 0 && s.length <= 512))) {
@@ -1162,6 +1166,15 @@ export function validateRule(rule, options = {}) {
                 CONTRACT_ERROR_CODES.UNKNOWN_DETECTOR,
                 `${ep}.detector`,
                 `${ep}.detector: expect detector "${x.detector}" has no executable implementation`,
+                ruleId,
+              );
+            }
+            if (det.requiresTrigger && rule.when?.detector !== det.requiresTrigger) {
+              addIssue(
+                issues,
+                CONTRACT_ERROR_CODES.UNSUPPORTED_EXPECT_DETECTOR,
+                `${ep}.detector`,
+                `${ep}.detector: "${x.detector}" needs "${det.requiresTrigger}" as when.detector in the same rule`,
                 ruleId,
               );
             }

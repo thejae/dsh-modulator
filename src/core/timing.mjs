@@ -11,15 +11,24 @@ const STATIC_TEXT = new Map([
   ['diff-hygiene', 'Clean up working-tree hygiene issues before finishing.'],
 ]);
 
+function fixedText({ id, do: { tell } }) {
+  return /\{[^}]+\}/.test(tell) ? STATIC_TEXT.get(id) : tell;
+}
+
+/** Say why the timing arms leave a rule out, or return null when they use it. */
+export function timingExclusion(rule) {
+  if (rule.when.event !== 'tool_result') return `it runs on ${rule.when.event}; the timing arms use only tool_result rules`;
+  if (!rule.do.tell) return 'it sends no message; the timing arms compare only do.tell messages';
+  if (!fixedText(rule)) return 'its message contains live values; the timing arms need a fixed text';
+  return null;
+}
+
 export function timingRules(resolvedRules, live = false) {
   const selected = [];
   for (const resolved of resolvedRules) {
     const { rule } = resolved;
-    if (rule.when.event !== 'tool_result' || !rule.do.tell) continue;
-    const dynamic = /\{[^}]+\}/.test(rule.do.tell);
-    const fixed = dynamic ? STATIC_TEXT.get(rule.id) : rule.do.tell;
-    if (!fixed) continue;
-    const variant = { ...rule, do: { tell: live ? rule.do.tell : fixed } };
+    if (timingExclusion(rule)) continue;
+    const variant = { ...rule, do: { tell: live ? rule.do.tell : fixedText(rule) } };
     delete variant.if_ignored;
     selected.push({ ...resolved, rule: variant });
   }

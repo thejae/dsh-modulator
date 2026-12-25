@@ -400,7 +400,9 @@ function parseRecordTimestampMs(record, fallbackMs) {
  *   model?: string | null,
  *   mode?: 'active' | 'silent' | 'off',
  *   now?: () => Date,
- * }} [options]
+ *   onWriteError?: (error: Error) => void,
+ * }} [options] With `onWriteError`, the first failed write is reported there instead of thrown,
+ *   and later writes are skipped. Invalid records still throw.
  */
 export function createRecordStore(options = {}) {
   const stateDir = resolve(options.stateDir ?? defaultStateDir());
@@ -413,6 +415,7 @@ export function createRecordStore(options = {}) {
     if (options.allowInsideRepo !== true) assertOutsideRepo(recordsDir, repoPath);
   }
   checkLocation();
+  let writesStopped = false;
 
   function mutate(operation) {
     checkLocation();
@@ -483,19 +486,26 @@ export function createRecordStore(options = {}) {
       };
       const target = join(recordsDir, safeSessionFileName(record.session_id));
       const line = `${JSON.stringify(snapshot)}\n`;
-      mutate(() => {
-        checkStoreFile(target);
-        const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | (constants.O_NOFOLLOW ?? 0);
-        const fd = openSync(target, flags, 0o600);
-        try {
-          const stat = fstatSync(fd);
-          if (!stat.isFile() || stat.nlink !== 1) throw new Error(`Unsafe record file at ${target}`);
-          if (stat.mode & 0o077) fchmodSync(fd, 0o600);
-          appendFileSync(fd, line);
-        } finally {
-          closeSync(fd);
-        }
-      });
+      if (writesStopped) return;
+      try {
+        mutate(() => {
+          checkStoreFile(target);
+          const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | (constants.O_NOFOLLOW ?? 0);
+          const fd = openSync(target, flags, 0o600);
+          try {
+            const stat = fstatSync(fd);
+            if (!stat.isFile() || stat.nlink !== 1) throw new Error(`Unsafe record file at ${target}`);
+            if (stat.mode & 0o077) fchmodSync(fd, 0o600);
+            appendFileSync(fd, line);
+          } finally {
+            closeSync(fd);
+          }
+        });
+      } catch (err) {
+        if (!options.onWriteError) throw err;
+        writesStopped = true;
+        options.onWriteError(err);
+      }
     },
 
     /**

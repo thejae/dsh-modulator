@@ -211,6 +211,9 @@ export function createRegistry(initial = {}) {
       description: typeof def.description === 'string' ? def.description : '',
       events: def.events ? Object.freeze([...def.events]) : null,
       supportsExpect: def.supportsExpect !== false,
+      recheckAtFinish: def.recheckAtFinish === true,
+      requiresTrigger: def.requiresTrigger ?? null,
+      checkParams: def.checkParams ?? null,
       params,
       providesFacts: def.providesFacts ? Object.freeze([...def.providesFacts]) : Object.freeze([]),
       run: def.run ?? null,
@@ -303,13 +306,20 @@ export function createRegistry(initial = {}) {
           },
         ];
       }
-      return checkParamsAgainstSpec(
+      const issues = checkParamsAgainstSpec(
         params,
         det.params,
         CONTRACT_ERROR_CODES.INVALID_DETECTOR_PARAM,
         pathPrefix,
         ruleId,
       );
+      if (issues.length || !det.checkParams) return issues;
+      return det.checkParams(params ?? {}).map(({ path, message }) => ({
+        code: CONTRACT_ERROR_CODES.INVALID_DETECTOR_PARAM,
+        path: `${pathPrefix}.${path}`,
+        message: `${pathPrefix}.${path}: ${message}`,
+        ...(ruleId ? { rule_id: ruleId } : {}),
+      }));
     },
 
     validateTransformParams(name, params, pathPrefix = 'params', ruleId = undefined) {

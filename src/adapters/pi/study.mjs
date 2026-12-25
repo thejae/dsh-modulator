@@ -4,6 +4,14 @@ import { appendFileSync, constants, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isPathOutsideCheckout } from './observations.mjs';
 
+/**
+ * Path of the pack that the A/B runner compares, or null. The runner keeps it outside the working
+ * copy. Delete the file after loading it: the model can print this variable.
+ */
+export function studyCandidatePack(env = process.env) {
+  return (env.PI_MODULATOR_AB_STAGE && env.PI_MODULATOR_AB_CANDIDATE_PACK) || null;
+}
+
 export function piStudyOptions({ stateDir, cwd, env = process.env }) {
   const stage = env.PI_MODULATOR_AB_STAGE;
   if (!stage) return null;
@@ -31,9 +39,18 @@ export function piStudyOptions({ stateDir, cwd, env = process.env }) {
     hooks: {
       onEvent(event) {
         if (event.review_result && event.review_result.reviewer_session_id !== event.session_id) {
-          const { reviewer_session_id, usage, verdict } = event.review_result;
-          log({ type: 'review', reviewer_session_id, usage, verdict });
+          const { reviewer_session_id, usage, verdict, findings } = event.review_result;
+          log({ type: 'review', reviewer_session_id, usage, verdict, findings: findings?.length ?? 0, at: event.timestamp });
         }
+      },
+      // Why a build ended without a review appears nowhere else when it settles without the completion tool.
+      onFinishResult(result) {
+        log({
+          type: 'finish', accepted: result.accepted,
+          repair_after: result.enteredRepairPhase ? result.reviewResult.reviewer_session_id : null,
+          skip_reason: result.reviewSkipReason ?? null,
+          blocked_reason: result.reviewBlocked ? result.reason : null,
+        });
       },
       onDelivery(event, actions, outcomes) {
         if (!arm) return;

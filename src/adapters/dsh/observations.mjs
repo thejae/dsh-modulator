@@ -11,12 +11,15 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath } from 'node:url';
 import {
   analyzeVerificationCommand,
+  captureEditTarget,
   captureGitObservation,
+  captureSourceEnd,
   captureStackObservations,
   checkJson,
   extractTestRunObservation,
   isGitDiffCommand,
   isMixCheck,
+  startFacts,
 } from '../pi/observations.mjs';
 import { powerShellToPosix, readPowerShellResult } from '../../shell-command.mjs';
 
@@ -43,7 +46,7 @@ export function sha256Prefixed(data) {
 }
 
 // Resolve the nearest existing path component, including dangling symlinks.
-function canonicalPath(path) {
+export function canonicalPath(path) {
   let current = resolve(path);
   const tail = [];
   while (!lstatSync(current, { throwIfNoEntry: false })) {
@@ -134,6 +137,22 @@ export function readDshResult(nativeToolName, readable, exitCode, output, isErro
   return isPowerShellTool(nativeToolName)
     ? readPowerShellResult(readable, exitCode, output, isError)
     : { command: readable, exitCode };
+}
+
+/**
+ * Convert the data of a `dsh` `assistant/message` session event to the message shape that the
+ * review verdict parser reads. An interrupted or truncated answer keeps a stop reason other
+ * than `stop`, so it never yields a verdict.
+ */
+export function readDshFinalMessage(data) {
+  const finish = data?.stream?.findLast?.((record) => record?.chunk?.type === 'finish');
+  return {
+    role: 'assistant',
+    // The host also treats a stream without a finish record as a normal stop.
+    stopReason: data?.interrupted ? 'aborted' : finish?.chunk.reason?.kind ?? 'stop',
+    content: (data?.message?.content ?? []).map((block) =>
+      block?.type === 'tool-call' ? { ...block, type: 'toolCall' } : block),
+  };
 }
 
 /**
@@ -386,6 +405,7 @@ export function captureObservationsForEvent({
   role,
   tool = null,
   path = null,
+  writtenContent = null,
   command = null,
   commandUnreadable = false,
   isError = false,
@@ -393,6 +413,7 @@ export function captureObservationsForEvent({
   errorCode = null,
   outputExcerpt = '',
   outputText = outputExcerpt,
+  toolInput = null,
   cancelled = false,
   timedOut = false,
   finishStatus = null,
@@ -409,6 +430,8 @@ export function captureObservationsForEvent({
   elixirContext = null,
   elixirStartDigest = null,
   powerShellMix,
+  fileChecks = [],
+  fileStartDigests = null,
   gitTimeoutMs = DEFAULT_GIT_TIMEOUT_MS,
 }) {
   const safeElapsed = Math.max(0, Math.floor(Number.isFinite(elapsedMs) ? elapsedMs : 0));
@@ -460,6 +483,7 @@ export function captureObservationsForEvent({
   if (needsGit && cwd) {
     const gitRes = captureGitObservation(cwd, {
       timeoutMs: gitTimeoutMs,
+      sessionStartMs: Date.now() - safeElapsed,
       diffReads,
       diffTruncated,
       diffOutput:
@@ -484,13 +508,7 @@ export function captureObservationsForEvent({
   }
 
   if (eventType === 'start' && cwd) {
-    const parts = [`node ${process.version}`];
-    if (gitObs?.branch) {
-      parts.push(`git ${gitObs.dirty ? 'dirty' : 'clean'} on ${gitObs.branch}`);
-    }
-    if (!Object.hasOwn(facts, 'facts')) {
-      facts.facts = parts.join('; ');
-    }
+    if (!Object.hasOwn(facts, 'facts')) facts.facts = startFacts(cwd, gitObs);
   }
 
   if (eventType === 'tool_result' && cwd) {
@@ -501,10 +519,10 @@ export function captureObservationsForEvent({
       (errorCode === 'FS_EDIT_NOT_FOUND' || RE_EDIT_MISMATCH.test(outputExcerpt));
 
     if (isEditMismatch) {
-      const cap = captureFileExcerpt(cwd, path);
+      const cap = captureEditTarget(cwd, path, toolInput, outputExcerpt);
+      if (cap.current) facts.current = cap.current;
       if (cap.excerpt) {
         fileExcerpts.push(cap.excerpt);
-        facts.current = cap.excerpt.content.slice(0, 4096);
         facts.file = cap.excerpt.path;
       } else if (cap.missing) {
         missing.push(cap.missing);
@@ -516,6 +534,9 @@ export function captureObservationsForEvent({
       } else if (cap.missing) {
         missing.push(cap.missing);
       }
+    } else if (['write', 'edit'].includes(tool) && !isError && path) {
+      const excerpt = captureSourceEnd(cwd, path, tool === 'write' ? writtenContent : undefined);
+      if (excerpt) fileExcerpts.push(excerpt);
     }
 
     const isMissingPath =
@@ -543,6 +564,7 @@ export function captureObservationsForEvent({
         cancelled,
         timedOut,
         outputText,
+        outputTruncated: diffTruncated,
         revisionSha256: revSha,
         cwd,
       });
@@ -552,12 +574,14 @@ export function captureObservationsForEvent({
     }
   }
 
-  if (tsContext || elixirContext || powerShellMix) {
+  if (tsContext || elixirContext || powerShellMix || fileChecks.length) {
     captureStackObservations({
       cwd, eventType, finishStatus, tool, command: (stackCheck || isEsmError) ? command : null,
       isError, exitCode, cancelled, timedOut, outputExcerpt, outputText,
+      outputTruncated: diffTruncated,
       tsContext, elixirContext, elixirStartDigest, powerShellMix, gitTimeoutMs, gitObs, cmdAnalysis: tsContext ? cmdAnalysis : null, isPendingEsmRerun,
       captureTestRun: stackCheck,
+      fileChecks, fileStartDigests, shellCommand: command,
       facts, missing, testRuns,
     });
   }

@@ -51,6 +51,8 @@ export function buildCombinedRefusalMessage(candidates) {
 }
 
 function checkRuleLimits(candidate, session, turn, defaultCooldownTurns, useDefaultCooldown) {
+  // A refusal supersedes even an empty message. Otherwise, leave its budget unused.
+  if (candidate.facts_unavailable) return 'facts_unavailable';
   const rule = candidate.resolvedRule.rule;
   const rs = getOrCreateRuleState(session.ruleState, rule.id);
 
@@ -387,8 +389,9 @@ export function resolveFinishCandidates({
       const secondary = eligibleRefuses.slice(1);
       const combinedMessage = buildCombinedRefusalMessage(eligibleRefuses);
       const combinedBytes = Buffer.byteLength(combinedMessage, 'utf8');
-      const allRuleIds = eligibleRefuses.map((c) => c.resolvedRule.rule.id);
-      const otherRuleIds = secondary.map((c) => c.resolvedRule.rule.id);
+      // One rule can hold the finish for several checks.
+      const allRuleIds = [...new Set(eligibleRefuses.map((c) => c.resolvedRule.rule.id))];
+      const otherRuleIds = allRuleIds.slice(1);
 
       finishRefusalSelected = true;
       primaryRefusalRuleId = primary.resolvedRule.rule.id;

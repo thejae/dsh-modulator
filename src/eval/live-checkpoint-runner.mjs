@@ -338,7 +338,7 @@ function readUsage(raw, pricing, pi = false) {
   return { usage, spend_usd: spend };
 }
 
-const BUNDLED_STACK_NAMES = Object.freeze(['typescript-node', 'elixir']);
+const BUNDLED_STACK_NAMES = Object.freeze(['typescript-node', 'elixir', 'rust', 'go', 'python-pytest', 'python-mypy']);
 let cachedBundledRulesById = null;
 
 /**

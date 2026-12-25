@@ -4,7 +4,7 @@
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { runGit, sha256Prefixed } from './observations.mjs';
+import { isNestedCheckout, runGit, sha256Prefixed } from './observations.mjs';
 
 const MAX_REFLOG_ENTRIES = 1000;
 const RE_COMMIT_ACTION = /^(?:commit|cherry-pick|revert|am)\b/;
@@ -69,7 +69,7 @@ function commitsSince(cwd, mark, head) {
     ? 'HEAD also moved to other history, for example by a merge, rebase or checkout' : null };
 }
 
-/** The tree Git would commit now. Objects and index changes go to a temporary directory. */
+/** The tree Git would commit now, without nested checkouts. Objects and index changes go to a temporary directory. */
 function worktreeTree(cwd) {
   const temp = mkdtempSync(join(tmpdir(), 'pi-modulator-tree-'));
   try {
@@ -87,7 +87,10 @@ function worktreeTree(cwd) {
     const mtime = Math.floor(statSync(index).mtimeMs / 1000);
     utimesSync(env.GIT_INDEX_FILE, mtime, mtime);
     const git = (...args) => runGit(root, ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], undefined, env);
-    git('add', '-A');
+    // Git would add a nested checkout as a link to its commit, or fail when it has none.
+    const nested = git('ls-files', '--others', '--exclude-standard', '-z').split('\0')
+      .filter(path => isNestedCheckout(root, path));
+    git('add', '-A', '--', '.', ...nested.map(path => `:(exclude,top,literal)${path}`));
     return git('write-tree').trim();
   } finally {
     rmSync(temp, { recursive: true, force: true });

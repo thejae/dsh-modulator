@@ -11,7 +11,7 @@ Conduct an independent, read-only audit of code changes against `spec.md` (when 
 
 ## Arguments
 
-Accept optional `[path/to/spec.md]` and optional `[git-range]` (for example `main..HEAD` or `HEAD~1..HEAD`). If no git range is supplied, inspect uncommitted changes (`git status`, `git diff`, `git diff --cached`) when present, or `HEAD~1..HEAD` when the working tree is clean.
+Accept optional `[path/to/spec.md]` and optional `[git-range]` (for example `main..HEAD` or `HEAD~1..HEAD`). If no git range is supplied, inspect uncommitted changes (`git status`, `git diff`, `git diff --cached`) when present. When the working tree is clean, use the range that Modulator's message about this checkout names, or `HEAD~1..HEAD` without one.
 
 ## Phase 1: Batch-Read Diff, Spec & Full Changed Files
 

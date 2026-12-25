@@ -37,15 +37,26 @@ export function checkStoreFile(path) {
   return stat;
 }
 
+// Sessions share one store, and a write holds the lock for about a millisecond.
+const LOCK_WAIT_MS = 500;
+
 // The lock covers the entire read/modify/write operation, including appends
 // that compete with compaction. Never break a lock held by another process.
 export function withStoreLock(lockPath, mutate) {
   mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
-  try {
-    mkdirSync(lockPath, { mode: 0o700 });
-  } catch (err) {
-    if (err.code !== 'EEXIST') throw err;
-    throw new Error(`Store busy. Retry after the writer releases ${lockPath}`, { cause: err });
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      mkdirSync(lockPath, { mode: 0o700 });
+      break;
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      if (Date.now() >= deadline) {
+        throw new Error(`Store busy. Retry after the writer releases ${lockPath}`, { cause: err });
+      }
+      // Writes are synchronous, so the wait is too. The random part keeps waiting sessions out of step.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1 + Math.random() * 10);
+    }
   }
   try {
     return mutate();

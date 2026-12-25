@@ -19,13 +19,13 @@ function escapeRegex(str) {
 export function globMatch(pattern, targetPath) {
   if (typeof pattern !== 'string' || typeof targetPath !== 'string') return false;
   if (!pattern.length || !targetPath.length) return false;
+  return globMatcher(pattern)(targetPath);
+}
+
+/** The same test for one pattern and many paths. */
+export function globMatcher(pattern) {
 
   const normPattern = pattern.replace(/\\/g, '/');
-  let normTarget = targetPath.replace(/\\/g, '/');
-  if (!normPattern.startsWith('./') && normTarget.startsWith('./')) {
-    normTarget = normTarget.slice(2);
-  }
-
   const regexStr =
     '^' +
     escapeRegex(normPattern).replace(/\*\*\/|\*\*|\*/g, (tok) => {
@@ -35,7 +35,14 @@ export function globMatch(pattern, targetPath) {
     }) +
     '$';
 
-  return new RegExp(regexStr).test(normTarget);
+  const regex = new RegExp(regexStr);
+  return (targetPath) => {
+    let normTarget = targetPath.replace(/\\/g, '/');
+    if (!normPattern.startsWith('./') && normTarget.startsWith('./')) {
+      normTarget = normTarget.slice(2);
+    }
+    return regex.test(normTarget);
+  };
 }
 
 /**

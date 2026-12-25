@@ -4,7 +4,7 @@
   "layer": "universal",
   "version": "2.0.0",
   "owner": "pathguided",
-  "digest": "sha256:152accf86d0919f078ee7775d6f1a6f7359dc1ee8dbb39b29bb2878def29c312",
+  "digest": "sha256:07637bbcd25bc417fb5b60861e6b7557166e644a21d74477bd74626b5eac7094",
   "description": "Clean, hint-free universal defaults for chat, build, and review sessions. Provides low-cost recovery and output hygiene in chat, workhorse habit reminders with frontier model exclusions, and verification and gated isolated self-review in build and review.",
   "rules": [
     {
@@ -146,7 +146,7 @@
         "detector": "file_incomplete"
       },
       "do": {
-        "tell": "{file} appears truncated or syntactically incomplete ({parse_error}). Rewrite the complete file cleanly."
+        "tell": "{file} appears truncated or syntactically incomplete ({parse_error}). {repair}"
       },
       "expect": {
         "detector": "file_parses",
@@ -407,7 +407,7 @@
         "detector": "tests_green"
       },
       "if_ignored": {
-        "refuse": "Fix and rerun the checks that passed earlier and then failed. If a check is blocked, report what prevents a rerun."
+        "refuse": "This check passed earlier, then failed, and has not recovered: {regressed_check}. Regressed: {regressed}. Fix the cause and rerun the check. If the failure is expected or the check cannot run, say why when you finish."
       },
       "limit": {
         "per_session": 1
@@ -444,8 +444,32 @@
       ]
     },
     {
+      "id": "verify-after-edit",
+      "pack": "universal",
+      "enabled": false,
+      "description": "Refuse the first build finish when source files changed after the last command that could check them.",
+      "when": {
+        "event": "finish",
+        "role": "build",
+        "detector": "edits_unchecked"
+      },
+      "do": {
+        "refuse": "You changed source files and then ran nothing that checks them: {unchecked_files}. Run the most relevant check: tests, a type check, lint, a build or the program itself. If none applies, say why when you finish."
+      },
+      "expect": {
+        "detector": "executed"
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "verification"
+      ]
+    },
+    {
       "id": "inspect-diff",
       "pack": "universal",
+      "enabled": false,
       "description": "Prompt affordable models to read their current diff after passing tests when substantial changes remain unread.",
       "when": {
         "event": "tool_result",

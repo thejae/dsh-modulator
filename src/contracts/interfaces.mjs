@@ -122,6 +122,7 @@ export function createStubRegistry() {
       'nearby',
       'current',
       'regressed',
+      'regressed_check',
       'problems',
       'file',
       'parse_error',

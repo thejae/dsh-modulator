@@ -424,6 +424,10 @@
         "passed_cases": {
           "type": "array",
           "items": { "type": "string", "minLength": 1, "maxLength": 512 }
+        },
+        "cases_omitted": {
+          "type": "boolean",
+          "description": "True when a passing run's output can leave out tests that passed, so passed_cases cannot show that a test is missing."
         }
       }
     },

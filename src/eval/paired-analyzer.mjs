@@ -923,13 +923,41 @@ function fmtCpp(v) {
   return `$${v.toFixed(4)}`;
 }
 
+function fmtCppInterval(ci) {
+  if (!ci.available) return 'n/a';
+  return `[${fmtCpp(ci.low)}, ${ci.unbounded_upper ? 'unbounded' : fmtCpp(ci.high)}]`;
+}
+
+/** Pass rates, paired gains and losses, and cost per pass with their intervals, over all paired runs. */
+export function renderPairedOutcomeLines(analysis) {
+  const p = analysis.primary;
+  const { cost_comparison: cost, pass_difference: diff } = p;
+  const lines = [
+    '| Arm | Pass Rate | Passes / Runs | Total Spend | Mean Spend / Run | CPP (incl. failures) | CPP 95% CI |',
+    '| --- | --- | --- | --- | --- | --- | --- |',
+  ];
+  for (const arm of [analysis.arm_a, analysis.arm_b]) {
+    const stats = p.arms[arm];
+    lines.push(
+      `| ${arm} | ${fmtPct(stats.pass_rate)} | ${stats.total_passes}/${stats.total_runs} | ${fmtCpp(stats.total_spend_usd)} | ${fmtCpp(stats.mean_spend_usd)} | ${fmtCpp(stats.cpp_usd)} | ${fmtCppInterval(stats.cpp_ci95)} |`,
+    );
+  }
+  lines.push(
+    '',
+    `**Paired Difference (${analysis.arm_a} - ${analysis.arm_b}):** ${fmtPp(diff.point_estimate)} | 95% task-clustered bootstrap CI (${analysis.bootstrap.resamples} resamples, seed ${analysis.bootstrap.seed}): [${fmtPp(diff.ci95.low)}, ${fmtPp(diff.ci95.high)}]`,
+    `**Tasks:** ${p.tasks_count} paired (${diff.tasks_gained} gained, ${diff.tasks_lost} lost, ${diff.tasks_tied} tied) | Run passes: +${diff.run_passes_gained} / -${diff.run_passes_lost}`,
+  );
+  const ratio = cost.cpp_ratio_ci95;
+  lines.push(ratio.available
+    ? `**CPP Ratio (${analysis.arm_a} / ${analysis.arm_b}):** ${cost.cpp_ratio.toFixed(3)} (95% CI [${ratio.low.toFixed(3)}, ${ratio.high.toFixed(3)}])`
+    : `**CPP Ratio (${analysis.arm_a} / ${analysis.arm_b}):** unavailable (${ratio.unavailable_resamples} zero-pass/undefined resamples)`);
+  return lines;
+}
+
 /**
  * Render a plain-English Markdown report for a paired full-run analysis.
  */
 export function renderPairedAnalysisMarkdown(analysis) {
-  const p = analysis.primary;
-  const aStats = p?.arms?.[analysis.arm_a];
-  const bStats = p?.arms?.[analysis.arm_b];
   const title = analysis.candidate_rule_id
     ? `Paired Full-Run Analysis: \`${analysis.candidate_rule_id}\` (${analysis.arm_a} vs ${analysis.arm_b})`
     : `Paired Full-Run Analysis (${analysis.arm_a} vs ${analysis.arm_b})`;
@@ -942,33 +970,8 @@ export function renderPairedAnalysisMarkdown(analysis) {
     '',
   ];
 
-  if (p) {
-    lines.push('## Arm Outcomes & Cost Per Passing Task (Including Failed Attempts)');
-    lines.push('');
-    lines.push('| Arm | Pass Rate | Passes / Runs | Total Spend | Mean Spend / Run | CPP (incl. failures) |');
-    lines.push('| --- | --- | --- | --- | --- | --- |');
-    lines.push(
-      `| ${analysis.arm_a} | ${fmtPct(aStats.pass_rate)} | ${aStats.total_passes}/${aStats.total_runs} | ${fmtCpp(aStats.total_spend_usd)} | ${fmtCpp(aStats.mean_spend_usd)} | ${fmtCpp(aStats.cpp_usd)} |`,
-    );
-    lines.push(
-      `| ${analysis.arm_b} | ${fmtPct(bStats.pass_rate)} | ${bStats.total_passes}/${bStats.total_runs} | ${fmtCpp(bStats.total_spend_usd)} | ${fmtCpp(bStats.mean_spend_usd)} | ${fmtCpp(bStats.cpp_usd)} |`,
-    );
-    lines.push('');
-    lines.push(
-      `**Paired Difference (${analysis.arm_a} - ${analysis.arm_b}):** ${fmtPp(p.pass_difference.point_estimate)} | 95% task-clustered bootstrap CI (${analysis.bootstrap.resamples} resamples, seed ${analysis.bootstrap.seed}): [${fmtPp(p.pass_difference.ci95.low)}, ${fmtPp(p.pass_difference.ci95.high)}]`,
-    );
-    lines.push(
-      `**Tasks:** ${p.tasks_count} paired (${p.pass_difference.tasks_gained} gained, ${p.pass_difference.tasks_lost} lost, ${p.pass_difference.tasks_tied} tied) | Run passes: +${p.pass_difference.run_passes_gained} / -${p.pass_difference.run_passes_lost}`,
-    );
-    if (p.cost_comparison.cpp_ratio_ci95.available) {
-      lines.push(
-        `**CPP Ratio (${analysis.arm_a} / ${analysis.arm_b}):** ${p.cost_comparison.cpp_ratio.toFixed(3)} (95% CI [${p.cost_comparison.cpp_ratio_ci95.low.toFixed(3)}, ${p.cost_comparison.cpp_ratio_ci95.high.toFixed(3)}])`,
-      );
-    } else {
-      lines.push(
-        `**CPP Ratio (${analysis.arm_a} / ${analysis.arm_b}):** unavailable (${p.cost_comparison.cpp_ratio_ci95.unavailable_resamples} zero-pass/undefined resamples)`,
-      );
-    }
+  if (analysis.primary) {
+    lines.push('## Arm Outcomes & Cost Per Passing Task (Including Failed Attempts)', '', ...renderPairedOutcomeLines(analysis));
   }
 
   const sub = analysis.budget_substitution;

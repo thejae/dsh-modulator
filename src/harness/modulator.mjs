@@ -4,6 +4,7 @@ import { createPiAdapter, createPiHookController, buildPiAdapterCapabilities } f
 import { computePackDigest } from '../contracts/index.mjs';
 import { createEngine } from '../core/index.mjs';
 import { createDefaultRegistry } from '../detectors/index.mjs';
+import { fileCheckRules } from '../adapters/stack-session.mjs';
 import { createTrustStore, discoverPacks, enginePackOptions, resolvePacks } from '../packs/index.mjs';
 
 // The harness's `bash` tool already stops every command after 120 seconds by default.
@@ -78,8 +79,9 @@ export async function startModulator({
   let openGates = [];
   const events = [];
   const controller = createPiHookController({
-    adapter, engine, cwd, role, mode, reviewDepth, onDelivery, onReviewSkipped: onWarning,
+    adapter, engine, cwd, role, mode, reviewDepth, onDelivery, onWarning,
     retainEvents: false,
+    fixHelp: null,
     rejectionHelp: 'Write one line per rejection in your final reply. For a requirement conflict use Rejected <number>: "<exact words from the task>". For a factual error use Rejected <number> evidence: <path>:<line>: <exact source text, 8+ characters>. The user must verify your interpretation.',
     // Modulator refuses once per unresolved state, then accepts the finish and
     // retires what was open. Record it first: an unattended run must not
@@ -92,6 +94,7 @@ export async function startModulator({
     observeElixir: resolution.activeRules.some(({ rule }) =>
       rule.when?.detector === 'elixir_source_edited' ||
       rule.expect?.detector === 'elixir_compile_or_test_passed_for_head'),
+    fileRules: fileCheckRules(resolution.activeRules),
     observeTypeScript: resolution.activeRules.some(({ rule }) =>
       ['ts_source_edited', 'node_esm_ts_import_error'].includes(rule.when?.detector) ||
       ['ts_typecheck_passed_for_head', 'esm_import_fixed_cleanly'].includes(rule.expect?.detector)),

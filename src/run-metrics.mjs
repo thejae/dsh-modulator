@@ -476,7 +476,7 @@ export function classifyExitReason({
 // only known categories into summaries, even when an input record is untrusted.
 const AUDIT_TOOLS = new Set(['read', 'write', 'edit', 'bash', 'ls', 'find', 'grep']);
 const AUDIT_REASONS = new Set([
-  'original_spec_parent', 'check_dir', 'task_dir', 'out_dir', 'sandbox_deny_read', 'forbidden_path',
+  'original_spec_parent', 'check_dir', 'task_dir', 'out_dir', 'sandbox_deny_read', 'candidate_pack', 'forbidden_path',
 ]);
 const AUDIT_PROBLEMS = new Set([
   'missing_events', 'unreadable_events', 'empty_events', 'malformed_event', 'missing_arguments', 'staged_spec_changed',

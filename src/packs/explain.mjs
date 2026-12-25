@@ -181,3 +181,17 @@ export function formatExplain(input, options = {}) {
 
   return `${lines.join('\n')}\n`;
 }
+
+/**
+ * One startup line for the rules that a successful `resolvePacks()` left out because the host cannot run them.
+ * Rules the user disabled, or whose job the host already does, are not named. Empty when there are none.
+ *
+ * @param {{ unsupportedRules: string[] }} resolution
+ * @param {{ host: string, adapter: string }} names Display name and `--adapter` value
+ * @returns {string}
+ */
+export function formatUnsupportedRules({ unsupportedRules }, { host, adapter }) {
+  if (unsupportedRules.length === 0) return '';
+  return `modulator: ${host} cannot run these rules, so they are off: ${[...unsupportedRules].sort().join(', ')}. ` +
+    `See \`modulator explain --adapter ${adapter}\`.\n`;
+}

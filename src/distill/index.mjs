@@ -27,6 +27,10 @@ export {
   renderReviewDossierMarkdown,
 } from './review-dossier.mjs';
 
+export { compareHabits, sessionHabits } from './habits.mjs';
+
+export { detectSource, importSession } from './session-import.mjs';
+
 export {
   DISTILL_RECOMMENDATIONS,
   SILENT_TRIAL_VERDICTS,

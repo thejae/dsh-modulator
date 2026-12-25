@@ -614,7 +614,8 @@ export function loadBundledPacks({
         registry,
       });
       if (res.ok && res.loaded) {
-        packs.push(res.loaded);
+        // A custom packs folder holds the user's own rules, so only the shipped pack counts as a default.
+        packs.push(rootDir === DEFAULT_BUNDLED_PACKS_DIR ? { ...res.loaded, default_pack: true } : res.loaded);
       } else {
         errors.push(...res.errors);
         issues.push(...res.issues);

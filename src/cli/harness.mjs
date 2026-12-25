@@ -29,6 +29,7 @@ Options:
   --budget <usd>                       Spending limit, self-reviews included (default: 5)
   --minutes <n>                        Time limit (default: 60)
   --turns <n>                          Stop after this many new turns (default: no limit)
+  --spec <file>                        Requirements to review the change against (review only)
   --stack <name>                       Add a stack pack, such as typescript-node (repeatable)
   --mode <active|silent|off>           Modulator mode (default: MODULATOR_MODE or active)
   --pi-tools                           Give the model Pi's read, edit and write tools as well as bash
@@ -133,6 +134,12 @@ export async function prepareReview(root, target, workspace, signal) {
   return task;
 }
 
+function readTask(path) {
+  const text = readFileSync(path, 'utf8');
+  if (!text.trim()) throw new Error(`${path} is empty.`);
+  return text;
+}
+
 function positive(value, name) {
   const number = Number(value);
   if (!Number.isFinite(number) || number <= 0) throw new Error(`--${name} must be a positive number.`);
@@ -163,7 +170,7 @@ async function run(argv, openModel, cancel) {
   const { values, positionals } = parseArgs({
     args: argv, allowPositionals: true,
     options: {
-      model: { type: 'string' }, 'review-model': { type: 'string' }, budget: { type: 'string', default: '5' }, minutes: { type: 'string', default: '60' }, turns: { type: 'string' },
+      model: { type: 'string' }, 'review-model': { type: 'string' }, spec: { type: 'string' }, budget: { type: 'string', default: '5' }, minutes: { type: 'string', default: '60' }, turns: { type: 'string' },
       stack: { type: 'string', multiple: true, default: [] }, mode: { type: 'string', default: process.env.MODULATOR_MODE || 'active' },
       'pi-tools': { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h' },
@@ -178,6 +185,8 @@ async function run(argv, openModel, cancel) {
   if (!['build', 'review'].includes(role) || !target || positionals.length > 2) throw new Error(`Expected "build <spec.md>", "continue <session.json>" or "review <PR>". See --help.`);
   if (!['active', 'silent', 'off'].includes(values.mode)) throw new Error('--mode must be active, silent or off.');
   if (role === 'review' && values['review-model']) throw new Error('--review-model applies to build. Use --model to choose the reviewer.');
+  if (role === 'build' && values.spec !== undefined) throw new Error('--spec applies to review. Give a build its spec as "build <spec.md>".');
+  const reviewSpec = values.spec === undefined ? null : readTask(values.spec);
   const limit = positive(values.budget, 'budget');
   const minutes = positive(values.minutes, 'minutes');
   const maxTurns = values.turns === undefined ? Infinity : positive(values.turns, 'turns');
@@ -202,8 +211,7 @@ async function run(argv, openModel, cancel) {
       throw new Error(`The session started at ${saved.startCommit}, which does not match HEAD (${head}). Use a checkout at the starting commit.`);
     }
   } else if (role === 'build') {
-    task = readFileSync(target, 'utf8');
-    if (!task.trim()) throw new Error(`${target} is empty.`);
+    task = readTask(target);
     const status = await execute('git', ['status', '--porcelain'], { cwd: root, signal: cancel.signal });
     if (status) throw new Error('The checkout has uncommitted changes. Commit them or use a new worktree.');
   }
@@ -224,6 +232,9 @@ async function run(argv, openModel, cancel) {
     try {
       if (role === 'review') {
         task = await prepareReview(root, target, workspace, signal);
+        if (reviewSpec !== null) {
+          task = `The change must meet this spec. Check each requirement against the code.\n\n<spec>\n${reviewSpec}\n</spec>\n\n${task}`;
+        }
         cwd = workspace;
       }
       warn(`${command} with ${model.label}, events in ${runDir}`);

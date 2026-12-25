@@ -12,16 +12,20 @@ import {
   validateEvent,
 } from '../../contracts/index.mjs';
 import { parseStackChoice, pickEnv } from '../env.mjs';
-import { createStackSession, finishStackEvidence, stackDigestRoles } from '../stack-session.mjs';
+import { createAdapterRecordStore } from '../records.mjs';
+import { withoutFindingDetails } from '../pi/isolated-review.mjs';
+import { reviewFinishFields } from '../pi/spawn-review.mjs';
+import { createStackSession, fileCheckRules, finishStackEvidence, stackDigestRoles } from '../stack-session.mjs';
+import { describeUnresolvedChecks } from '../unresolved-checks.mjs';
 import { createEngine } from '../../core/index.mjs';
 import { createDefaultRegistry } from '../../detectors/index.mjs';
 import {
-  createRecordStore,
   createTrustStore,
   defaultRecordsDir,
   defaultStateDir,
   discoverPacks,
   enginePackOptions,
+  formatUnsupportedRules,
   resolvePacks,
 } from '../../packs/index.mjs';
 import {
@@ -34,6 +38,7 @@ import {
 } from './adapter.mjs';
 import {
   annotateDshErrorExcerpt,
+  canonicalPath,
   captureObservationsForEvent,
   captureOutputSummary,
   checkoutRoot,
@@ -43,6 +48,7 @@ import {
   isPathOutsideCheckout,
   normalizeDshToolName,
   readDshCommand,
+  readDshFinalMessage,
   readDshResult,
   sha256Prefixed,
 } from './observations.mjs';
@@ -201,8 +207,8 @@ export function resolveDshPluginConfig(options = {}, env = process.env) {
  * Wires pack discovery, `.modulator/` SHA-256 trust enforcement, local JSONL record
  * storage outside the repo checkout, the deterministic engine, and the `dsh` adapter.
  *
- * Fails closed under Guarantee 2 if any enabled rule requires an unsupported capability
- * (e.g. `fresh-self-review` unless explicitly disabled, or any `change_input` rule).
+ * Leaves out rules of the shipped universal pack and of detected stack packs that need an unsupported
+ * capability (`resolution.unsupportedRules`). Fails closed under Guarantee 2 if any other enabled rule needs one.
  */
 export function attachDshModulator(ctx, options = {}) {
   const env = options.env ?? process.env;
@@ -317,7 +323,7 @@ export function attachDshModulator(ctx, options = {}) {
 
   const recordStore =
     options.recordStore ??
-    createRecordStore({
+    createAdapterRecordStore({
       stateDir: cfg.stateDir,
       recordsDir: cfg.recordsDir,
       repoPath: repoRoot,
@@ -417,6 +423,7 @@ export function attachDshModulator(ctx, options = {}) {
   const stackOptions = {
     observeTypeScript: digestRoles.typescript.has(cfg.role),
     observeElixir: digestRoles.elixir.has(cfg.role),
+    fileRules: digestRoles.files.has(cfg.role) ? fileCheckRules(resolution.activeRules) : [],
   };
   const maxElapsedMs = adapter.getCapabilities().budgets?.parent_task_limits?.max_elapsed_ms ?? null;
   const sessionStates = new Map();
@@ -428,7 +435,7 @@ export function attachDshModulator(ctx, options = {}) {
   function resolveSessionCwd(agentOrSession) {
     try {
       const session = agentOrSession?.session ?? agentOrSession;
-      const fromService = ctx.workingDirectory?.of?.(session);
+      const fromService = ctx.get?.('workingDirectory')?.get(session);
       if (typeof fromService === 'string' && fromService) return resolve(fromService);
       if (typeof session?.header?.cwd === 'string' && session.header.cwd) {
         return resolve(session.header.cwd);
@@ -439,14 +446,29 @@ export function attachDshModulator(ctx, options = {}) {
     return cfg.cwd;
   }
 
+  // The host stores the real path for a subagent, but its parent can have started through a link.
+  function sameDirectory(a, b) {
+    return canonicalPath(a) === canonicalPath(b);
+  }
+
   function getSession(rawId, { agent = null, modelSelection = null } = {}) {
     const id = sanitizeSessionId(rawId ?? agent?.session?.id ?? agent?.id ?? 'dsh-session');
     let st = sessionStates.get(id);
     if (!st) {
       const sessionCwd = resolveSessionCwd(agent);
+      const header = agent?.session?.header;
+      const parentId = header?.origin === 'subagent' ? sanitizeSessionId(header.parentSession) : null;
+      const parent = sessionStates.get(parentId);
+      // An agent and its subagents in one directory share what their checks found.
+      const sharesFiles = Boolean(parent) && sameDirectory(parent.cwd, sessionCwd);
+      const verified = sharesFiles ? parent.verified : {};
+      if (sharesFiles) engine.shareTestHistory(id, parentId);
       st = {
         id,
         cwd: sessionCwd,
+        parentId,
+        verified,
+        ended: false,
         role: cfg.role,
         phase: defaultPhaseForRole(cfg.role),
         model: formatModelLabel(modelSelection ?? agent?.options),
@@ -456,9 +478,12 @@ export function attachDshModulator(ctx, options = {}) {
         seq: 0,
         turnCallIndex: 0,
         diffReads: new Map(),
-        stackSession: createStackSession(stackOptions),
+        stackSession: createStackSession(stackOptions, verified),
         pendingFinish: null,
         pendingFinishObservations: null,
+        pendingUnresolved: null,
+        unresolvedTold: null,
+        finalMessage: null,
         startSettled: false,
       };
       sessionStates.set(id, st);
@@ -483,6 +508,7 @@ export function attachDshModulator(ctx, options = {}) {
   }
 
   function recordEvent(event) {
+    if (event.review_result) event.review_result = withoutFindingDetails(event.review_result);
     const check = validateEvent(event);
     if (!check.ok) {
       throw new Error(`dsh adapter built invalid v2 event (${event?.type}):\n- ${check.errors.join('\n- ')}`);
@@ -502,12 +528,42 @@ export function attachDshModulator(ctx, options = {}) {
     return { decision, outcomes };
   }
 
+  /** Let a passing check also resolve what is open in other sessions on the same files. */
+  function shareCheck(st, event) {
+    const { test_runs: runs, missing_observations: missing } = event.observations;
+    if (missing || !runs?.some((run) => run.passed)) return;
+    for (const other of sessionStates.values()) {
+      if (other === st || other.verified !== st.verified) continue;
+      engine.applySharedCheck({ ...event, session_id: other.id, turn: other.turn, seq: nextSeq(other) });
+    }
+  }
+
+  /**
+   * Move the open checks of a subagent to the agent above it. An agent in between may have ended
+   * before its own subagent. Returns false if no agent can still act on these files.
+   */
+  function handOverChecks(st, session) {
+    let parent = sessionStates.get(st.parentId);
+    while (parent?.parentId && parent.ended) parent = sessionStates.get(parent.parentId);
+    // After its accepted attempt, an agent does not look at its checks again in this turn.
+    if (!parent || parent.pendingFinish || !sameDirectory(parent.cwd, resolveSessionCwd(session))) return false;
+    ensureStarted(parent); // Someone can continue a subagent before its resumed parent.
+    engine.adoptOpenChecks(st.id, { session_id: parent.id, turn: parent.turn, seq: nextSeq(parent) });
+    return true;
+  }
+
   function settleSessionTells(sessionId, callId, reason = null) {
     const { messages, outcomes } = adapter.settleTells(sessionId, callId, reason);
     if (outcomes.length > 0) {
       engine.reportDelivery(outcomes);
     }
     return messages;
+  }
+
+  function warnUser(message) {
+    // A raw stdin means that a terminal UI draws the screen, and stderr would write over it.
+    if (process.stderr.isTTY && process.stdin.isRaw) ctx.logger?.warn('%s', message);
+    else process.stderr.write(`modulator: ${message}\n`);
   }
 
   function ensureStarted(st) {
@@ -659,8 +715,10 @@ export function attachDshModulator(ctx, options = {}) {
       });
       ensureStarted(st);
       st.turn += 1;
+      st.ended = false;
       st.pendingFinish = null;
       st.pendingFinishObservations = null;
+      st.finalMessage = null;
       st.turnCallIndex = 0;
       return next();
     });
@@ -777,6 +835,7 @@ export function attachDshModulator(ctx, options = {}) {
         role: st.role,
         tool: toolName,
         path: pathVal ?? null,
+        writtenContent: inputObj.content,
         command: checked.command,
         commandUnreadable: Boolean(commandVal) && !checked.command,
         isError,
@@ -784,6 +843,7 @@ export function attachDshModulator(ctx, options = {}) {
         errorCode,
         outputExcerpt: annotatedExcerpt,
         outputText: rawText,
+        toolInput: inputObj,
         elapsedMs: elapsedMs(st),
         maxElapsedMs,
         diffReads: st.diffReads,
@@ -824,6 +884,7 @@ export function attachDshModulator(ctx, options = {}) {
         },
       });
       evaluateAndDeliver(v2Event, deliveryCtx);
+      shareCheck(st, v2Event);
 
       // Strict silent-mode zero-mutation guarantee.
       if (effectiveMode === 'silent') {
@@ -873,6 +934,7 @@ export function attachDshModulator(ctx, options = {}) {
       // The host can still steer, cancel or truncate after this hook.
       st.pendingFinish = finishKind;
       st.pendingFinishObservations = null;
+      st.pendingUnresolved = null;
 
       // Ordinary `chat` replies settle immediately unless an active obligation is open.
       if (st.role === 'chat' && !detectOpenObligations(engine, st.id)) {
@@ -891,6 +953,10 @@ export function attachDshModulator(ctx, options = {}) {
       });
       st.pendingFinishObservations = observations;
 
+      // Without a valid verdict the review checks do not run: prose is neither a pass nor a finding.
+      const review = st.finalMessage && reviewFinishFields(st.finalMessage, st.id);
+      st.finalMessage = null;
+
       const attemptEvent = recordEvent({
         schema_version: SCHEMA_VERSIONS.EVENT,
         session_id: st.id,
@@ -903,17 +969,20 @@ export function attachDshModulator(ctx, options = {}) {
         call_id: null,
         finish_status: 'attempt',
         finish_kind: finishKind,
+        ...review,
         observations,
         timestamp: makeTimestamp(),
       });
 
       const deliveryCtx = adapter.createDeliveryContext();
-      evaluateAndDeliver(attemptEvent, deliveryCtx);
+      const { decision } = evaluateAndDeliver(attemptEvent, deliveryCtx);
 
       // Silent mode never steers or blocks completion.
       if (effectiveMode === 'silent') {
         return;
       }
+
+      st.pendingUnresolved = describeUnresolvedChecks(decision.remaining_gaps ?? [], observations.git?.diff_sha256);
 
       if (deliveryCtx.finishRefusal?.refused) {
         st.pendingFinish = null;
@@ -931,8 +1000,13 @@ export function attachDshModulator(ctx, options = {}) {
     });
     if (typeof dTurnStopping === 'function') disposers.push(dTurnStopping);
 
-    // 7. Fail any abandoned pending tells when a session turn ends.
+    // 7. Keep a review's last answer for the finish gate, because `agent/turn-stopping` does not
+    //    carry it. Fail any abandoned pending tells when a session turn ends.
     const dSessionEvent = ctx.on('session/event', (session, event) => {
+      if (event?.type === 'assistant/message' && cfg.role === 'review' && session?.id) {
+        const st = sessionStates.get(sanitizeSessionId(session.id));
+        if (st) st.finalMessage = readDshFinalMessage(event.data);
+      }
       if (event?.type === 'turn/end' && session?.id) {
         const sid = sanitizeSessionId(session.id);
         for (const [token, call] of callByToken) {
@@ -946,8 +1020,16 @@ export function attachDshModulator(ctx, options = {}) {
         if (st) {
           st.pendingFinish = null;
           st.pendingFinishObservations = null;
+          st.ended = true;
         }
+        // A cancelled or failed subagent can also leave checks open.
+        const handedOver = st?.parentId ? handOverChecks(st, session) : false;
         if (finishKind && event.data?.reason?.kind === 'completed') {
+          if (!handedOver) {
+            const unresolved = st.pendingUnresolved;
+            if (unresolved && unresolved.key !== st.unresolvedTold) warnUser(unresolved.message);
+            st.unresolvedTold = unresolved?.key ?? null;
+          }
           engine.evaluate(recordEvent({
             schema_version: SCHEMA_VERSIONS.EVENT,
             session_id: sid,
@@ -1047,6 +1129,9 @@ export function apply(ctx, config = {}) {
       ctx.tools.guard(() => message);
     }
     process.stderr.write(`${message}\n`);
+  } else if (result.active) {
+    const notice = formatUnsupportedRules(result.resolution, { host: 'dsh', adapter: 'dsh' });
+    if (notice) process.stderr.write(notice);
   }
   return result;
 }

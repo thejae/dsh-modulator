@@ -6,7 +6,7 @@ import { basename, join } from 'node:path';
 import { isPathOutsideCheckout } from '../adapters/pi/index.mjs';
 import { listFindings } from '../adapters/pi/isolated-review.mjs';
 import { resolveInsideCheckout } from '../adapters/pi/observations.mjs';
-import { parseReviewVerdict } from '../adapters/pi/spawn-review.mjs';
+import { reviewFinishFields } from '../adapters/pi/spawn-review.mjs';
 import { BASH_TOOL, killGroups, runBash } from './bash.mjs';
 import { hangupStopsRun } from '../hangup.mjs';
 import { startModulator } from './modulator.mjs';
@@ -20,7 +20,8 @@ const CHECK_HINT = 'A check counts only when its exit code is the command\'s: ru
 const ROLE_PROMPT = {
   build: `Implement the spec you are given. Leave your changes uncommitted in the working tree; they are compared with the starting commit. When the work is done and checked, reply with a short report: what changed, which checks you ran and their results, and anything incomplete.`,
   review: `Review the uncommitted change in this disposable copy: \`git status --short\` and \`git diff HEAD\`. Judge whether it does what was asked and what it breaks. Read the surrounding code and run what you need to confirm a finding. Do not fix anything. Reply at the end with only this JSON:
-{"verdict": "pass" | "needs-fix", "summary": "...", "findings": [{"severity": "blocking" | "minor" | "advisory", "summary": "...", "file": "...", "line": 1}]}
+{"verdict": "pass" | "needs-fix", "summary": "...", "findings": [{"severity": "blocking" | "minor" | "advisory", "summary": "...", "file": "...", "line": 1, "evidence": "...", "harm": "...", "correction": "..."}]}
+Give the code or command output that shows the problem as "evidence", what goes wrong for a user or caller as "harm", and the smallest fix as "correction". Leave out what you do not know.
 Use "needs-fix" when there is at least one blocking finding.`,
 };
 
@@ -283,16 +284,12 @@ export async function runSession({
     if (reply.stopReason === 'length') return refuse('Your reply was cut off. Continue.');
 
     if (role === 'review') {
-      const parsed = parseReviewVerdict(reply);
-      if (!parsed) return refuse('Reply with only the JSON verdict described in your instructions.');
-      if (parsed.findings.some(finding => finding.severity === 'blocking')) parsed.verdict = 'needs-fix';
-      const attempt = await controller.onFinishAttempt({
-        finish_kind: 'review_verdict', verdict: parsed.verdict, signal,
-        review_result: { reviewer_session_id: sessionId, ...parsed, error: null },
-      });
+      const review = reviewFinishFields(reply, sessionId);
+      if (!review) return refuse('Reply with only the JSON verdict described in your instructions.');
+      const attempt = await controller.onFinishAttempt({ finish_kind: 'review_verdict', signal, ...review });
       if (attempt.refused) return refuse(attempt.reason);
-      report = parsed.summary;
-      return end(parsed.verdict, { findings: parsed.findings });
+      report = review.review_result.summary;
+      return end(review.verdict, { findings: review.review_result.findings });
     }
 
     // A commit would leave Modulator and the reviewer with an empty diff.

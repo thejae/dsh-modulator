@@ -1,6 +1,7 @@
 import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import {
   existsSync,
   mkdirSync,
@@ -166,6 +167,30 @@ describe('Pack discovery, `.modulator/` loading, and digest verification (loader
       assert.deepEqual(detected(umbrella), { 'typescript-node': 'apps/web/assets/package.json', elixir: 'apps/web/mix.exs' });
       const newProject = makeProject({ 'package.json': '{"dependencies":{"typescript":"5"}}' }, { tracked: false });
       assert.deepEqual(detected(newProject), { 'typescript-node': 'package.json' });
+    });
+
+    it('loads a pack for Cargo, a Go module and each Python tool that the project sets up', () => {
+      const mixed = makeProject({
+        'api/go.mod': 'module example.com/api\n', 'core/Cargo.toml': '[package]\nname = "core"\n',
+        'ml/pyproject.toml': '[tool.pytest.ini_options]\n[tool.mypy]\nstrict = true\n',
+      });
+      assert.deepEqual(detected(mixed), {
+        rust: 'core/Cargo.toml', go: 'api/go.mod', 'python-pytest': 'ml/pyproject.toml', 'python-mypy': 'ml/pyproject.toml',
+      });
+      assert.deepEqual(detected(makeProject({ 'setup.cfg': '[tool:pytest]\n[mypy]\n' })), {
+        'python-pytest': 'setup.cfg', 'python-mypy': 'setup.cfg',
+      });
+      assert.deepEqual(detected(makeProject({ 'pyproject.toml': '[dependency-groups]\ndev = ["pytest>=8", "mypy"]\n' })), {
+        'python-pytest': 'pyproject.toml',
+      }, 'mypy without a configuration does not say what to check');
+    });
+
+    it('loads no Python pack for a project that sets up neither pytest nor mypy', () => {
+      const dir = makeProject({
+        'app.py': '', 'tests/test_app.py': '', 'setup.cfg': '[metadata]\nname = app\n', 'tox.ini': '[tox]\n',
+        'pyproject.toml': '# [tool.pytest.ini_options]\n# [tool.mypy]\n[project]\ndependencies = ["pytest-cov"]\n[tool.ruff]\n',
+      });
+      assert.deepEqual(detected(dir), {});
     });
 
     it('loads nothing for dependencies, sample projects, untracked folders, deep files or unreadable manifests', () => {
@@ -739,6 +764,27 @@ describe('Layer resolution, collision rejection, safety ceilings, model matching
     assert.ok(result.issues.some((issue) => issue.code === CONTRACT_ERROR_CODES.UNSUPPORTED_CAPABILITY));
   });
 
+  // node --test --test-name-pattern='only the shipped universal pack' test/packs.test.mjs
+  it('leaves out unsupported rules only for the shipped universal pack', () => {
+    const real = createDefaultRegistry();
+    const capabilities = createStubAdapterCapabilities({ capabilities: { isolated_review: false } });
+    const resolve = (packs, options) => resolvePacks(packs, { registry: real, capabilities, ...options });
+    const shipped = loadBundledPacks({ registry: real }).packs;
+
+    const result = resolve(shipped);
+    assert.equal(result.ok, true, result.errors.join('; '));
+    assert.deepEqual(result.unsupportedRules, ['fresh-self-review']);
+    assert.deepEqual(resolve(shipped, { disabledRules: ['fresh-self-review'] }).unsupportedRules, []);
+
+    // The same rules in a folder the user chose are the user's own.
+    const packsDir = join(makeTempDir(), 'packs');
+    writeJson(join(packsDir, 'universal', 'pack.json'), shipped[0].pack);
+    const custom = resolve(loadBundledPacks({ packsDir, registry: real }).packs);
+    assert.equal(custom.ok, false);
+    assert.deepEqual(custom.issues.map((issue) => [issue.code, issue.rule_id]),
+      [[CONTRACT_ERROR_CODES.UNSUPPORTED_CAPABILITY, 'fresh-self-review']]);
+  });
+
   it('fails closed on unsupported adapter capabilities without downgrading refusals', () => {
     const universal = loadFixture('pack.universal.valid.json');
     const rejected = resolvePacks([universal], { registry, capabilities: limitedCaps });
@@ -1024,6 +1070,39 @@ describe('Local record store, retention pruning, opt-in export, redaction & data
 
     // Rejects invalid record fail-closed
     assert.throws(() => store.write({ invalid: true }), /Refused invalid record/);
+  });
+
+  // node --test --test-name-pattern="reports the first failed write" test/packs.test.mjs
+  it('reports the first failed write once, then skips later ones, and still throws for an invalid record', () => {
+    const root = makeTempDir();
+    // A file in place of the folder fails on every platform and for every user.
+    const recordsDir = join(root, 'records');
+    writeFileSync(recordsDir, '');
+    const [record] = loadFixture('records.valid.json');
+    const errors = [];
+    const store = createRecordStore({ stateDir: root, repoPath: join(root, 'repo'), onWriteError: err => errors.push(err) });
+    store.write(record);
+    rmSync(recordsDir);
+    store.write(record);
+    assert.equal(errors.length, 1);
+    assert.deepEqual(store.readAll(), []);
+    assert.throws(() => store.write({ invalid: true }), /Refused invalid record/);
+  });
+
+  // node --test --test-name-pattern="another session holds the lock" test/packs.test.mjs
+  it('waits to write while another session holds the lock for a moment', async () => {
+    const root = makeTempDir();
+    const [record] = loadFixture('records.valid.json');
+    const store = createRecordStore({ stateDir: root, repoPath: join(root, 'repo') });
+    const holder = spawn(process.execPath, ['-e', `
+      const fs = require('node:fs');
+      fs.mkdirSync(process.argv[1], { recursive: true });
+      process.stdout.write('held');
+      setTimeout(() => fs.rmdirSync(process.argv[1]), 50);
+    `, join(store.recordsDir, '.write.lock')], { stdio: ['ignore', 'pipe', 'inherit'] });
+    await once(holder.stdout, 'data');
+    store.write(record);
+    assert.equal(store.readAll().length, 1);
   });
 
   // node --test --test-name-pattern="session boundaries" test/packs.test.mjs

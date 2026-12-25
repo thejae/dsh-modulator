@@ -95,6 +95,7 @@ export const STACK_TYPESCRIPT_DETECTORS = Object.freeze([
     run: (event, state) => {
       const facts = event?.observations?.facts ?? {};
       if (facts.ts_inputs_untracked) return unverifiableResult(facts.ts_inputs_untracked);
+      if (facts.ts_checker_missing) return unverifiableResult(facts.ts_checker_missing);
       const currentDigest = facts.ts_input_digest;
       const baselineDigest = facts.ts_baseline_input_digest ?? state?.tsBaselineInputDigest;
       const verifiedDigest = facts.ts_last_verified_input_digest ?? state?.tsLastVerifiedInputDigest;
@@ -146,6 +147,7 @@ export const STACK_TYPESCRIPT_DETECTORS = Object.freeze([
     run: (event, state) => {
       const facts = event?.observations?.facts ?? {};
       if (facts.ts_inputs_untracked) return unverifiableResult(facts.ts_inputs_untracked);
+      if (facts.ts_checker_missing) return unverifiableResult(facts.ts_checker_missing);
       if (isCancelledOrTimedOut(event)) return unknownResult();
       if (hasMissingObservation(event, ['ts_typecheck', 'ts_input_digest', 'test_runs'])) {
         return unknownResult();

@@ -36,15 +36,21 @@ import {
   checkoutRoot,
   isGitDiffCommand,
   isPathOutsideCheckout,
+  projectPath,
+  resolveInsideCheckout,
   sha256Prefixed,
 } from './observations.mjs';
-import { citesSource, describeFinding, findingsToAnswer, quotesRequirement, REVIEW_OPT_OUT_REASON } from './isolated-review.mjs';
+import { citesSource, describeFinding, findingsToAnswer, quotesRequirement, REVIEW_OPT_OUT_REASON, withoutFindingDetails } from './isolated-review.mjs';
+import { reviewFinishFields } from './spawn-review.mjs';
 import { createStackSession, finishStackEvidence } from '../stack-session.mjs';
-import { SHELL_TOOLS } from '../../detectors/helpers.mjs';
+import { RE_SHELL_REWRITE, SHELL_TOOLS } from '../../detectors/helpers.mjs';
 import { powerShellToPosix, readPowerShellResult } from '../../shell-command.mjs';
+import { PARENT_LIMIT_REASONS, describeUnresolvedChecks } from '../unresolved-checks.mjs';
 
 const RE_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const RE_PHASE = /^[a-z0-9][a-z0-9._:-]{0,63}$/;
+const CUT_OFF_ENTRY = 'modulator-cut-off-reply';
+const MAX_CUT_OFF_CONTINUATIONS = 2; // Per session. Each one is an extra paid request.
 // Pi reports a stopped command only as the last line of an error without an exit code.
 const RE_COMMAND_TIMED_OUT = /(?:^|\n)Command timed out after [\d.]+ seconds(?:\. The shell exited with code [^\n]*)?$/;
 
@@ -225,6 +231,15 @@ export function createPiEventStore({ stateDir, eventsDir = null, repoPath = proc
   };
 }
 
+const START_MESSAGE_TYPE = 'modulator-start';
+
+/** Details of the messages with start rules in a list of Pi session entries. */
+function startMessages(entries = []) {
+  return entries.flatMap(entry =>
+    entry.type === 'custom_message' && entry.customType === START_MESSAGE_TYPE && Array.isArray(entry.details?.rule_ids)
+      ? [entry.details] : []);
+}
+
 // A shared prefix must not merge two long provider call IDs.
 export function boundedCallId(id) {
   const value = String(id);
@@ -272,10 +287,11 @@ function extractTextFromContent(content) {
     .join('\n');
 }
 
-export function extractPathFromInput(input) {
+export function extractPathFromInput(input, cwd = null) {
   if (!input || typeof input !== 'object') return undefined;
   const candidate = input.path ?? input.file ?? input.file_path ?? input.target;
-  return typeof candidate === 'string' && candidate.length > 0 ? candidate.slice(0, 4096) : undefined;
+  if (typeof candidate !== 'string' || !candidate.length) return undefined;
+  return (cwd ? projectPath(cwd, candidate) : candidate).slice(0, 4096);
 }
 
 export function extractCommandFromInput(toolName, input) {
@@ -376,13 +392,19 @@ export function createPiHookController({
   retainEvents = true,
   observeTypeScript = true,
   observeElixir = true,
+  fileRules = [], // Active rules with `files_edited`.
   stackRoles = null, // Roles that need stack digests. Null means every role.
   initialSeq = 0,
   getActiveTools = null, // Names of the tools the model can call now. Omit when unknown.
+  reviewBrief = null, // Describes the change for a review the user starts. Omit for other reviews.
   onEvent = null,
   onDelivery = null,
+  onFinishResult = null,
   rejectionHelp = 'Call modulator_complete_build with rejected_findings. For a requirement conflict, use { "finding": <number>, "requirement": "<exact words from the spec or the user>" }. For a factual error, use { "finding": <number>, "evidence": "<path>:<line>: <exact source text, 8+ characters>" }. The user must verify your interpretation.',
+  // Null where every repair is reviewed again, so that the builder need not list its fixes.
+  fixHelp = 'If you had several findings to answer, list the numbers of the ones you fixed in fixed_findings when you call modulator_complete_build.',
   onReviewSkipped = (message) => process.stderr.write(`modulator: ${message}\n`),
+  onWarning = onReviewSkipped,
 } = {}) {
   if (!adapter || typeof adapter.getCapabilities !== 'function' || typeof adapter.applyDecision !== 'function') {
     throw new TypeError('createPiHookController requires a valid Pi adapter');
@@ -396,6 +418,7 @@ export function createPiHookController({
   }
 
   const caps = adapter.getCapabilities();
+  const trackShellEdits = engine.usesDetector?.('edits_unchecked') ?? true;
   const maxElapsedMs = caps.budgets?.parent_task_limits?.max_elapsed_ms ?? null;
 
   let sessionCwd = cwd;
@@ -420,6 +443,10 @@ export function createPiHookController({
   let turnCallIndex = 0;
   let plannedTurnCallCount = 1;
   let pendingTurnTailMessages = [];
+  // Role to the IDs of its start rules in the system prompt.
+  let systemPromptRules = new Map();
+  // Roles that need no message with start rules, for example because they have none.
+  let startedRoles = new Set();
   let pendingUsage = {};
   let startMetadata = {};
   let engineMode = null;
@@ -427,7 +454,11 @@ export function createPiHookController({
   // The review whose findings the builder has not answered yet.
   let openReview = null;
   let lastReviewFailure = null;
+  let finalMessage = null; // The last assistant message. Settling does not receive it.
+  let verdictRefused = false; // The completion tool refused a verdict and has not accepted one since.
+  let settleContinued = false; // Settling already asked for one more reply in this run.
   const reviewSkipsTold = new Set();
+  let unresolvedTold = null; // The unresolved checks of the last finish, if the user was warned.
   let lastObservedRevision = null;
   const nextSessionSeq = new Map();
   const openCalls = new Map();
@@ -441,6 +472,10 @@ export function createPiHookController({
 
   function elapsedMs() {
     return Math.max(0, Math.floor(clock() - startedAtMs));
+  }
+
+  function shellFact() {
+    return getActiveTools && { has_shell: getActiveTools().some((name) => SHELL_TOOLS.has(shellToolName(name))) };
   }
 
   function nextSeq() {
@@ -464,6 +499,7 @@ export function createPiHookController({
     if (Object.keys(pendingUsage).length) event.usage = pendingUsage;
     else delete event.usage;
     pendingUsage = {};
+    if (event.review_result) event.review_result = withoutFindingDetails(event.review_result);
     const check = validateEvent(event);
     if (!check.ok) {
       throw new Error(`Pi adapter built invalid v2 event (${event?.type}):\n- ${check.errors.join('\n- ')}`);
@@ -508,6 +544,8 @@ export function createPiHookController({
   function abandonPending(reason) {
     const outcomes = adapter.failPendingTells(sessionId, reason);
     if (outcomes.length) engine.reportDelivery(outcomes);
+    // Start rules that no prompt has carried yet were taken out again.
+    if (!Object.keys(adapter.getStartPrefixSections(sessionId)).length) systemPromptRules.clear();
     pendingTurnTailMessages = [];
     adapter.abortInFlightReviews(sessionId, new Error(reason));
   }
@@ -539,9 +577,8 @@ export function createPiHookController({
         ? 'Git could not provide a complete diff of the changes' : null;
     }
     const reason = skipped.decision.suppression_reason;
-    if (reason === 'cost_budget_exhausted') return 'the spending limit for this task was reached';
-    if (reason === 'time_budget_exhausted') return 'the time limit for this task was reached';
-    const checks = (decision.remaining_gaps ?? []).filter(gap => gap.blocks_review).map(gap => gap.rule_id);
+    if (PARENT_LIMIT_REASONS[reason]) return PARENT_LIMIT_REASONS[reason];
+    const checks = [...new Set((decision.remaining_gaps ?? []).filter(gap => gap.blocks_review).map(gap => gap.rule_id))];
     if (checks.length) return `finish checks are still unresolved (${checks.join(', ')})`;
     if (lastReviewFailure) return `the last review attempt did not complete (${lastReviewFailure})`;
     if (reason === 'cooldown') return 'the review rule is waiting for its cooldown to end';
@@ -556,9 +593,32 @@ export function createPiHookController({
     warnUser(`The current changes did not get a self-review: ${reason}.`, ctx);
   }
 
+  /** List the checks that a finish left open in its result, and warn the user once about them. */
+  function reportUnresolvedChecks(result, ctx) {
+    const { decision, reviewSkipReason } = result;
+    if (adapter.getMode() !== 'active' || !(result.accepted || result.stopped)) return;
+    const gaps = decision?.remaining_gaps ?? [];
+    result.unresolvedChecks = gaps.map(gap => ({
+      ruleId: gap.rule_id, reason: gap.reason, message: gap.message, blocksReview: gap.blocks_review,
+    }));
+    const unresolved = describeUnresolvedChecks(gaps, lastObservedRevision);
+    if (!unresolved) {
+      unresolvedTold = null;
+      if (reviewSkipReason) tellReviewSkipped(reviewSkipReason, ctx);
+      return;
+    }
+    result.incompleteVerification = [
+      unresolved.message,
+      ...(reviewSkipReason ? ['The current changes did not get a self-review.'] : []),
+    ].join('\n');
+    if (reviewSkipReason) reviewSkipsTold.add(lastObservedRevision);
+    if (unresolved.key !== unresolvedTold) warnUser(result.incompleteVerification, ctx);
+    unresolvedTold = unresolved.key;
+  }
+
   function warnUser(message, ctx) {
     if (ctx?.hasUI) ctx.ui?.notify?.(`modulator: ${message}`, 'warning');
-    else onReviewSkipped(message);
+    else onWarning(message);
   }
 
   /** Commits made while HEAD moves on from here belong to the build. */
@@ -571,12 +631,13 @@ export function createPiHookController({
   function watchStacks() {
     untrackedStacks.clear();
     watchingStacks = !stackRoles || stackRoles.has(role);
-    stackSession = createStackSession(watchingStacks ? { observeTypeScript, observeElixir } : {});
+    stackSession = createStackSession(watchingStacks ? { observeTypeScript, observeElixir, fileRules } : {});
   }
 
   function noteUntrackedStacks(facts = {}) {
-    for (const [stack, prefix] of [['TypeScript', 'ts'], ['Elixir', 'elixir']]) {
-      const reason = facts[`${prefix}_inputs_untracked`];
+    const files = stackSession.fileChecks.map(({ ruleId, prefix }) => [ruleId, prefix]);
+    for (const [stack, prefix] of [['TypeScript', 'ts'], ['Elixir', 'elixir'], ...files]) {
+      const reason = facts[`${prefix}_inputs_untracked`] ?? facts[`${prefix}_checker_missing`];
       if (reason) untrackedStacks.set(stack, reason);
       else if (facts[`${prefix}_input_digest`]) untrackedStacks.delete(stack);
     }
@@ -595,6 +656,7 @@ export function createPiHookController({
     }
     role = next;
     phase = defaultPhaseForRole(role);
+    verdictRefused = false;
     if (role === 'build' && pausedAt) {
       const now = markHead(sessionCwd);
       if (now.head !== pausedAt.head) {
@@ -647,6 +709,9 @@ export function createPiHookController({
     reviewRound = 0;
     openReview = null;
     lastReviewFailure = null;
+    finalMessage = null;
+    verdictRefused = false;
+    settleContinued = false;
     reviewSkipsTold.clear();
     lastObservedRevision = null;
     diffReads = new Map();
@@ -657,6 +722,8 @@ export function createPiHookController({
     turnCallIndex = 0;
     plannedTurnCallCount = 1;
     pendingTurnTailMessages = [];
+    startedRoles = new Set();
+    systemPromptRules = new Map(adapter.getMode() === 'active' ? [[role, new Set()]] : []);
     openCalls.clear();
     adapter.resetSession(sessionId, sessionCwd);
     started = true;
@@ -673,12 +740,16 @@ export function createPiHookController({
       return { started: true, mode: 'off', event: null, decision: null, outcomes: [] };
     }
 
-    return emitStart(currentMode, ctx, event.facts);
+    // The start message of an earlier run or pack reload can still be in the conversation.
+    const sent = startMessages(ctx.sessionManager?.buildContextEntries?.()).filter(message => message.role === role);
+    return emitStart(currentMode, ctx, {
+      facts: event.facts, delivery: { sentStartRules: new Set(sent.flatMap(message => message.rule_ids)) },
+    });
   }
 
   // The v2 event contract carries mode only on start. Re-entering a mode
   // keeps the session ID, sequence, accounting and original review depth.
-  async function emitStart(currentMode, ctx, facts = null) {
+  async function emitStart(currentMode, ctx, { facts = null, delivery = {} } = {}) {
     trackCommits();
     if (eventSink?.nextSequence) {
       try {
@@ -694,7 +765,8 @@ export function createPiHookController({
       elapsedMs: elapsedMs(),
       maxElapsedMs,
       extraFacts: facts,
-      ...stackSession.contexts(),
+      // A role switch has already started watching the stack inputs.
+      ...(delivery.startAsMessage ? { tsContext: null, elixirContext: null, fileChecks: [] } : stackSession.contexts()),
     });
 
     const startEvent = recordAndValidateEvent({
@@ -716,11 +788,42 @@ export function createPiHookController({
       timestamp: makeTimestamp(),
     });
 
-    const deliveryCtx = adapter.createDeliveryContext();
+    const deliveryCtx = adapter.createDeliveryContext(delivery);
     const { decision, outcomes } = await evaluateAndDeliver(startEvent, deliveryCtx);
+    if (currentMode === 'active' && !delivery.startAsMessage) {
+      const queued = outcomes.filter(({ status }) => status === 'proposed').map(({ rule_id }) => rule_id);
+      if (queued.length) systemPromptRules.set(role, new Set(queued));
+    }
     engineMode = currentMode;
     updateUiStatus(ctx);
-    return { started: true, mode: currentMode, event: startEvent, decision, outcomes };
+    return { started: true, mode: currentMode, event: startEvent, decision, outcomes, messages: deliveryCtx.turnTailMessages };
+  }
+
+  /**
+   * Start rules of a role the user switched to, once per role. They go in a message after the prompt:
+   * for providers that take one system prompt, a new section would change the cached start of the conversation.
+   * The review brief always goes here, also after a start in `review`: the checkout can change before the first
+   * prompt, and a resumed session would get a different system prompt.
+   */
+  async function startSwitchedRole(ctx) {
+    const brief = role === 'review' ? reviewBrief : null;
+    if (!started || role === 'chat' || startedRoles.has(role) || (systemPromptRules.has(role) && !brief)) return null;
+    // Unlike the context, the branch keeps a message that a compaction summarized.
+    const branch = ctx.sessionManager?.getBranch?.();
+    if (startMessages(branch).some(message => message.role === role)) return null;
+    const { outcomes, messages } = await emitStart(adapter.getMode(), ctx, {
+      facts: brief ? { review_brief: brief() } : null,
+      delivery: { startAsMessage: true, sentStartRules: systemPromptRules.get(role) },
+    });
+    // Pi saves the message only when the run starts, so with a branch an aborted run gets it again.
+    if (!messages.length || !branch) startedRoles.add(role);
+    if (!messages.length) return null;
+    return {
+      customType: START_MESSAGE_TYPE,
+      content: messages.join('\n\n'),
+      display: false,
+      details: { role, rule_ids: outcomes.filter(({ status }) => status === 'delivered').map(({ rule_id }) => rule_id) },
+    };
   }
 
   /**
@@ -746,12 +849,18 @@ export function createPiHookController({
       if (event.observations) delete event.observations.elapsed_ms;
       if (event.review_result) delete event.review_result.usage;
       if (event.model) event.model = model;
+      if (event.path) {
+        // An older session, or one without events, has the path as the model wrote it.
+        const path = projectPath(sessionCwd, event.path);
+        for (const file of event.observations?.file_excerpts ?? []) if (file.path === event.path) file.path = path;
+        event.path = path;
+      }
       if (lastChangeIndex >= 0 && index >= lastChangeIndex && Object.keys(unrecorded).length) {
         if (saved === lastChange) {
           event.observations = { ...event.observations, facts: { ...event.observations?.facts, ...unrecorded } };
         }
         // A saved result or finish must not disable a check restored from readable inputs.
-        for (const stack of ['ts', 'elixir']) {
+        for (const stack of ['ts', 'elixir', ...stackSession.fileChecks.map(({ prefix }) => prefix)]) {
           if (unrecorded[`${stack}_input_digest`]) delete event.observations?.facts?.[`${stack}_inputs_untracked`];
         }
       }
@@ -865,8 +974,9 @@ export function createPiHookController({
     return { ok: false, status: formatStatusLine() };
   }
 
-  async function onBeforeAgentStart(event = {}) {
+  async function onBeforeAgentStart(event = {}, ctx = {}) {
     cancellationRecorded = false;
+    settleContinued = false;
     const currentMode = adapter.getMode();
     // Silent and off modes MUST NEVER mutate prompts or inject messages.
     if (currentMode === 'off' || currentMode === 'silent') {
@@ -885,19 +995,15 @@ export function createPiHookController({
       settleTells(null);
     }
 
-    if (pendingTurnTailMessages.length > 0) {
-      const content = pendingTurnTailMessages.join('\n\n');
-      pendingTurnTailMessages = [];
-      return {
-        message: {
-          customType: 'modulator-turn-tail',
-          content,
-          display: false,
-        },
-      };
-    }
-
-    return undefined;
+    const start = await startSwitchedRole(ctx);
+    const tail = pendingTurnTailMessages.splice(0);
+    if (!start && !tail.length) return undefined;
+    return {
+      message: {
+        ...(start ?? { customType: 'modulator-turn-tail', display: false }),
+        content: [...(start ? [start.content] : []), ...tail].join('\n\n'),
+      },
+    };
   }
 
   async function onTurnStart(event = {}) {
@@ -911,6 +1017,7 @@ export function createPiHookController({
 
   function onMessageEnd({ message } = {}) {
     if (message?.role !== 'assistant' || adapter.getMode() === 'off') return;
+    finalMessage = message;
     // Pi sends the completed assistant message before the tool batch. The
     // turn_end boundary is too late to annotate calls or budget their cost.
     addUsage(message.usage);
@@ -971,7 +1078,7 @@ export function createPiHookController({
       1,
       typeof event.turnCallCount === 'number' ? event.turnCallCount : Math.max(plannedTurnCallCount, callIdx + 1),
     );
-    const pathVal = extractPathFromInput(inputObj);
+    const pathVal = extractPathFromInput(inputObj, sessionCwd);
     const rawCommand = extractCommandFromInput(toolName, inputObj);
     const readable = readableCommand(hostTool, rawCommand);
     const commandVal = readable ?? rawCommand;
@@ -1035,7 +1142,7 @@ export function createPiHookController({
       const tracked = openCalls.get(callId);
       if (tracked) {
         tracked.input = structuredClone(deliveryCtx.toolInput);
-        tracked.path = extractPathFromInput(deliveryCtx.toolInput);
+        tracked.path = extractPathFromInput(deliveryCtx.toolInput, sessionCwd);
         tracked.command = extractCommandFromInput(toolName, deliveryCtx.toolInput);
         const updated = readableCommand(hostTool, tracked.command);
         tracked.startDigests = stackSession.beforeCall(sessionCwd, toolName, updated, hostTool === 'powershell');
@@ -1081,7 +1188,7 @@ export function createPiHookController({
     const hostTool = String(event.toolName ?? tracked?.hostTool ?? 'unknown').slice(0, 128);
     const toolName = shellToolName(hostTool);
     const inputObj = event.input && typeof event.input === 'object' ? event.input : tracked?.input ?? {};
-    const pathVal = extractPathFromInput(inputObj) ?? tracked?.path;
+    const pathVal = extractPathFromInput(inputObj, sessionCwd) ?? tracked?.path;
     const rawCommand = extractCommandFromInput(toolName, inputObj) ?? tracked?.command;
     const readable = readableCommand(hostTool, rawCommand);
     const commandVal = readable ?? rawCommand;
@@ -1107,12 +1214,14 @@ export function createPiHookController({
       role,
       tool: toolName,
       path: pathVal ?? null,
+      writtenContent: inputObj.content,
       command: checked.command,
       commandUnreadable: Boolean(commandVal) && !checked.command,
       isError,
       exitCode: checked.exitCode,
       outputExcerpt: outputSummary.output_excerpt,
       outputText: rawText,
+      toolInput: inputObj,
       cancelled,
       timedOut,
       elapsedMs: elapsedMs(),
@@ -1120,9 +1229,10 @@ export function createPiHookController({
       diffReads,
       diffOutput: rawText,
       diffTruncated: Boolean(event.details?.truncation?.truncated),
-      extraFacts: getActiveTools && {
-        has_shell: getActiveTools().some((name) => SHELL_TOOLS.has(shellToolName(name))),
-      },
+      // A later commit removes these paths from the working tree diff at finish.
+      includeGit: trackShellEdits && role === 'build' && SHELL_TOOLS.has(toolName) &&
+        !isError && !cancelled && RE_SHELL_REWRITE.test(checked.command ?? ''),
+      extraFacts: shellFact(),
       ...stackSession.contexts(tracked?.startDigests, exitCode, checked.exitCode),
     });
 
@@ -1207,8 +1317,16 @@ export function createPiHookController({
   }
 
   async function onFinishAttempt(event = {}, ctx = {}) {
+    const result = await finishWithReviewScope(event, ctx);
+    if (event.verdict) verdictRefused = result.refused;
+    onFinishResult?.(result);
+    return result;
+  }
+
+  async function finishWithReviewScope(event, ctx) {
     reviewScope = null;
     const result = await attemptFinish(event, ctx);
+    reportUnresolvedChecks(result, ctx);
     const scope = reviewScope;
     if (!scope) return result;
     // An earlier review can cover these changes when a session continues after it.
@@ -1287,6 +1405,8 @@ export function createPiHookController({
       extraFacts: {
         ...(event.review_brief ? { review_brief: event.review_brief } : {}),
         ...(adapter.getAllowReviewCalls() ? {} : { reviews_disabled: true }),
+        session_folder: resolveInsideCheckout(checkoutRoot(sessionCwd), sessionCwd, { literal: true }).relPath,
+        ...shellFact(),
       },
       ...stackSession.contexts(),
     });
@@ -1331,7 +1451,10 @@ export function createPiHookController({
     });
 
     const attemptSession = sessionId;
-    const deliveryCtx = adapter.createDeliveryContext({ signal: event.signal ?? ctx.signal ?? null });
+    const deliveryCtx = adapter.createDeliveryContext({
+      signal: event.signal ?? ctx.signal ?? null,
+      finishEnds: event.finish_ends === true,
+    });
     const { decision, outcomes } = await evaluateAndDeliver(attemptEvent, deliveryCtx);
 
     if (sessionId !== attemptSession) {
@@ -1426,7 +1549,7 @@ export function createPiHookController({
           refused: true,
           reason: [
             verdictCtx.finishRefusal?.reason, reviewOut.repairPrompt,
-            rr.verdict === 'needs-fix' && `Reject incorrect findings with evidence. ${rejectionHelp}`,
+            rr.verdict === 'needs-fix' && [fixHelp, `Reject incorrect findings with evidence. ${rejectionHelp}`].filter(Boolean).join(' '),
           ].filter(Boolean).join('\n') ||
             reviewOut.failure_reason || 'Isolated review did not pass.',
           reviewResult: rr,
@@ -1480,7 +1603,6 @@ export function createPiHookController({
       ? `Builder rejected review findings: ${answer.rejectedFindings.map(r => r.number).join(', ')}`
       : optedOut ? REVIEW_OPT_OUT_REASON : undefined);
     const reviewSkipReason = reviewsDisabled ? null : describeSkippedReview(decision);
-    if (reviewSkipReason) tellReviewSkipped(reviewSkipReason, ctx);
     return {
       accepted: true,
       refused: false,
@@ -1495,7 +1617,7 @@ export function createPiHookController({
   function unanswered(result, reviewedDiff) {
     return {
       result, reviewedDiff, lastDiff: reviewedDiff,
-      open: findingsToAnswer(result), rejected: [], refused: false, stopped: false,
+      open: findingsToAnswer(result), rejected: [], fixed: [], refused: false, stopped: false,
     };
   }
 
@@ -1507,15 +1629,22 @@ export function createPiHookController({
 
   /**
    * Check that each finding of the last review was answered. Nothing reviews a
-   * repair here, so a changed diff answers every finding the builder does not
-   * reject. Refuses once, then stops without accepting: a builder that cannot
-   * answer must not loop, and must not finish either.
+   * repair here. A changed diff answers the last open finding, but with several
+   * open it does not show which ones it fixes, so the builder must say. Refuses
+   * once, then stops without accepting: a builder that cannot answer must not
+   * loop, and must not finish either.
    */
-  function answerOpenReview({ rejected_findings: rejections = [], requirements = '' }, git, ctx) {
+  function answerOpenReview({ rejected_findings: rejections = [], fixed_findings: fixes = [], requirements = '' }, git, ctx) {
     const review = openReview;
     const diffSha256 = currentChange(git);
     const changed = diffSha256 !== undefined && diffSha256 !== review.lastDiff;
     const isRejected = number => review.rejected.some(r => r.number === number);
+    // Undoing a partial repair invalidates its fixes, but not the builder's rejections.
+    const repaired = diffSha256 !== undefined && diffSha256 !== review.reviewedDiff;
+    if (!repaired && review.fixed.length) {
+      review.open = findingsToAnswer(review.result).filter(number => !isRejected(number));
+      review.fixed = [];
+    }
     const problems = [];
     for (const { finding: number, requirement, evidence } of rejections) {
       if (!review.open.includes(number) || isRejected(number)) continue;
@@ -1533,8 +1662,12 @@ export function createPiHookController({
         problems.push(`Finding ${number} was not rejected: "${requirement}" is not in the spec or the user's messages. Quote the requirement's own words, not only its ID.`);
       }
     }
-    const open = review.open.filter(number => !isRejected(number) &&
-      (!changed || rejections.some(r => r.finding === number)));
+    const failedRejection = number => rejections.some(r => r.finding === number);
+    const unrejected = review.open.filter(number => !isRejected(number));
+    const changeAnswersAll = changed && (fixHelp === null || unrejected.length === 1);
+    const open = unrejected.filter(number => failedRejection(number) ||
+      !repaired || !(changeAnswersAll || fixes.includes(number)));
+    review.fixed.push(...unrejected.filter(number => !open.includes(number)));
 
     if (open.length === 0) {
       const { result, rejected } = review;
@@ -1545,7 +1678,7 @@ export function createPiHookController({
         });
         tellUser(ctx, `modulator: the build finished without applying these review findings. Check each rejection.\n${details.join('\n')}`);
       }
-      return { rejectedFindings: rejected, changedSinceReview: diffSha256 !== review.reviewedDiff };
+      return { rejectedFindings: rejected, reportedFixes: review.fixed, changedSinceReview: diffSha256 !== review.reviewedDiff };
     }
 
     // A later attempt must answer what is still open, not repeat this change.
@@ -1558,7 +1691,7 @@ export function createPiHookController({
         accepted: false, refused: true,
         reason: [
           'Cannot finish yet. These review findings are neither fixed nor rejected:', list, ...problems,
-          `Fix each correct finding. ${rejectionHelp}`,
+          ['Fix each correct finding.', fixHelp, rejectionHelp].filter(Boolean).join(' '),
           'If you finish again without doing either, the build stops and the user is told that these findings are open.',
         ].join('\n'),
       };
@@ -1579,6 +1712,35 @@ export function createPiHookController({
   }
 
   /**
+   * Ask for one more reply after the output limit cut one off. Pi has already retried where it
+   * can. The agent did not choose to stop, so this is not a finish attempt: finish checks and
+   * a paid self-review would judge unfinished work.
+   */
+  function continueCutOffReply(event, ctx) {
+    if (adapter.getMode() !== 'active') return undefined;
+    const limits = caps.budgets?.parent_task_limits;
+    const spentUsd = adapter.getSessionAccounting(sessionId).spentUsd + (pendingUsage.spend_usd ?? 0);
+    // Counted in the session's own entries, so reloading or resuming it does not reset the limit.
+    const used = ctx.sessionManager.getEntries().filter(entry => entry.customType === CUT_OFF_ENTRY).length;
+    // Without any output the context is full, and another request cannot help.
+    const noOutput = !finalMessage.content?.length && !finalMessage.usage?.output;
+    if (used >= MAX_CUT_OFF_CONTINUATIONS || noOutput || spentUsd >= (limits?.max_spend_usd ?? Infinity) ||
+        elapsedMs() >= (maxElapsedMs ?? Infinity)) {
+      warnUser(`The ${role} stopped before it finished, because the last reply reached the model's output limit.`, ctx);
+      return undefined;
+    }
+    return {
+      entries: [...(Array.isArray(event.entries) ? event.entries : []), {
+        type: 'custom_message',
+        customType: CUT_OFF_ENTRY,
+        content: 'Your last reply reached the output limit before it called a tool or finished. Keep your reasoning short. Make the next tool call now, or give your final answer if the work is done.',
+        display: false,
+      }],
+      continue: true,
+    };
+  }
+
+  /**
    * Pi `agent_before_settle` hook: translates an agent settle into a finish attempt.
    */
   async function onAgentBeforeSettle(event = {}, ctx = {}) {
@@ -1594,24 +1756,52 @@ export function createPiHookController({
       }
       return undefined;
     }
-    const finishKind = role === 'chat' ? 'reply' : 'stop';
-    const result = await onFinishAttempt({ finish_kind: finishKind }, ctx);
-    if (currentMode === 'silent' || adapter.getMode() !== 'active' || cancellationRecorded ||
-        ctx.signal?.aborted || result.accepted || result.stopped) return undefined;
+    if (role !== 'chat' && finalMessage?.stopReason === 'length') return continueCutOffReply(event, ctx);
 
     const entries = Array.isArray(event.entries) ? event.entries : [];
-    return {
-      entries: [
-        ...entries,
-        {
-          type: 'custom_message',
-          customType: 'modulator-finish-refusal',
-          content: result.reason,
-          display: false,
-        },
-      ],
-      continue: true,
+    const continueWith = content => {
+      settleContinued = true;
+      return {
+        entries: [
+          ...entries,
+          { type: 'custom_message', customType: 'modulator-finish-refusal', content, display: false },
+        ],
+        continue: true,
+      };
     };
+
+    // The build that starts an isolated review checks its verdict, so only a review without a parent is checked here.
+    let review = role === 'review' && !startMetadata.review_depth ? reviewFinishFields(finalMessage, sessionId) : null;
+    if (review && verdictRefused) {
+      if (currentMode === 'active' && !settleContinued) {
+        return continueWith('Modulator refused your last verdict, and a verdict in a reply does not replace it. Submit your complete verdict with modulator_complete_review.');
+      }
+      review = null;
+    }
+
+    const finish = review
+      ? { finish_kind: 'review_verdict', ...review, finish_ends: settleContinued }
+      : { finish_kind: role === 'chat' ? 'reply' : 'stop' };
+    const result = await onFinishAttempt(finish, ctx);
+    if (review) verdictRefused = false; // Another reply can correct a verdict given in a reply.
+    if (currentMode === 'silent' || adapter.getMode() !== 'active' || cancellationRecorded ||
+        ctx.signal?.aborted) return undefined;
+    if (finish.finish_ends) {
+      const open = (result.decision?.actions ?? []).filter(action => action.action_type === 'refuse').map(action => action.message);
+      if (open.length) warnUser(`The review ended with an unresolved check of its verdict: ${open.join('\n')}`, ctx);
+    }
+    if (result.accepted || result.stopped) {
+      if (!result.unresolvedChecks?.length) return undefined;
+      // A custom entry is saved and appears in JSON output, but is never sent to the model.
+      return {
+        entries: [...entries, {
+          type: 'custom', customType: 'modulator-unresolved-checks', data: { checks: result.unresolvedChecks },
+        }],
+      };
+    }
+    return continueWith(review
+      ? `${result.reason}\nThen give your complete verdict again: call modulator_complete_review, or reply with only the JSON.`
+      : result.reason);
   }
 
   /**
@@ -1684,7 +1874,7 @@ export function createPiHookController({
     });
     pi.on('model_select', (event, ctx) => onModelSelect(event, ctx));
     pi.on('input', (event, ctx) => onInput(event, ctx));
-    pi.on('before_agent_start', (event) => onBeforeAgentStart(event));
+    pi.on('before_agent_start', (event, ctx) => onBeforeAgentStart(event, ctx));
     pi.on('turn_start', (event) => onTurnStart(event));
     pi.on('message_end', onMessageEnd);
     pi.on('agent_settled', async (event) => {

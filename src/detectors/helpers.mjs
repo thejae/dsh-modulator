@@ -1,9 +1,12 @@
 // Pure, deterministic helper utilities for Pi Modulator v2 detectors.
 // Zero external dependencies; never touches filesystem, git, clock, network, or models.
 
+import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
-import { globMatch } from '../contracts/patterns.mjs';
-import { isCurrentDirectoryTool, npxCommandIndex, parseNpmArgs, parseShellCommand, pnpmLocalOptionWidth } from '../shell-command.mjs';
+import { canonicalJson, globMatch } from '../contracts/patterns.mjs';
+import {
+  isCurrentDirectoryTool, npxCommandIndex, parseNpmArgs, parseShellCommand, pnpmLocalOptionWidth, testCaseName, testCheckKey,
+} from '../shell-command.mjs';
 
 export const LOOKUP_TOOLS = new Set(['read', 'grep', 'find', 'ls']);
 export const EDIT_TOOLS = new Set(['edit', 'write']);
@@ -19,7 +22,7 @@ export const RE_PATH_NOT_FOUND =
   /\bENOENT\b|No such file or directory|cannot access\b.*No such file|cannot stat\b.*No such file|file not found|path does not exist|does not exist:/i;
 
 export const RE_EDIT_MISMATCH =
-  /old\s?_?text|exact text|did not match|does not match|could not find\b[\s\S]{0,80}\b(?:replace|match|text)|not found in file|no match found/i;
+  /old\s?_?text|exact text|did not match|does not match|could not find oldstring\b|could not find\b[\s\S]{0,80}\b(?:replace|match|text)|not found in file|no match found/i;
 
 export const RE_TEST_FILE =
   /(?:^|\/)(?:tests?|__tests__|spec|specs)\/|(?:^|\/)[^/]+(?:\.test|\.spec|_test|_spec)\.[^./]+$/i;
@@ -121,6 +124,14 @@ export function mixCheckCommand(command, cwd) {
 
 export const RE_EXECUTION_CMD =
   /(?:^|[;&|]\s*)(?:[A-Z_][A-Z0-9_]*=\S+\s+)*(?:(?:\S*\/)?(?:node|npm|pnpm|yarn|bun|npx|tsx|tsc|vitest|jest|mocha|ava|tap|mix|elixir|iex|pytest|python3?|ruby|bundle|rspec|cargo|go|make|ctest|psql|initdb|pg_ctl|sqlite3|curl|sh|bash|zsh)\b|\.\/[^\s;&|]+)/;
+
+// Commands that manage files or Git and say nothing about whether the code works.
+const RE_SHELL_HOUSEKEEPING =
+  /^\s*(?:git|cd|mkdir|rm|mv|cp|touch|chmod|echo|printf|export|set|which|sleep|kill)\b/;
+
+// Code whose behavior a check can exercise. Documentation, data, styles and lock files are not here.
+const RE_SOURCE_FILE =
+  /\.(?:[cm]?[jt]sx?|vue|svelte|py|rb|rs|go|java|kt|scala|swift|cs|php|c|cc|cpp|h|hpp|exs?|pl|sql|sh)$/i;
 
 export const RE_DEFECT_LANGUAGE =
   /\b(?:crash(?:es|ed|ing)?|uncaught|unhandled|exception|panic|segfault|data\s+loss|corrupt(?:s|ed|ion)?|race\s+condition|deadlock|infinite\s+loop|memory\s+leak|sql\s+injection|xss|csrf|bypass(?:es|ed)?|vulnerab(?:le|ility)|violat(?:es|ed|ing)\s+(?:the\s+)?spec|breaks?\s+(?:the\s+)?(?:spec|contract|api|behavior|invariant)|wrong\s+(?:result|value|output|status|exit\s+code)|incorrect(?:ly)?|null\s+deref|undefined\s+behavior|fails?\s+(?:when|if|on|to)\b|broken\b|regression\b|defect\b|bug\b)/i;
@@ -278,6 +289,34 @@ export function evaluateInputDigestChange(
   if (hasVerified) return detectorResult(current !== verified);
   if (hasBaseline) return detectorResult(current !== baseline);
   return detectorResult(false);
+}
+
+/**
+ * Start of the fact names for one `files_edited` rule. The adapters and the detectors derive it from
+ * the rule's parameters, so evidence recorded for other files or commands never answers this rule.
+ */
+export function fileCheckPrefix(whenParams, expectParams) {
+  const id = canonicalJson([whenParams ?? null, expectParams ?? null]);
+  return `files_${createHash('sha256').update(id).digest('hex').slice(0, 12)}`;
+}
+
+/**
+ * Evaluate a tool result for a trigger on stack inputs or on the files of a rule: a failed rerun
+ * took back a passed check, or the inputs changed and nothing verified them.
+ */
+export function evaluateInputs(event, prefix) {
+  const facts = event?.observations?.facts ?? {};
+  const current = facts[`${prefix}_input_digest`];
+  const baseline = facts[`${prefix}_baseline_input_digest`];
+  // A failed rerun can invalidate a previously satisfied check without another edit.
+  if (facts[`${prefix}_check_invalidated`] && current && baseline && current !== baseline) return detectorResult(true);
+  return evaluateInputDigestChange(event, {
+    current,
+    previous: facts[`${prefix}_previous_input_digest`],
+    baseline,
+    verified: facts[`${prefix}_last_verified_input_digest`],
+    missingKey: `${prefix}_input_digest`,
+  });
 }
 
 /**
@@ -445,6 +484,68 @@ export function isExecutionEvent(event) {
   return false;
 }
 
+const withoutHeredocs = (command) =>
+  command.replace(/<<-?[ \t]*(['"]?)(\w+)\1([^\n]*)\n(?:[\s\S]*?\n)?[ \t]*\2(?=[\s)]|$)/g, '$3');
+
+/**
+ * What a shell command does, read without the contents of its heredocs and quotes: `edits` is the
+ * text that can name the files it rewrites, or null, and `rest` is what runs after that edit.
+ */
+function readShellCommand(command) {
+  const outline = withoutHeredocs(command).replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, '""');
+  const after = (match) => (match ? outline.slice(match.index + match[0].length) : '');
+  const rewrite = RE_SHELL_REWRITE.exec(outline);
+  if (rewrite) return { edits: withoutHeredocs(command), rest: after(rewrite) };
+  // An inline script that writes a file. The interpreter that runs it is not a check.
+  if (RE_SHELL_REWRITE.test(command)) return { edits: command, rest: after(RE_EXECUTION_CMD.exec(outline)) };
+  return { edits: null, rest: outline };
+}
+
+// Asks whether the model tried to check its work, so the result does not matter. An unknown
+// command counts, because it can be a build tool that is not listed anywhere here.
+function isCheckAttempt(event) {
+  const recordedRun = Boolean(event.observations?.test_runs?.length);
+  if (!SHELL_TOOLS.has(event.tool)) return recordedRun;
+  if (typeof event.command !== 'string') return true;
+  const { edits, rest } = readShellCommand(event.command);
+  // A recorded run can precede the edit in the same call, as in `pytest && sed -i ...`.
+  if (recordedRun && edits === null) return true;
+  if (rest.split('\n').some((line) => RE_EXECUTION_CMD.test(line))) return true;
+  return edits === null && rest.split(/\n|&&|;/)
+    .some((text) => text.trim() && !RE_SHELL_LOOKUP.test(text) && !RE_SHELL_HOUSEKEEPING.test(text));
+}
+
+/**
+ * Source files that the model edited after its last attempt to run a check, for a finish attempt
+ * with a Git observation. Only files in the change count: Git leaves out ignored files, files
+ * outside the checkout, and edits that were undone. A shell command counts as an edit of the
+ * changed files that it names.
+ * @returns {string[]}
+ */
+export function sourceEditedSinceCheck(event, state) {
+  const results = getHistoryEvents(state).filter((ev) => ev.type === 'tool_result' && !(ev.seq >= event.seq));
+  const sources = (git) => [...(git?.changed_files ?? []), ...(git?.untracked_files ?? [])]
+    .filter((file) => RE_SOURCE_FILE.test(file));
+  const { git, facts } = event.observations;
+  const files = new Set();
+  for (const ev of results.slice(results.findLastIndex(isCheckAttempt) + 1)) {
+    if (ev.is_error || ev.cancelled) continue;
+    const seen = ev.observations?.git;
+    // A later commit takes the file out of the uncommitted changes, but not out of the work.
+    const changed = seen?.head_sha === git.head_sha ? sources(git) : [...sources(git), ...sources(seen)];
+    const path = EDIT_TOOLS.has(ev.tool) ? normalizePath(ev.path) : null;
+    const command = SHELL_TOOLS.has(ev.tool) ? readShellCommand(ev.command ?? '').edits : null;
+    const isEdited = (file) => {
+      if (path === null) return command?.includes(basenamePosix(file));
+      // Pi reports the folder of its session in the repository, so a relative path names one file.
+      if (facts?.session_folder && !/^(?:\/|[A-Za-z]:)/.test(path)) return file === normalizePath(`${facts.session_folder}/${path}`);
+      return `/${path}`.endsWith(`/${file}`) || `/${file}`.endsWith(`/${path}`);
+    };
+    for (const file of changed) if (isEdited(file)) files.add(file);
+  }
+  return [...files].sort();
+}
+
 /**
  * Derive consecutive single-call turn streak ending at `event.turn` from state or history.
  * Returns `null` when neither precomputed state nor history is available.
@@ -589,6 +690,82 @@ export function collectTestRuns(event, state) {
 export function testRunPassed(run) {
   return run.passed === true && (run.exit_code == null || run.exit_code === 0) &&
     !run.failed_cases?.length;
+}
+
+export function caseNames(lines) {
+  return new Set((lines ?? []).map(testCaseName).filter(Boolean));
+}
+
+// The adapters report at most 400 passed and 50 failed cases per run, so the latest run always fits.
+const MAX_TEST_CHECKS = 200;
+const MAX_CASES_PER_CHECK = 500;
+
+function setNewest(map, key, value, limit) {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > limit) map.delete(map.keys().next().value);
+}
+
+/**
+ * Add one run with a known result to `checks`, which maps each check to its cases: failures of
+ * each case since it last passed, with null for the whole check, and the latest failing line.
+ * A name has an entry only after it passed in that check. Names are not compared across checks
+ * because another test file can contain a new test with the same name.
+ *
+ * `failing` tells that the latest run of a check that passed earlier failed, and `passedRevision`
+ * is the revision of its last pass. A failure that can only come from new tests does not count.
+ *
+ * Above a limit, the least recently run check or case is dropped. It then looks as if it never
+ * passed, so a regression can be missed but not invented.
+ */
+export function recordTestRun(checks, run) {
+  const key = testCheckKey(run.command);
+  // Detectors can hold a shallow copy of `checks`, so never change its entries in place.
+  const previous = checks.get(key);
+  const cases = new Map(previous?.cases);
+  const passedNames = caseNames(run.passed_cases);
+  const failedNames = new Map((run.failed_cases ?? []).map((line) => [testCaseName(line), line]));
+  failedNames.delete(null);
+  // Many runners do not name passing tests, and a file that cannot load names none of its tests.
+  const passedBefore = cases.has(null);
+  const noneStillPass = passedBefore && ![...cases.keys()].some((name) => passedNames.has(name));
+  const passed = testRunPassed(run);
+  if (passed) passedNames.add(null);
+  // A run that lists failed cases can contain only new tests that never passed.
+  else if (run.passed === false && !run.failed_cases?.length) failedNames.set(null, undefined);
+
+  for (const name of passedNames) {
+    if (!failedNames.has(name)) setNewest(cases, name, { count: 0 }, MAX_CASES_PER_CHECK);
+  }
+  for (const [name, line] of failedNames) {
+    // Two tests share this name, so an earlier pass can belong to the other one.
+    if (passedNames.has(name)) cases.delete(name);
+    else if (cases.has(name)) setNewest(cases, name, { count: cases.get(name).count + 1, line }, MAX_CASES_PER_CHECK);
+  }
+  // Individual tests can trade failures without the command ever passing.
+  const failing = passedBefore && !passed && (noneStillPass || [...cases.values()].some(({ count }) => count > 0));
+  const passedRevision = passed ? run.revision_sha256 : previous?.passedRevision;
+  setNewest(checks, key, { command: run.command, cases, failing, passedRevision }, MAX_TEST_CHECKS);
+
+  if (!passed) return;
+  // A narrow run often fails, and then the whole suite passes. That settles the narrow check
+  // too if the suite names every test that the narrow check is known to contain.
+  for (const [other, entry] of checks) {
+    const names = entry.failing ? [...entry.cases.keys()].filter((name) => name !== null) : [];
+    if (names.length && names.every((name) => passedNames.has(name))) {
+      checks.set(other, { ...entry, failing: false, coveredBySuite: true });
+    }
+  }
+}
+
+/**
+ * Checks and their cases, as described in `recordTestRun`, up to and including the current event.
+ * The engine supplies the earlier runs in `state.testChecks`. Without it, they come from history.
+ */
+export function collectTestChecks(event, state) {
+  const checks = new Map(state?.testChecks);
+  for (const { run } of collectTestRuns(event, state?.testChecks ? undefined : state)) recordTestRun(checks, run);
+  return checks;
 }
 
 // A rerun with an unknown revision must supersede a previous pass for the same

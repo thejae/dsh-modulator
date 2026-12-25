@@ -5,7 +5,7 @@
 //   transforms — List all built-in transforms with targets and params schema.
 //   facts      — List all built-in `{fact}` template placeholders and descriptions.
 //   rule       — Scaffold, validate, and digest `.modulator/` rule packs (init|validate|digest).
-//   distill    — Local distillation workflow (mine|draft|trial|decide).
+//   distill    — Local distillation workflow (mine|habits|draft|trial|decide).
 //   explain    — Show active, overridden, disabled, and rejected rules with origins.
 //   trust      — Manage `.modulator/` repository pack SHA-256 approvals (approve|revoke|list|check).
 //   replay     — Replay an event trace, Pi JSONL transcript, or PG17 report through the v2 engine.
@@ -27,7 +27,9 @@ import { canonicalizeRepoPath, checkStoreFile, isPathInsideDir, writeFileAtomic 
 import { disabledRuleOptions, parseStackChoice, pickEnv } from '../adapters/env.mjs';
 import { buildPiAdapterCapabilities } from '../adapters/pi/index.mjs';
 import { DSH_BUILT_IN_RULES, buildDshAdapterCapabilities, checkoutRoot } from '../adapters/dsh/index.mjs';
-import { OPENCODE_BUILT_IN_RULES, buildOpenCodeAdapterCapabilities } from '../adapters/opencode/index.mjs';
+import {
+  OPENCODE_2_BUILT_IN_RULES, OPENCODE_BUILT_IN_RULES, buildOpenCode2AdapterCapabilities, buildOpenCodeAdapterCapabilities,
+} from '../adapters/opencode/index.mjs';
 import {
   SCHEMA_VERSIONS,
   checkRuleCapabilities,
@@ -42,8 +44,10 @@ import { createDefaultRegistry } from '../detectors/index.mjs';
 import {
   SILENT_TRIAL_VERDICTS,
   buildReviewDossier,
+  compareHabits,
   decideRuleLifecycle,
   draftRule,
+  importSession,
   lintRuleGeneralizability,
   mineTranscriptFiles,
   renderReviewDossierMarkdown,
@@ -111,23 +115,26 @@ Commands:
                                canonical SHA-256 digest
         digest <path>          Compute canonical SHA-256 digest (use --write to stamp into file)
       Options:
-        --adapter <pi|dsh|opencode> Target adapter capability profile for rule validate (default: pi)
+        --adapter <pi|dsh|opencode|opencode2> Target adapter capability profile for rule validate (default: pi)
         --repo <path>          Repository path (default: cwd for init; optional context for validate)
         --id <pack-id>         Pack ID slug for rule init
         --force                Allow rule init to overwrite existing .modulator/pack.json
         --write                Atomically stamp computed SHA-256 digest into pack JSON
         --json                 Emit structured JSON output
 
-  distill <mine|draft|trial|decide> [options]
+  distill <mine|habits|draft|trial|decide> [options]
       Local rule distillation workflow: mine recurring failures, draft a team rule + dossier,
       run a Stage 1 zero-interference silent trial, and compute a keep/revise/drop decision.
       Subcommands:
         mine <transcripts...>  Cluster recurring failures and misses with bounded evidence turns
+        habits <sessions...>   Compare working habits across models (counts only) from sessions
+                               saved by Claude Code, Codex, Antigravity or Pi
         draft <transcripts...> Mine and draft a schema-valid team rule pack + Markdown dossier
         trial                  Run Stage 1 zero-interference silent trial against recorded events
         decide                 Compute structured keep / revise / drop / not_enough_runs verdict
       Options:
         --min-occurrences <n>  Minimum occurrences per mined cluster (default: 2)
+        --min-turns <n>        Leave out sessions with fewer model responses (distill habits, default: 8)
         --cluster <index|key>  Target cluster index (0-based), cluster_id, error_signature, or detector
         --pack-id <id>         Override drafted team pack ID slug
         --repo <path>          Repository path for pack context / active pack discovery
@@ -144,7 +151,7 @@ Commands:
         --silent <json>        Silent trial JSON report for distill decide (required)
         --screen <json>        Optional Stage 2 checkpoint screen JSON report for distill decide
         --paired <json>        Stage 3 paired full-run JSON report (requires --screen)
-        --out <path>           Write JSON report to local file (distill mine / distill trial)
+        --out <path>           Write JSON report to local file (distill mine / habits / trial)
         --stack <a,b>          Comma-separated stack packs for distill trial (repeatable)
         --pack <path>          Explicit extra rule pack JSON path for distill trial (repeatable)
         --no-universal         Exclude bundled universal pack during distill trial
@@ -157,7 +164,7 @@ Commands:
       Show resolved active, overridden, disabled, and rejected rules with pack origins.
       Reads the stack, disabled-rule and storage variables of the chosen adapter. Flags override them.
       Options:
-        --adapter <pi|dsh|opencode> Target adapter capability profile (default: pi)
+        --adapter <pi|dsh|opencode|opencode2> Target adapter capability profile (default: pi)
         --repo <path>          Repository path (default: cwd for Pi, Git root for headless adapters)
         --model <id>           Filter by model after headless adapter activation checks
         --stack <a,b|none>     Comma-separated stack packs, or none (default: detected from project files)
@@ -252,8 +259,11 @@ const ADAPTER_CAPABILITY_BUILDERS = Object.freeze({
   pi: buildPiAdapterCapabilities,
   dsh: buildDshAdapterCapabilities,
   opencode: buildOpenCodeAdapterCapabilities,
+  opencode2: buildOpenCode2AdapterCapabilities,
 });
-const BUILT_IN_RULES = Object.freeze({ dsh: DSH_BUILT_IN_RULES, opencode: OPENCODE_BUILT_IN_RULES });
+const BUILT_IN_RULES = Object.freeze({
+  dsh: DSH_BUILT_IN_RULES, opencode: OPENCODE_BUILT_IN_RULES, opencode2: OPENCODE_2_BUILT_IN_RULES,
+});
 const SUPPORTED_ADAPTERS = Object.freeze(Object.keys(ADAPTER_CAPABILITY_BUILDERS));
 
 function resolveAdapterCapabilities(adapterName = 'pi') {
@@ -297,6 +307,7 @@ const commands = {
   'rule validate': [3, 'adapter'],
   'rule digest': [3, 'write'],
   'distill mine': [Infinity, 'min-occurrences', 'out'],
+  'distill habits': [Infinity, 'min-turns', 'out'],
   'distill draft': [Infinity, 'cluster', 'pack-id', 'pack-out', 'dossier-out', 'model-runner', 'min-occurrences'],
   'distill trial': [2, 'rule', 'rule-id', 'events', 'labels', 'out', 'records-out', 'events-out', 'run', ...packFlags],
   'distill decide': [2, 'silent', 'screen', 'paired'],
@@ -353,8 +364,13 @@ function parseStacks(rawStacks) {
 }
 
 // `explain` reads the variables of its adapter. Other commands have no adapter and use Pi's.
+// Both OpenCode generations load the same plugin folder, which reads the same variables.
+function adapterEnvName(name, adapterId) {
+  return `${adapterId === 'opencode2' ? 'OPENCODE' : adapterId.toUpperCase()}_MODULATOR_${name}`;
+}
+
 function readAdapterEnv(name, adapterId = 'pi') {
-  return pickEnv(process.env, `${adapterId.toUpperCase()}_MODULATOR_${name}`, `MODULATOR_${name}`)?.trim();
+  return pickEnv(process.env, adapterEnvName(name, adapterId), `MODULATOR_${name}`)?.trim();
 }
 
 function resolveStateDir(flags, adapterId) {
@@ -421,7 +437,7 @@ function cmdExplain(flags, io) {
     trustStore,
     repoPath,
     interactive: false,
-    ...disabledRuleOptions(discovered.config, process.env, `${adapter.id.toUpperCase()}_MODULATOR_DISABLE_RULES`),
+    ...disabledRuleOptions(discovered.config, process.env, adapterEnvName('DISABLE_RULES', adapter.id)),
     builtInRules: BUILT_IN_RULES[adapter.id],
     model,
     // Both headless plugins check enabled rules at startup before the model is known.
@@ -1132,9 +1148,12 @@ const BUILTIN_FACT_DESCRIPTIONS = Object.freeze({
   nearby: 'Nearby directory entries around a missing file or path (provided by path_not_found).',
   parse_error: 'Bounded syntax or parse error detail for an incomplete write (provided by file_incomplete).',
   problems: 'Working-tree Git hygiene problems observed by the adapter (provided by diff_unclean).',
+  repair: 'How to repair the incomplete file: complete its end, or write it again (provided by file_incomplete).',
   regressed: 'Summary of previously passing checks that regressed (provided by tests_regressed_twice).',
+  regressed_check: 'Command of the previously passing check that regressed (provided by tests_regressed_twice).',
   review_brief: 'Bounded review scope and diff summary supplied by the adapter at review start.',
   share: 'Formatted percentage share of session budget consumed (provided by budget_ahead_of_progress).',
+  unchecked_files: 'Source files that changed after the last command that could check them (provided by edits_unchecked).',
 });
 
 function isPlainObject(val) {
@@ -1465,7 +1484,7 @@ function cmdRuleInit(flags, io) {
 function cmdRuleValidate(positionals, flags, seenFlags, io) {
   const targetPath = positionals[0];
   if (!targetPath) {
-    io.stderr('Usage: modulator rule validate <path> [--adapter <pi|dsh|opencode>] [--repo <path>] [--json]\n');
+    io.stderr('Usage: modulator rule validate <path> [--adapter <pi|dsh|opencode|opencode2>] [--repo <path>] [--json]\n');
     return 2;
   }
 
@@ -1813,6 +1832,59 @@ function cmdDistillMine(transcriptArgs, flags, io) {
   return 0;
 }
 
+const HABIT_ROWS = [
+  ['sessions', 'Sessions', 'count'],
+  ['median_turns', 'Responses per session (median)', 'count'],
+  ['actions_per_turn', 'Operations per response', 'number'],
+  ['bundled_turns', 'Responses with 2+ operations', 'percent'],
+  ['serial_lookup_turns', 'Look-up right after a look-up', 'percent'],
+  ['lookups_before_first_edit', 'Look-ups before first edit (median)', 'count'],
+  ['edits_by_script', 'Edits made by script', 'percent'],
+  ['checks_per_edit', 'Checks per edit', 'number'],
+  ['check_after_last_edit', 'Ran a check after last edit', 'percent'],
+  ['diff_after_last_edit', 'Read own diff after last edit', 'percent'],
+  ['blind_retries_per_100_turns', 'Same failed command again, per 100', 'number'],
+];
+
+function cmdDistillHabits(sessionArgs, flags, io) {
+  if (sessionArgs.length === 0) {
+    io.stderr('Usage: modulator distill habits <sessions...> [--min-turns <n>] [--out <path>] [--json]\n');
+    return 2;
+  }
+  const minTurns = flags['min-turns'] !== undefined ? parsePositiveIntFlag(flags['min-turns'], '--min-turns') : 8;
+  const filePaths = sessionArgs.map((p) => {
+    const abs = resolve(p);
+    if (!existsSync(abs)) throw new Error(`Session file not found: ${abs}`);
+    return abs;
+  });
+  const { out: outPath } = checkDistillOutputs(flags, ['out'], filePaths);
+
+  const imported = filePaths.map(importSession);
+  const unrecognized = filePaths.filter((_, i) => !imported[i]);
+  const groups = compareHabits(imported, { minTurns });
+  const compared = groups.reduce((n, g) => n + g.sessions, 0);
+  const result = {
+    min_turns: minTurns, files: filePaths.length, compared,
+    unrecognized: unrecognized.length, left_out: filePaths.length - unrecognized.length - compared, groups,
+  };
+  if (outPath) writePrivateFile(outPath, `${JSON.stringify(result, null, 2)}\n`);
+  if (flags.json) {
+    io.stdout(`${JSON.stringify({ ok: true, ...result, ...(outPath ? { out: outPath } : {}) }, null, 2)}\n`);
+    return 0;
+  }
+
+  io.stdout(`Compared ${compared} of ${filePaths.length} session(s). Left out ${result.left_out} that changed no files or had fewer than ${minTurns} responses, and ${unrecognized.length} in an unrecognized format.\n`);
+  for (const path of unrecognized.slice(0, 5)) io.stderr(`Unrecognized format: ${path}\n`);
+  const show = (value, format) => value === null ? '-'
+    : format === 'percent' ? `${Math.round(value * 100)}%` : format === 'number' ? value.toFixed(1) : String(value);
+  for (const group of groups) {
+    io.stdout(`\n${group.group}\n`);
+    for (const [key, label, format] of HABIT_ROWS) io.stdout(`  ${label.padEnd(38)}${show(group[key], format).padStart(8)}\n`);
+  }
+  if (outPath) io.stdout(`\nWrote habits JSON to ${outPath}\n`);
+  return 0;
+}
+
 function selectMinedCluster(clusters, selector) {
   if (selector === undefined || selector === null) {
     return { index: 0, cluster: clusters[0] };
@@ -2020,7 +2092,8 @@ function loadCandidateRuleForTrial(ruleFilePath, ruleIdFlag, registry, capabilit
     return {
       ruleId: selected.id,
       candidateRule: {
-        rule: structuredClone(selected),
+        // The trial measures the rule it names, even one its pack ships turned off.
+        rule: { ...structuredClone(selected), enabled: true },
         pack_id: parsed.pack_id,
         pack_version: parsed.version,
         pack_layer: parsed.layer,
@@ -2285,11 +2358,12 @@ function cmdDistillDecide(flags, io) {
 
 async function cmdDistill(positionals, flags, seenFlags, io) {
   const sub = positionals[0];
-  if (!sub || !['mine', 'draft', 'trial', 'decide'].includes(sub)) {
-    io.stderr('Usage: modulator distill <mine|draft|trial|decide> [options]\n');
+  if (!sub || !['mine', 'habits', 'draft', 'trial', 'decide'].includes(sub)) {
+    io.stderr('Usage: modulator distill <mine|habits|draft|trial|decide> [options]\n');
     return 2;
   }
   if (sub === 'mine') return cmdDistillMine(positionals.slice(1), flags, io);
+  if (sub === 'habits') return cmdDistillHabits(positionals.slice(1), flags, io);
   if (sub === 'draft') return cmdDistillDraft(positionals.slice(1), flags, seenFlags, io);
   if (sub === 'trial') return cmdDistillTrial(flags, seenFlags, io);
   return cmdDistillDecide(flags, io);

@@ -25,6 +25,7 @@ export {
   analyzePairedRuns,
   PAIRED_VERDICTS,
   renderPairedAnalysisMarkdown,
+  renderPairedOutcomeLines,
 } from './paired-analyzer.mjs';
 export {
   DEFAULT_CODING_TOOLS,
