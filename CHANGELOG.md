@@ -9,6 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The fork version is `plugin/package.json`'s `version`; the root `package.json`
 continues to describe the upstream Pi package.
 
+## [0.3.2] - 2026-12-25
+
+### Fixed
+- Vendored v1 core now holds a finish for every command that regressed after a
+  passing check, keeps passing-check history through long builds, and
+  suppresses messages that hold only missing facts. This affects the DSH
+  plugin's finish and check obligations.
+
+### Upstream
+- Synced the vendored upstream paths (`src/`, `profiles/`, `schema/`,
+  `skills/`, and `packs/`) from `PathGuided/pi-modulator` `1c3a497` to
+  `450cfe3` (42 commits). The snapshot adds verify-after-edit and
+  check-after-edit rule packs, Rust/Go/Python stack packs, start-facts check
+  listings, finish/check obligation fixes, review and adapter improvements
+  for Pi/DSH/OpenCode, session-habit distillation, and the `edit-target` and
+  `source-end` helpers. Upstream remains Apache-2.0; `LICENSE-APACHE` and
+  `NOTICE` are unchanged.
+- Engine tests extended with `test/edit-target.test.mjs` and
+  `test/source-end.test.mjs` (248 engine tests pass). Upstream
+  Pi/DSH/OpenCode adapter and CLI-harness tests remain upstream-only
+  reference coverage; `plugin/` still uses the v1 engine and required no
+  changes.
+
 ## [0.3.1] - 2026-12-24
 
 ### Fixed
