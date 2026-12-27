@@ -1,5 +1,6 @@
 // Wire the rule engine to the harness loop through the Pi hook controller,
 // which has no Pi imports of its own.
+import { loadModelProfiles } from '../config/model-profiles.mjs';
 import { createPiAdapter, createPiHookController, buildPiAdapterCapabilities } from '../adapters/pi/index.mjs';
 import { computePackDigest } from '../contracts/index.mjs';
 import { createEngine } from '../core/index.mjs';
@@ -36,9 +37,20 @@ function reviewEveryBuild(loaded) {
   return { ...loaded, pack, digest: pack.digest };
 }
 
+/**
+ * `createReviewWorkspace({ cwd, ... })` lets a host supply the reviewer's copy of the build. It must
+ * return synchronously, like `createIsolatedWorkspace` in `../adapters/pi/isolated-review.mjs`:
+ * - Before the review starts, read `const { git } = captureGitObservation(cwd)` in the build.
+ *   Return `gitDirty: git?.dirty`, `headSha: git?.head_sha ?? null` and
+ *   `diffSha256: git?.diff_sha256 ?? null`. A pass counts only if these values still match
+ *   afterwards. Without `gitDirty`, Modulator does not check for changes.
+ * - `kind` (`git_worktree` or `snapshot`), `workspacePath`, `containerPath`, `projectRoot` and
+ *   `omittedLinks`, which describe the copy to the `reviewRunner`.
+ * - `cleanup()`, which removes the copy. It is always called, and its result is not awaited.
+ */
 export async function startModulator({
-  role, mode, cwd, repoPath, stacks, stateDir, scratchDir, model, sessionId, reviewDepth, reviewRunner, onDelivery, onWarning,
-  fileTools = false, saved = null,
+  role, mode, cwd, repoPath, stacks, stateDir, scratchDir, model, sessionId, reviewDepth, reviewRunner, onDelivery, onWarning, onUserSteer = null,
+  fileTools = false, saved = null, selfReview = true, createReviewWorkspace,
 }) {
   const registry = createDefaultRegistry();
   const discovered = discoverPacks({ repoPath, stacks, registry, includeFailedTeamPacks: true });
@@ -68,8 +80,9 @@ export async function startModulator({
   for (const warning of resolution.warnings ?? []) onWarning(warning);
 
   const budgets = resolution.effectiveBudgets.effective;
-  const adapter = createPiAdapter({ cwd, scratchDir, registry, mode, reviewRunner, budgets });
+  const adapter = createPiAdapter({ cwd, scratchDir, registry, mode, reviewRunner, budgets, allowReviewCalls: selfReview, createReviewWorkspace });
   const engine = createEngine({
+    modelProfiles: loadModelProfiles('harness', repoPath, registry, process.env, onWarning),
     ...enginePackOptions(discovered, resolution),
     disabledRules,
     registry,
@@ -79,7 +92,7 @@ export async function startModulator({
   let openGates = [];
   const events = [];
   const controller = createPiHookController({
-    adapter, engine, cwd, role, mode, reviewDepth, onDelivery, onWarning,
+    adapter, engine, cwd, role, mode, reviewDepth, onDelivery, onWarning, onUserSteer,
     retainEvents: false,
     fixHelp: null,
     rejectionHelp: 'Write one line per rejection in your final reply. For a requirement conflict use Rejected <number>: "<exact words from the task>". For a factual error use Rejected <number> evidence: <path>:<line>: <exact source text, 8+ characters>. The user must verify your interpretation.',
@@ -125,7 +138,10 @@ export async function startModulator({
   return {
     controller,
     parentLimits: budgets.parent_task_limits,
-    reviewRequired: mode === 'active' && resolution.activeRules.some(
+    // Restored review results are replayed into the same event list.
+    canReviewAgain: () => events.filter(event => event.review_result).length <
+      Math.min(REVIEW_PASSES, budgets.retries.max_review_passes_per_session),
+    reviewRequired: mode === 'active' && selfReview && resolution.activeRules.some(
       ({ pack_layer, rule }) => pack_layer === 'universal' && rule.id === 'fresh-self-review',
     ),
     startText: Object.values(start.systemPromptOptions?.sections ?? {}).join('\n\n'),

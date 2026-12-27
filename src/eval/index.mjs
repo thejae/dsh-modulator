@@ -3,13 +3,7 @@
 export {
   computeCacheHitShare,
   createSeededRng,
-  mean,
-  median,
-  pairedTInterval95,
   roundTo,
-  sampleStdDev,
-  sortedQuantile,
-  tCritical95,
 } from './stats.mjs';
 export {
   computeScorecard,
@@ -24,9 +18,10 @@ export {
 export {
   analyzePairedRuns,
   PAIRED_VERDICTS,
+  pairedTInterval95,
   renderPairedAnalysisMarkdown,
   renderPairedOutcomeLines,
-} from './paired-analyzer.mjs';
+} from './paired.mjs';
 export {
   DEFAULT_CODING_TOOLS,
   buildCheckpointPromptMessages,
@@ -39,3 +34,6 @@ export {
   resolveRuleFromBundledPacks,
   sanitizeSecrets,
 } from './live-checkpoint-runner.mjs';
+export { runBehaviorSuite } from './behavior-suite.mjs';
+export { coverageScenarios, runCoverageScreen } from './coverage-screen.mjs';
+export { stackScenarios } from './stack-scenarios.mjs';

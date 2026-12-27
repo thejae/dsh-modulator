@@ -3,9 +3,13 @@
 
 import { createRegistry } from '../contracts/registry.mjs';
 import { BUILTIN_TRANSFORMS, registerBuiltinTransforms } from '../transforms/index.mjs';
+import { STACK_DIAGNOSTIC } from './stack-diagnostic.mjs';
+import { STACK_SIGNAL } from './stack-signal.mjs';
+import { FRAMEWORK_SOURCE } from './framework.mjs';
 import { FILE_CHECK_DETECTORS } from './file-checks.mjs';
 import { STACK_ELIXIR_DETECTORS } from './stack-elixir.mjs';
 import { STACK_TYPESCRIPT_DETECTORS } from './stack-typescript.mjs';
+import { GIT_DETECTORS } from './git-status.mjs';
 import { TEAM_EXAMPLE_DETECTORS } from './team-examples.mjs';
 import { UNIVERSAL_BUILD_DETECTORS } from './universal-build.mjs';
 import { UNIVERSAL_REVIEW_DETECTORS } from './universal-review.mjs';
@@ -21,14 +25,19 @@ export const BUILTIN_FACTS = Object.freeze([
   'parse_error',
   'share',
   'review_brief',
+  'framework_version',
 ]);
 
 export const BUILTIN_DETECTORS = Object.freeze([
   ...UNIVERSAL_BUILD_DETECTORS,
   ...UNIVERSAL_REVIEW_DETECTORS,
   ...FILE_CHECK_DETECTORS,
+  FRAMEWORK_SOURCE,
+  STACK_SIGNAL,
+  STACK_DIAGNOSTIC,
   ...STACK_TYPESCRIPT_DETECTORS,
   ...STACK_ELIXIR_DETECTORS,
+  ...GIT_DETECTORS,
   ...TEAM_EXAMPLE_DETECTORS,
 ]);
 

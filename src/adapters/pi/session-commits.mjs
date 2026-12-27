@@ -29,7 +29,10 @@ function readHeadLog(cwd, limit) {
 
 /** Remember where HEAD is. Commits made after this point belong to the build. */
 export function markHead(cwd) {
-  return { head: readHead(cwd), entry: readHeadLog(cwd, 1)[0] ?? null };
+  const read = () => ({ head: readHead(cwd), entry: readHeadLog(cwd, 1)[0] ?? null });
+  const mark = read();
+  // Without a complete mark, no review can cover the commits of the build. One slow Git call must not cause that.
+  return mark.head && mark.entry ? mark : read();
 }
 
 /**

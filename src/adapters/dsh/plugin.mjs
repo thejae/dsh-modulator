@@ -1,22 +1,37 @@
 // DeepSeek Harness (`dsh` 0.3.0-rc.4) Cordis plugin entrypoint for Modulator.
+// Reviews a finished `build` in a separate `dsh` process (see `spawn-review.mjs`), and can let other
+// models prove defects with probes (see `witness.mjs`).
 // Loadable via `dsh --patch <overlay.yml>` pointing at this module, or attached
 // directly to a Cordis context via `attachDshModulator(ctx, options)`.
 // Pure Node >=22.19 ESM, zero external dependencies.
 
+import { loadModelProfiles } from '../../config/model-profiles.mjs';
 import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import {
+  ISOLATED_REVIEW_PHASE,
   ROLE_SET,
   RUN_MODE_SET,
   SCHEMA_VERSIONS,
   validateEvent,
 } from '../../contracts/index.mjs';
-import { parseStackChoice, pickEnv } from '../env.mjs';
+import { parseCommaList, parseStackChoice, pickEnv } from '../env.mjs';
 import { createAdapterRecordStore } from '../records.mjs';
-import { withoutFindingDetails } from '../pi/isolated-review.mjs';
-import { reviewFinishFields } from '../pi/spawn-review.mjs';
+import {
+  describeFinding,
+  findingsToAnswer,
+  formatReviewFindingsForBuilder,
+  runIsolatedReview,
+  withoutFindingDetails,
+} from '../pi/isolated-review.mjs';
+import { captureReviewScope, markHead } from '../pi/session-commits.mjs';
+import { reviewFinishFields, splitThinking } from '../pi/spawn-review.mjs';
+import { findWitnesses, formatReplayMessage, formatWitnessMessage, oneLine, replayWitnesses } from '../pi/witness.mjs';
+import { stackFileFacts } from '../stack-signals.mjs';
+import { frameworkFacts } from '../framework-context.mjs';
 import { createStackSession, fileCheckRules, finishStackEvidence, stackDigestRoles } from '../stack-session.mjs';
-import { describeUnresolvedChecks } from '../unresolved-checks.mjs';
+import { PARENT_LIMIT_REASONS, describeUnresolvedChecks } from '../unresolved-checks.mjs';
+import { loadUserConfig, parseWitnessModels, resolveWitnessModel } from '../../config/user-config.mjs';
 import { createEngine } from '../../core/index.mjs';
 import { createDefaultRegistry } from '../../detectors/index.mjs';
 import {
@@ -44,14 +59,25 @@ import {
   checkoutRoot,
   extractDshErrorCode,
   extractDshExitCode,
-  extractPathFromInput,
   isPathOutsideCheckout,
   normalizeDshToolName,
+  appliedPatchPaths,
+  readDshCalls,
   readDshCommand,
   readDshFinalMessage,
   readDshResult,
   sha256Prefixed,
 } from './observations.mjs';
+import {
+  DSH_REVIEW_TIMEOUT_MS,
+  DSH_SECOND_LOOK_TIMEOUT_MS,
+  describeTask,
+  parseDshModel,
+  readSpec,
+  runDshReview,
+  runDshSecondLook,
+} from './spawn-review.mjs';
+import { DSH_WITNESS_TIMEOUT_MS, findDshWitnesses } from './witness.mjs';
 
 export const name = 'modulator';
 export const inject = ['systemPrompt', 'tools'];
@@ -108,9 +134,9 @@ function boundedCallId(id) {
   return value.length > 128 ? sha256Prefixed(value) : value;
 }
 
-function defaultPhaseForRole(role) {
+function defaultPhaseForRole(role, reviewDepth = 0) {
   if (role === 'build') return 'build-1';
-  if (role === 'review') return 'review-1';
+  if (role === 'review') return reviewDepth > 0 ? ISOLATED_REVIEW_PHASE : 'review-1';
   return 'chat';
 }
 
@@ -137,6 +163,32 @@ function extractTextFromContent(content) {
     .filter((block) => block && block.type === 'text' && typeof block.text === 'string')
     .map((block) => block.text)
     .join('\n');
+}
+
+// The project must not choose which file a review reads, which model receives the code or runs commands,
+// where the user's own configuration is, or that a build counts as a review, which nothing checks.
+const USER_ONLY_SETTINGS = [
+  'MODULATOR_MODEL_PROFILES', 'MODULATOR_PROFILE_CONTEXT',
+  'MODULATOR_REVIEW_MODEL', 'MODULATOR_SECOND_LOOK', 'MODULATOR_SPEC',
+  'DSH_MODULATOR_WITNESS', 'MODULATOR_WITNESS', 'DSH_MODULATOR_WITNESS_HOST',
+  'DSH_MODULATOR_WITNESS_TIMEOUT_MS', 'MODULATOR_WITNESS_TIMEOUT_MS',
+  'DSH_MODULATOR_REVIEW_DEPTH', 'MODULATOR_REVIEW_DEPTH', 'MODULATOR_USER_CONFIG', 'XDG_CONFIG_HOME',
+];
+
+/**
+ * `dsh` copies the project's `.env` into its own environment. It refuses `DSH_*` names there, but not the
+ * shared names. Settings that only the user may choose are taken from their other sources.
+ */
+function withoutProjectSettings(ctx, env, keys) {
+  const launch = ctx?.get?.('launchEnvironment');
+  if (typeof launch?.getFrom !== 'function') return env;
+  const trusted = { ...env };
+  for (const key of keys) {
+    const found = launch.getFrom(key, ['process', 'user-env']);
+    if (found) trusted[key] = found.value;
+    else delete trusted[key];
+  }
+  return trusted;
 }
 
 function detectOpenObligations(engine, sessionId) {
@@ -170,8 +222,18 @@ function detectOpenObligations(engine, sessionId) {
  */
 export function resolveDshPluginConfig(options = {}, env = process.env) {
   const cwd = resolve(options.cwd ?? process.cwd());
-  const role = parseRole(options.role ?? pickEnv(env, 'DSH_MODULATOR_ROLE', 'MODULATOR_ROLE'), 'chat');
-  const explicitMode = parseMode(options.mode ?? pickEnv(env, 'DSH_MODULATOR_MODE', 'MODULATOR_MODE'), null);
+  // Set only by a running review. The child loads the same overlay as the build, and there the
+  // overlay's role and mode must not turn the review into another build that is reviewed again.
+  const rawDepth = pickEnv(env, 'DSH_MODULATOR_REVIEW_DEPTH', 'MODULATOR_REVIEW_DEPTH');
+  const reviewDepth = rawDepth ? Math.max(0, Math.floor(Number(rawDepth) >= 0 ? Number(rawDepth) : 1)) : 0;
+  const envMode = pickEnv(env, 'DSH_MODULATOR_MODE', 'MODULATOR_MODE');
+  const role = reviewDepth > 0 ? 'review'
+    : parseRole(options.role ?? pickEnv(env, 'DSH_MODULATOR_ROLE', 'MODULATOR_ROLE'), 'chat');
+  const explicitMode = parseMode(reviewDepth > 0 ? envMode ?? options.mode : options.mode ?? envMode, null);
+  const setting = (value, key) => String(value ?? pickEnv(env, `DSH_MODULATOR_${key}`, `MODULATOR_${key}`) ?? '').trim() || null;
+  // Null leaves the choice to the user's own configuration. An empty value turns the check off.
+  const rawWitness = options.witness ?? pickEnv(env, 'DSH_MODULATOR_WITNESS', 'MODULATOR_WITNESS');
+  const witnessTimeoutMs = Math.floor(Number(pickEnv(env, 'DSH_MODULATOR_WITNESS_TIMEOUT_MS', 'MODULATOR_WITNESS_TIMEOUT_MS')));
   const rawStacks = options.stacks ?? options.stack ?? pickEnv(env, 'DSH_MODULATOR_STACK', 'MODULATOR_STACK');
   const stacks = Array.isArray(rawStacks) ? parseCsvList(rawStacks) : parseStackChoice(rawStacks);
   const disabledRules = parseCsvList(
@@ -199,6 +261,14 @@ export function resolveDshPluginConfig(options = {}, env = process.env) {
     recordsDir,
     scratchDir,
     trustStorePath,
+    reviewDepth,
+    bin: String(options.bin ?? env?.DSH_MODULATOR_BIN ?? '').trim() || null,
+    reviewModel: setting(options.reviewModel ?? options.review_model, 'REVIEW_MODEL'),
+    secondLook: setting(options.secondLook ?? options.second_look, 'SECOND_LOOK'),
+    specPath: setting(options.specPath ?? options.spec, 'SPEC'),
+    witness: rawWitness == null ? null : String(rawWitness).trim(),
+    witnessHost: String(options.witnessHost ?? options.witness_host ?? env?.DSH_MODULATOR_WITNESS_HOST ?? '').trim() || 'dsh',
+    witnessTimeoutMs: witnessTimeoutMs > 0 && witnessTimeoutMs < 2 ** 31 ? witnessTimeoutMs : DSH_WITNESS_TIMEOUT_MS,
   };
 }
 
@@ -211,7 +281,7 @@ export function resolveDshPluginConfig(options = {}, env = process.env) {
  * capability (`resolution.unsupportedRules`). Fails closed under Guarantee 2 if any other enabled rule needs one.
  */
 export function attachDshModulator(ctx, options = {}) {
-  const env = options.env ?? process.env;
+  const env = withoutProjectSettings(ctx, options.env ?? process.env, USER_ONLY_SETTINGS);
   const cfg = resolveDshPluginConfig(options, env);
   const clock = typeof options.clock === 'function' ? options.clock : () => Date.now();
   const strictActivation = options.strictActivation !== false;
@@ -256,6 +326,7 @@ export function attachDshModulator(ctx, options = {}) {
     ...(options.packsDir ? { packsDir: options.packsDir } : {}),
     repoPath: repoRoot,
     stacks: cfg.stacks,
+    opinions: parseCommaList(pickEnv(env, 'DSH_MODULATOR_OPINIONS', 'MODULATOR_OPINIONS')),
     detectStacks: cfg.stacks === null &&
       !options.extraPacks?.some?.((item) => (item?.pack ?? item)?.layer === 'stack'),
     ...(options.includeUniversal !== undefined ? { includeUniversal: options.includeUniversal } : {}),
@@ -400,6 +471,7 @@ export function attachDshModulator(ctx, options = {}) {
     .map((p) => p.digest);
 
   const engine = createEngine({
+    modelProfiles: loadModelProfiles('dsh', repoRoot, registry, env),
     packs: [...basePackOpts.packs, ...extraLoadedPacks],
     approvedTeamDigests: [...new Set([...basePackOpts.approvedTeamDigests, ...extraApprovedDigests])],
     disabledRules: [...mergedDisabledRules, ...resolution.builtInRules],
@@ -426,6 +498,12 @@ export function attachDshModulator(ctx, options = {}) {
     fileRules: digestRoles.files.has(cfg.role) ? fileCheckRules(resolution.activeRules) : [],
   };
   const maxElapsedMs = adapter.getCapabilities().budgets?.parent_task_limits?.max_elapsed_ms ?? null;
+  const reviewsBuilds = cfg.role === 'build' && cfg.reviewDepth === 0 && effectiveMode === 'active';
+  const { spec, error: specError } = reviewsBuilds ? readSpec(cfg.cwd, cfg.specPath) : {};
+  if (specError) warnUser(`Reviews work without the spec ${cfg.specPath}: ${specError}.`);
+  let witnessModels = null; // Read by `getWitnessModels`.
+  if (reviewsBuilds && cfg.witness) getWitnessModels(); // Report an unusable setting before the work starts.
+  const stopReviews = new AbortController();
   const sessionStates = new Map();
   const callByToken = new Map();
   const executedTokens = new Set();
@@ -470,8 +548,19 @@ export function attachDshModulator(ctx, options = {}) {
         verified,
         ended: false,
         role: cfg.role,
-        phase: defaultPhaseForRole(cfg.role),
+        phase: defaultPhaseForRole(cfg.role, cfg.reviewDepth),
         model: formatModelLabel(modelSelection ?? agent?.options),
+        selection: modelSelection ?? agent?.options ?? null,
+        // Only the agent of the user is reviewed. Its subagents return their work to it.
+        buildStart: cfg.role === 'build' && !parentId ? markHead(sessionCwd) : null,
+        requests: new Map(),
+        reviewPasses: 0,
+        openReview: null,
+        secondLookUsed: false,
+        nextWitnessModel: 0,
+        witnessed: new Set(), // Each model searches once per session.
+        openWitnesses: null, // All frozen probes for the replay, and those that failed last.
+        reviewSkipTold: false,
         started: false,
         startedAtMs: clock(),
         turn: 0,
@@ -490,7 +579,10 @@ export function attachDshModulator(ctx, options = {}) {
       adapter.resetSession(id, sessionCwd);
     } else if (modelSelection) {
       const label = formatModelLabel(modelSelection);
-      if (label !== 'unknown-model') st.model = label;
+      if (label !== 'unknown-model') {
+        st.model = label;
+        st.selection = modelSelection;
+      }
     }
     return st;
   }
@@ -590,7 +682,7 @@ export function attachDshModulator(ctx, options = {}) {
       start: {
         mode: effectiveMode,
         parent_session_id: null,
-        review_depth: 0,
+        review_depth: cfg.reviewDepth,
         prompt_prefix_sha256: adapter.getPromptPrefixSha256(st.id),
       },
       observations,
@@ -598,6 +690,290 @@ export function attachDshModulator(ctx, options = {}) {
     });
     const deliveryCtx = adapter.createDeliveryContext();
     evaluateAndDeliver(startEvent, deliveryCtx);
+  }
+
+  /**
+   * Add what a self-review must cover, including commits made during the build, to the Git
+   * observation. Returns why some of those commits cannot be reviewed, or null.
+   */
+  function addReviewScope(st, git) {
+    // Without a complete diff the engine already reports the review as undetermined.
+    if (!st.buildStart || !git || !(git.dirty === false || git.diff_sha256)) return null;
+    const scope = captureReviewScope(st.cwd, st.buildStart, git);
+    if (scope?.base) git.review_base_sha = scope.base;
+    if (scope?.revision) git.review_sha256 = scope.revision;
+    if (scope?.problem) git.unreviewable_commits = true;
+    return scope?.problem ?? null;
+  }
+
+  /** Tell the user once per session why a build finished without a review of all its changes. */
+  function warnReviewSkipped(st, decision, commitProblem, action) {
+    if (st.reviewSkipTold) return;
+    const limit = decision.records?.find((rec) => rec.mode === 'active' && rec.opportunity.action_type === 'review' &&
+      PARENT_LIMIT_REASONS[rec.decision.suppression_reason]);
+    const reason = commitProblem && (action || decision.review_undetermined)
+      ? `Commits made during this build did not get a self-review: ${commitProblem}.`
+      : decision.review_undetermined
+        ? 'The current changes did not get a self-review: Git could not provide a complete diff of the changes.'
+        : limit && `The current changes did not get a self-review: ${PARENT_LIMIT_REASONS[limit.decision.suppression_reason]}.`;
+    if (!reason) return;
+    st.reviewSkipTold = true;
+    warnUser(reason);
+  }
+
+  function reviewHost() {
+    const profile = ctx.get?.('profileContext');
+    // A stand-in for the host, as in tests and `npm run rehearse`, must not start a paid review.
+    if (!cfg.bin && !profile) throw new Error('the plugin does not run in dsh, and DSH_MODULATOR_BIN is not set');
+    return { bin: cfg.bin ?? 'dsh', env, overlays: profile?.overlayPaths ?? [], stateDir: cfg.stateDir, dshHome: profile?.home };
+  }
+
+  /**
+   * Review the finished change in an isolated copy, and record the result.
+   * Resolves to `{ message }` when the builder must continue, and to `{ passed }` otherwise.
+   */
+  async function reviewBuild(st, action, observations, signal) {
+    const { git } = observations;
+    const builder = st.selection?.provider && st.selection.model ? st.selection : null;
+    // The builder's reasoning effort may not exist on another model.
+    const selection = cfg.reviewModel ? parseDshModel(cfg.reviewModel, builder) : builder &&
+      { provider: builder.provider, model: builder.model, ...(builder.reasoningEffort ? { reasoningEffort: builder.reasoningEffort } : {}) };
+    const { retries, parent_task_limits: budgetLimits } = adapter.getCapabilities().budgets;
+    const outcome = await runIsolatedReview({
+      cwd: st.cwd,
+      scratchDir: cfg.scratchDir,
+      parentSessionId: st.id,
+      model: formatModelLabel(selection),
+      reviewDepth: cfg.reviewDepth,
+      maxReviewDepth: retries.max_review_depth,
+      currentReviewPasses: st.reviewPasses,
+      maxReviewPasses: retries.max_review_passes_per_session,
+      prompt: action.message?.replace('[unavailable]', '').trim() ?? '', // The shipped rule has no text here.
+      baseSha: git?.review_base_sha ?? null,
+      budgetLimits,
+      spentMs: elapsedMs(st),
+      reviewTimeoutMs: options.reviewTimeoutMs ?? DSH_REVIEW_TIMEOUT_MS,
+      signal,
+      reviewRunner: (params) => {
+        if (!selection) throw new Error('the review model must have the form provider/model');
+        return runDshReview({
+          ...params, host: reviewHost(), selection, task: describeTask({ spec, requests: [...st.requests.values()] }),
+        });
+      },
+    });
+    const result = outcome.review_result;
+    const findings = result?.verdict === 'needs-fix' ? formatReviewFindingsForBuilder(result) : '';
+    const delivery = [{
+      record_id: action.record_id,
+      rule_id: action.rule_id,
+      ...(outcome.delivered
+        ? { status: 'delivered', injected_bytes: Buffer.byteLength(findings, 'utf8') }
+        : { status: 'failed', injected_bytes: 0, failure_reason: String(outcome.failure_reason ?? 'Review failed').slice(0, 1000) }),
+    }];
+    engine.reportDelivery(delivery);
+
+    let refusal = null;
+    if (result) {
+      st.reviewPasses += 1;
+      const { verdict } = result;
+      const complete = verdict === 'pass' || verdict === 'needs-fix';
+      const reviewEvent = recordEvent({
+        schema_version: SCHEMA_VERSIONS.EVENT,
+        session_id: st.id,
+        phase: `review-${st.reviewPasses}`,
+        role: 'review',
+        turn: st.turn,
+        seq: nextSeq(st),
+        type: 'finish',
+        call_id: null,
+        finish_status: ['cancelled', 'timeout'].includes(verdict) ? verdict : 'attempt',
+        finish_kind: 'review_verdict',
+        ...(complete ? { verdict } : { incomplete_reason: `Isolated review ended with verdict "${verdict}"` }),
+        review_result: result,
+        ...(result.error ? { reason: result.error.slice(0, 4000) } : {}),
+        observations: { elapsed_ms: elapsedMs(st), ...(git ? { git } : {}), ...finishStackEvidence(observations) },
+        timestamp: makeTimestamp(),
+      });
+      options.onDelivery?.(reviewEvent, [action], delivery);
+      const verdictCtx = adapter.createDeliveryContext();
+      evaluateAndDeliver(reviewEvent, verdictCtx);
+      if (complete) refusal = verdictCtx.finishRefusal?.reason ?? null;
+    }
+    if (signal.aborted) return { passed: false };
+    if (!outcome.ok) {
+      // A review that could not run must not stop the build.
+      warnUser(`The current changes did not get a self-review: ${String(outcome.failure_reason).replace(/\s+/g, ' ').slice(0, 500)}.`);
+      return { passed: false };
+    }
+    if (findings) {
+      st.openReview = { result, revision: buildRevision(git), reminded: false };
+      st.phase = `repair-${st.reviewPasses}`;
+    }
+    const message = [
+      refusal, findings, findings && 'If a finding is wrong, leave that code as it is and say why in your final answer.',
+    ].filter(Boolean).join('\n');
+    return message ? { message } : { passed: true };
+  }
+
+  /** Identify the work of the build. Committing it unchanged is not a repair. Undefined if Git cannot tell. */
+  function buildRevision(git) {
+    if (git?.review_sha256) return git.review_sha256;
+    if (git?.review_base_sha || git?.dirty === false) return null;
+    return git?.diff_sha256;
+  }
+
+  /**
+   * Check that the builder acted on the findings. A change clears them, because nothing reviews a
+   * repair again. A builder that changes nothing is asked once, and then the user decides.
+   */
+  function checkRepair(st, git) {
+    const { result, revision, reminded } = st.openReview;
+    const current = buildRevision(git);
+    if (current !== undefined && current !== revision) {
+      st.openReview = null;
+      return { passed: true };
+    }
+    const open = findingsToAnswer(result).map((number) => describeFinding(result, number)).join('\n');
+    if (!reminded) {
+      st.openReview.reminded = true;
+      return { message: `Your changes are the same as when the review reported these findings:\n${open}\nFix each correct finding. If a finding is wrong, leave that code as it is and say why in your final answer.` };
+    }
+    st.openReview = null;
+    warnUser(`The build finished without a change for these review findings. Check the reasons it gave:\n${open}`);
+    return { passed: false };
+  }
+
+  /** Ask the second model once per session. Resolves to its message for the builder, or null. */
+  async function takeSecondLook(st, git, signal) {
+    if (!cfg.secondLook || st.secondLookUsed) return null;
+    st.secondLookUsed = true;
+    const { message, skipped } = await runDshSecondLook({
+      host: reviewHost(),
+      selection: parseDshModel(cfg.secondLook, st.selection),
+      spec,
+      requests: [...st.requests.values()],
+      cwd: st.cwd,
+      scratchDir: cfg.scratchDir,
+      sessionId: st.id,
+      baseSha: git?.review_base_sha ?? null,
+      timeoutMs: Math.min(options.secondLookTimeoutMs ?? DSH_SECOND_LOOK_TIMEOUT_MS, (maxElapsedMs ?? Infinity) - elapsedMs(st)),
+      signal,
+    });
+    if (signal.aborted) return null;
+    if (skipped) warnUser(`The second look was skipped: ${skipped.replace(/\s+/g, ' ').slice(0, 500)}.`);
+    return message ?? null;
+  }
+
+  /** The models that look for counterexamples to a finished build, or an empty list. */
+  function getWitnessModels() {
+    if (witnessModels) return witnessModels;
+    let setting = cfg.witness;
+    // A stand-in for the host, as in `npm run rehearse`, must not act on the user's own configuration.
+    if (setting === null && (cfg.bin || ctx.get?.('profileContext'))) {
+      const { config, warnings } = loadUserConfig({ checkout: repoRoot, env });
+      for (const warning of warnings) warnUser(`${warning}.`);
+      setting = config.witness_models?.join(',') ?? null;
+    }
+    const models = setting ? parseWitnessModels(setting) : [];
+    if (!models) warnUser('The witness check is off, because its setting is not one or two provider/model[:thinking] or self names separated by a comma.');
+    const validHost = ['dsh', 'pi'].includes(cfg.witnessHost);
+    if (models?.length && !validHost) warnUser(`The witness check is off, because its host must be dsh or pi, not "${oneLine(cfg.witnessHost, 100)}".`);
+    const names = (models ?? []).map(model => splitThinking(model).model);
+    witnessModels = validHost && models ? models.filter((_, i) => names.indexOf(names[i]) === i) : [];
+    return witnessModels;
+  }
+
+  /** Delete the probes that the session still holds. */
+  function dropWitnesses(st) {
+    st.openWitnesses?.found.dispose();
+    st.openWitnesses = null;
+  }
+
+  /** Let one other model search, in `dsh` or in Pi. Resolves as `findWitnesses` does and never rejects. */
+  async function searchWitnesses(st, model, project) {
+    const params = {
+      ...project, model, scratchDir: cfg.scratchDir, task: describeTask({ spec, requests: [...st.requests.values()] }),
+    };
+    try {
+      const host = reviewHost(); // Refuses to start a real host from a stand-in.
+      return cfg.witnessHost === 'pi'
+        ? await findWitnesses({ // `pi` comes from the PATH.
+          ...params, reviewDepth: cfg.reviewDepth,
+          // Pi and its providers read their own settings, including PI_CODING_AGENT_DIR and endpoint URLs.
+          env: { ...withoutProjectSettings(ctx, env, Object.keys(env)), PI_MODULATOR_WITNESS_TIMEOUT_MS: String(cfg.witnessTimeoutMs) },
+        })
+        : await findDshWitnesses({ ...params, host, timeoutMs: cfg.witnessTimeoutMs });
+    } catch (error) {
+      return { skipped: String(error?.message ?? error) };
+    }
+  }
+
+  /**
+   * Give the builder the counterexamples that other models found and Modulator confirmed. After its
+   * repair, run the same probes again: one that still fails holds the build once more, and only once.
+   * Then the next model looks at the result. Resolves to a message for the builder, or to null when the
+   * build can end. A search that fails or finds nothing never holds a build.
+   */
+  async function takeWitnesses(st, git, signal) {
+    const change = buildRevision(git);
+    const project = () => ({
+      root: checkoutRoot(st.cwd), baseSha: git?.review_base_sha ?? null, env, signal,
+      remainingMs: (maxElapsedMs ?? Infinity) - elapsedMs(st),
+    });
+    const tellSkipped = (check, reason) => warnUser(`The ${check} was skipped: ${reason.replace(/\s+/g, ' ').slice(0, 500)}.`);
+
+    if (st.openWitnesses) {
+      const open = st.openWitnesses;
+      // Without a change since the last message, the result is known and the builder made its decision.
+      if (change === undefined || change !== open.change) {
+        const replay = await replayWitnesses(open.found, project());
+        if (signal.aborted) return null;
+        if (replay.skipped) tellSkipped('witness replay', replay.skipped);
+        open.failing = replay.witnesses ?? [];
+        if (open.failing.length && !open.retried) {
+          open.retried = true;
+          open.change = change;
+          return formatReplayMessage({ witnesses: open.failing }, open.found.witnesses.length);
+        }
+      }
+      if (open.failing.length) {
+        warnUser(`The agent finished although these probes of ${open.found.model} still fail. Check whether the task requires what they expect: ${
+          open.failing.map(({ summary, runCmd }) => oneLine(summary || runCmd, 300)).join(' | ')}`);
+      }
+      dropWitnesses(st);
+    }
+
+    const models = getWitnessModels();
+    while (change !== null && st.nextWitnessModel < models.length) {
+      const reference = models[st.nextWitnessModel++];
+      // `self` keeps the builder's reasoning effort, except a level that witness checks lower: the model may not have the lower one.
+      const effort = st.selection?.reasoningEffort;
+      const model = resolveWitnessModel(reference, st.model, /^(?:minimal|low|medium|high)$/.test(effort) ? effort : null);
+      if (!model) {
+        tellSkipped(`witness check by ${reference}`, 'dsh did not report the provider and model of the build');
+        continue;
+      }
+      const { model: name } = splitThinking(model);
+      if (st.witnessed.has(name)) continue;
+      st.witnessed.add(name);
+      const found = await searchWitnesses(st, model, project());
+      if (signal.aborted) {
+        found.dispose?.();
+        return null;
+      }
+      if (found.skipped) tellSkipped(`witness check by ${model}`, found.skipped);
+      if (!found.witnesses?.length) continue;
+      st.openWitnesses = { found, failing: found.witnesses, change, retried: false };
+      st.phase = 'witness';
+      return formatWitnessMessage(found);
+    }
+    return null;
+  }
+
+  /** What a call does, each with its own ID: one item, or one for each file of a patch. */
+  function readCalls(nativeToolName, input, callId, cwd) {
+    return readDshCalls(nativeToolName, input, cwd)
+      .map((call, index) => ({ ...call, callId: index === 0 ? callId : boundedCallId(`${callId}:${index}`) }));
   }
 
   function evaluateToolCallOnce(exec) {
@@ -616,52 +992,53 @@ export function attachDshModulator(ctx, options = {}) {
       exec.arguments && typeof exec.arguments === 'object' && !Array.isArray(exec.arguments)
         ? exec.arguments
         : {};
-    const pathVal = extractPathFromInput(inputObj, st.cwd);
+    const calls = readCalls(exec.name, structuredClone(inputObj), callId, st.cwd);
     const { command: commandVal, readable, powerShell } = readDshCommand(exec.name, inputObj);
     const callIdx = st.turnCallIndex++;
     const turnCount = Math.max(1, callIdx + 1);
 
-    const observations = captureObservationsForEvent({
-      cwd: st.cwd,
-      eventType: 'tool_call',
-      role: st.role,
-      tool: toolName,
-      path: pathVal ?? null,
-      command: readable,
-      elapsedMs: elapsedMs(st),
-      maxElapsedMs,
-    });
-
-    const v2Event = recordEvent({
-      schema_version: SCHEMA_VERSIONS.EVENT,
-      session_id: st.id,
-      phase: st.phase,
-      role: st.role,
-      turn: st.turn,
-      seq: nextSeq(st),
-      type: 'tool_call',
-      model: st.model,
-      call_id: callId,
-      tool: toolName,
-      input: structuredClone(inputObj),
-      ...(pathVal ? { path: pathVal } : {}),
-      ...(commandVal ? { command: commandVal } : {}),
-      call_index: callIdx,
-      turn_call_count: turnCount,
-      observations,
-      timestamp: makeTimestamp(),
-    });
-
     const deliveryCtx = adapter.createDeliveryContext();
-    evaluateAndDeliver(v2Event, deliveryCtx);
+    for (const call of calls) {
+      const observations = captureObservationsForEvent({
+        cwd: st.cwd,
+        eventType: 'tool_call',
+        role: st.role,
+        tool: toolName,
+        path: call.path ?? null,
+        command: readable,
+        elapsedMs: elapsedMs(st),
+        maxElapsedMs,
+      });
+
+      const v2Event = recordEvent({
+        schema_version: SCHEMA_VERSIONS.EVENT,
+        session_id: st.id,
+        phase: st.phase,
+        role: st.role,
+        turn: st.turn,
+        seq: nextSeq(st),
+        type: 'tool_call',
+        model: st.model,
+        call_id: call.callId,
+        tool: toolName,
+        input: structuredClone(call.input),
+        ...(call.path ? { path: call.path } : {}),
+        ...(commandVal ? { command: commandVal } : {}),
+        call_index: callIdx,
+        turn_call_count: turnCount,
+        observations,
+        timestamp: makeTimestamp(),
+      });
+
+      evaluateAndDeliver(v2Event, deliveryCtx);
+    }
 
     const tracked = {
       tokenKey,
       sessionId: st.id,
       callId,
       tool: toolName,
-      input: structuredClone(inputObj),
-      path: pathVal,
+      calls,
       command: commandVal,
       readable,
       startDigests: st.stackSession.beforeCall(st.cwd, toolName, readable, powerShell),
@@ -720,6 +1097,13 @@ export function attachDshModulator(ctx, options = {}) {
       st.pendingFinishObservations = null;
       st.finalMessage = null;
       st.turnCallIndex = 0;
+      if (reviewsBuilds && !st.parentId) {
+        // What the user asked for. Reviews judge the change by it.
+        for (const message of stepCtx?.messages ?? []) {
+          const text = message?.source?.kind === 'user' ? extractTextFromContent(message.content).trim() : '';
+          if (text) st.requests.set(message.id ?? text, text);
+        }
+      }
       return next();
     });
     if (typeof dPreStep === 'function') disposers.push(dPreStep);
@@ -758,44 +1142,47 @@ export function attachDshModulator(ctx, options = {}) {
 
       const callId = tracked?.callId ?? boundedCallId(exec.callId ?? `call-${st.seq + 1}`);
       const toolName = tracked?.tool ?? normalizeDshToolName(exec.name);
+      const settleCalls = (reason) => (tracked?.calls ?? [{ callId }]).flatMap((call) => settleSessionTells(st.id, call.callId, reason));
 
       // Call did not reach execution (denied by pre-execute, policy, approval, or guard).
       if (!executed) {
-        settleSessionTells(st.id, callId, 'Tool call denied before execution');
+        settleCalls('Tool call denied before execution');
         if (tracked?.blocked) {
           const deniedSummary = captureOutputSummary(tracked.blockReason ?? 'Tool call denied');
-          const deniedEvent = recordEvent({
-            schema_version: SCHEMA_VERSIONS.EVENT,
-            session_id: st.id,
-            phase: st.phase,
-            role: st.role,
-            turn: st.turn,
-            seq: nextSeq(st),
-            type: 'tool_result',
-            model: st.model,
-            call_id: callId,
-            tool: toolName,
-            ...(tracked.path ? { path: tracked.path } : {}),
-            ...(tracked.command ? { command: tracked.command } : {}),
-            call_index: tracked.callIndex,
-            turn_call_count: tracked.turnCallCount,
-            is_error: true,
-            exit_code: null,
-            ...deniedSummary,
-            observations: { elapsed_ms: elapsedMs(st), facts: { tool_blocked: true } },
-            timestamp: makeTimestamp(),
-          });
-          const decision = engine.evaluate(deniedEvent);
-          if (decision.mode === 'active' && decision.actions.length > 0) {
-            engine.reportDelivery(
-              decision.actions.map(({ record_id, rule_id }) => ({
-                record_id,
-                rule_id,
-                status: 'failed',
-                injected_bytes: 0,
-                failure_reason: 'Blocked calls have no executable tool result',
-              })),
-            );
+          for (const call of tracked.calls) {
+            const deniedEvent = recordEvent({
+              schema_version: SCHEMA_VERSIONS.EVENT,
+              session_id: st.id,
+              phase: st.phase,
+              role: st.role,
+              turn: st.turn,
+              seq: nextSeq(st),
+              type: 'tool_result',
+              model: st.model,
+              call_id: call.callId,
+              tool: toolName,
+              ...(call.path ? { path: call.path } : {}),
+              ...(tracked.command ? { command: tracked.command } : {}),
+              call_index: tracked.callIndex,
+              turn_call_count: tracked.turnCallCount,
+              is_error: true,
+              exit_code: null,
+              ...deniedSummary,
+              observations: { elapsed_ms: elapsedMs(st), facts: { tool_blocked: true } },
+              timestamp: makeTimestamp(),
+            });
+            const decision = engine.evaluate(deniedEvent);
+            if (decision.mode === 'active' && decision.actions.length > 0) {
+              engine.reportDelivery(
+                decision.actions.map(({ record_id, rule_id }) => ({
+                  record_id,
+                  rule_id,
+                  status: 'failed',
+                  injected_bytes: 0,
+                  failure_reason: 'Blocked calls have no executable tool result',
+                })),
+              );
+            }
           }
         }
         return next();
@@ -804,12 +1191,11 @@ export function attachDshModulator(ctx, options = {}) {
       // Delegate downstream first so `dsh-spill-policy` (prepend) observes our final rewrite.
       const downstream = await next();
       if (downstream?.kind === 'block') {
-        settleSessionTells(st.id, callId, 'Tool output blocked by downstream policy');
+        settleCalls('Tool output blocked by downstream policy');
         return downstream;
       }
 
-      const inputObj = tracked?.input ?? (exec.arguments && typeof exec.arguments === 'object' ? exec.arguments : {});
-      const pathVal = tracked?.path ?? extractPathFromInput(inputObj, st.cwd);
+      const inputObj = exec.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
       const { command: commandVal, readable } = tracked ?? readDshCommand(exec.name, inputObj);
       const originalContent = Array.isArray(downstream?.content)
         ? downstream.content.map((b) => structuredClone(b))
@@ -828,54 +1214,6 @@ export function attachDshModulator(ctx, options = {}) {
         errorCode,
       });
 
-      const observations = captureObservationsForEvent({
-        cwd: st.cwd,
-        eventType: 'tool_result',
-        ...st.stackSession.contexts(tracked?.startDigests, exitCode, checked.exitCode),
-        role: st.role,
-        tool: toolName,
-        path: pathVal ?? null,
-        writtenContent: inputObj.content,
-        command: checked.command,
-        commandUnreadable: Boolean(commandVal) && !checked.command,
-        isError,
-        exitCode: checked.exitCode,
-        errorCode,
-        outputExcerpt: annotatedExcerpt,
-        outputText: rawText,
-        toolInput: inputObj,
-        elapsedMs: elapsedMs(st),
-        maxElapsedMs,
-        diffReads: st.diffReads,
-        diffOutput: rawText,
-        diffTruncated: outputSummary.output_bytes >= DSH_BASH_CAPTURE_BYTES,
-      });
-
-      const v2Event = recordEvent({
-        schema_version: SCHEMA_VERSIONS.EVENT,
-        session_id: st.id,
-        phase: st.phase,
-        role: st.role,
-        turn: st.turn,
-        seq: nextSeq(st),
-        type: 'tool_result',
-        model: st.model,
-        call_id: callId,
-        tool: toolName,
-        ...(pathVal ? { path: pathVal } : {}),
-        ...(commandVal ? { command: commandVal } : {}),
-        call_index: tracked?.callIndex ?? 0,
-        turn_call_count: tracked?.turnCallCount ?? 1,
-        is_error: isError,
-        exit_code: checked.exitCode,
-        output_excerpt: annotatedExcerpt,
-        output_bytes: outputSummary.output_bytes,
-        output_lines: outputSummary.output_lines,
-        truncated: outputSummary.truncated,
-        observations,
-        timestamp: makeTimestamp(),
-      });
-
       const deliveryCtx = adapter.createDeliveryContext({
         toolResult: {
           text: rawText,
@@ -883,15 +1221,71 @@ export function attachDshModulator(ctx, options = {}) {
           isError,
         },
       });
-      evaluateAndDeliver(v2Event, deliveryCtx);
-      shareCheck(st, v2Event);
+      const applied = exec.name === 'apply_patch' ? appliedPatchPaths(result?.value, st.cwd) : null;
+      for (const call of tracked?.calls ?? readCalls(exec.name, inputObj, callId, st.cwd)) {
+        const fileError = applied && call.path ? !applied.has(call.path) : isError;
+        const observations = captureObservationsForEvent({
+          cwd: st.cwd,
+          eventType: 'tool_result',
+          extraFacts: {
+            ...frameworkFacts(engine, st.cwd, st.role, toolName, call.path, st.model),
+            ...stackFileFacts(engine, st.cwd, st.role, toolName, call.path, call.input, st.model),
+          },
+          ...st.stackSession.contexts(tracked?.startDigests, exitCode, checked.exitCode),
+          role: st.role,
+          tool: toolName,
+          path: call.path ?? null,
+          writtenContent: call.input.content,
+          command: checked.command,
+          commandUnreadable: Boolean(commandVal) && !checked.command,
+          isError: fileError,
+          exitCode: checked.exitCode,
+          errorCode,
+          outputExcerpt: annotatedExcerpt,
+          outputText: rawText,
+          toolInput: call.input,
+          elapsedMs: elapsedMs(st),
+          maxElapsedMs,
+          diffReads: st.diffReads,
+          diffOutput: rawText,
+          diffTruncated: outputSummary.output_bytes >= DSH_BASH_CAPTURE_BYTES,
+        });
+
+        const v2Event = recordEvent({
+          schema_version: SCHEMA_VERSIONS.EVENT,
+          session_id: st.id,
+          phase: st.phase,
+          role: st.role,
+          turn: st.turn,
+          seq: nextSeq(st),
+          type: 'tool_result',
+          model: st.model,
+          call_id: call.callId,
+          tool: toolName,
+          ...(call.path ? { path: call.path } : {}),
+          ...(commandVal ? { command: commandVal } : {}),
+          call_index: tracked?.callIndex ?? 0,
+          turn_call_count: tracked?.turnCallCount ?? 1,
+          is_error: fileError,
+          exit_code: checked.exitCode,
+          output_excerpt: annotatedExcerpt,
+          output_bytes: outputSummary.output_bytes,
+          output_lines: outputSummary.output_lines,
+          truncated: outputSummary.truncated,
+          observations,
+          timestamp: makeTimestamp(),
+        });
+
+        evaluateAndDeliver(v2Event, deliveryCtx);
+        shareCheck(st, v2Event);
+      }
 
       // Strict silent-mode zero-mutation guarantee.
       if (effectiveMode === 'silent') {
         return downstream;
       }
 
-      const allowedCallNotes = settleSessionTells(st.id, callId);
+      const allowedCallNotes = settleCalls();
       const allNoteTexts = [...allowedCallNotes, ...deliveryCtx.additionalContexts].filter(
         (t) => typeof t === 'string' && t.length > 0,
       );
@@ -924,7 +1318,7 @@ export function attachDshModulator(ctx, options = {}) {
     if (typeof dPostExec === 'function') disposers.push(dPostExec);
 
     // 6. Synchronous finish gate via awaited serial `agent/turn-stopping` + `agent.steer()`.
-    const dTurnStopping = ctx.on('agent/turn-stopping', async ({ agent } = {}) => {
+    const dTurnStopping = ctx.on('agent/turn-stopping', async ({ agent, signal } = {}) => {
       const st = getSession(agent?.session?.id ?? agent?.id, { agent });
       ensureStarted(st);
       if (st.turn === 0) st.turn = 1;
@@ -941,6 +1335,8 @@ export function attachDshModulator(ctx, options = {}) {
         return;
       }
 
+      // Witnesses come from another model and from running code, so a review by the build's own model adds little.
+      const replacesReview = reviewsBuilds && !st.parentId && !cfg.reviewModel && getWitnessModels().length > 0;
       const observations = captureObservationsForEvent({
         cwd: st.cwd,
         eventType: 'finish',
@@ -950,7 +1346,9 @@ export function attachDshModulator(ctx, options = {}) {
         elapsedMs: elapsedMs(st),
         maxElapsedMs,
         diffReads: st.diffReads,
+        ...(replacesReview || (st.role === 'build' && st.parentId) ? { extraFacts: { reviews_disabled: true } } : {}),
       });
+      const commitProblem = addReviewScope(st, observations.git);
       st.pendingFinishObservations = observations;
 
       // Without a valid verdict the review checks do not run: prose is neither a pass nor a finding.
@@ -984,19 +1382,39 @@ export function attachDshModulator(ctx, options = {}) {
 
       st.pendingUnresolved = describeUnresolvedChecks(decision.remaining_gaps ?? [], observations.git?.diff_sha256);
 
-      if (deliveryCtx.finishRefusal?.refused) {
+      const continueWith = (message, summary) => {
         st.pendingFinish = null;
         st.pendingFinishObservations = null;
         if (typeof agent?.steer === 'function') {
-          agent.steer(
-            createDshUserMessage(deliveryCtx.finishRefusal.reason, {
-              kind: DSH_MESSAGE_SOURCE_KIND,
-              form: 'notice',
-              summary: 'Finish refused by Modulator',
-            }),
-          );
+          agent.steer(createDshUserMessage(message, { kind: DSH_MESSAGE_SOURCE_KIND, form: 'notice', summary }));
+        }
+      };
+      if (deliveryCtx.finishRefusal?.refused) {
+        continueWith(deliveryCtx.finishRefusal.reason, 'Finish refused by Modulator');
+        return;
+      }
+      if (!reviewsBuilds || st.parentId) return;
+
+      const { git } = observations;
+      const stop = signal ? AbortSignal.any([signal, stopReviews.signal]) : stopReviews.signal;
+      warnReviewSkipped(st, decision, commitProblem, deliveryCtx.review);
+      const checked = deliveryCtx.review ? await reviewBuild(st, deliveryCtx.review, observations, stop)
+        : st.openReview ? checkRepair(st, git) : null;
+      if (checked?.message) {
+        continueWith(checked.message, 'Review findings from Modulator');
+        return;
+      }
+      if (checked?.passed || (replacesReview && buildRevision(git) !== null)) {
+        const message = await takeSecondLook(st, git, stop);
+        if (message) {
+          continueWith(message, 'Second look from Modulator');
+          return;
         }
       }
+      // Finish checks that are still open mean that the build is known to be incomplete.
+      if (stop.aborted || decision.remaining_gaps?.length) return;
+      const message = await takeWitnesses(st, git, stop);
+      if (message) continueWith(message, 'Witness check from Modulator');
     });
     if (typeof dTurnStopping === 'function') disposers.push(dTurnStopping);
 
@@ -1021,6 +1439,7 @@ export function attachDshModulator(ctx, options = {}) {
           st.pendingFinish = null;
           st.pendingFinishObservations = null;
           st.ended = true;
+          dropWitnesses(st);
         }
         // A cancelled or failed subagent can also leave checks open.
         const handedOver = st?.parentId ? handOverChecks(st, session) : false;
@@ -1089,9 +1508,11 @@ export function attachDshModulator(ctx, options = {}) {
       return structuredClone(emittedEvents);
     },
     dispose() {
+      stopReviews.abort();
       emittedEvents.length = 0;
       callByToken.clear();
       executedTokens.clear();
+      for (const st of sessionStates.values()) dropWitnesses(st);
       sessionStates.clear();
       for (const fn of disposers.splice(0)) {
         try {

@@ -1,0 +1,91 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-docker-compose",
+  "layer": "stack",
+  "version": "1.2.0",
+  "owner": "pathguided",
+  "digest": "sha256:7ffc9140791f079c5e6667a6bff5daea962fb9902775462c0644c66e68bbd208",
+  "description": "Identify the right Compose service and review port exposure.",
+  "rules": [
+    {
+      "id": "docker-compose",
+      "pack": "stack",
+      "description": "Identify the right Compose project, service and container.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "read",
+          "edit",
+          "write"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "docker-compose"
+        }
+      },
+      "do": {
+        "tell": "Check the Compose files, project and service before running a command. Use exec for state in a running container. A one-off run creates a new container. Follow local and CI policy before starting, rebuilding or stopping services."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "docker-compose",
+        "guidance"
+      ]
+    },
+    {
+      "id": "compose-port-binding",
+      "pack": "stack",
+      "description": "Check a Compose port mapping that loses an explicit loopback address.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "compose-port-binding"
+        }
+      },
+      "do": {
+        "tell": "This Compose port mapping lost its explicit loopback binding. Check the intended audience and the effective host address before starting the service. For local-only access, keep a loopback host binding and use the service name and container port between services."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "docker-compose",
+        "guidance"
+      ]
+    },
+    {
+      "id": "compose-stopped-service",
+      "pack": "stack",
+      "description": "Check project identity and service state before choosing another container.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "stack_diagnostic",
+        "params": {
+          "diagnostic": "compose-stopped-service"
+        }
+      },
+      "do": {
+        "tell": "Compose could not exec in the selected service. Check the project, configuration files, profiles and service status. A new container may lack the original process state or files. Confirm what the task requires and whether starting anything is allowed."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "docker-compose",
+        "recovery"
+      ]
+    }
+  ]
+}

@@ -40,6 +40,7 @@ import {
   interpolateFacts,
   loadAllSchemas,
   loadSchema,
+  MODEL_GROUPS,
   matchesModelCondition,
   matchesModelPattern,
   normalizeModelId,
@@ -88,6 +89,8 @@ describe('JSON Schema files in schema/', () => {
 
     const packSchema = loadSchema('rulePack');
     assert.deepEqual(packSchema.properties.layer.enum, [...PACK_LAYERS]);
+    const modelCondition = packSchema.$defs.modelCondition.oneOf.find((branch) => branch.type === 'object');
+    assert.deepEqual(modelCondition.properties.exclude_group.enum, Object.keys(MODEL_GROUPS));
 
     const recordSchema = loadSchema('record');
     assert.deepEqual(recordSchema.$defs.delivery.properties.status.enum, [...DELIVERY_STATUSES]);
@@ -234,6 +237,29 @@ describe('Model ID normalization & include/exclude matching', () => {
     // Prefix-scoped wildcard does not collapse to match-all
     assert.equal(matchesModelPattern('anthropic/*', 'openrouter/anthropic/claude-opus-4-6'), true);
     assert.equal(matchesModelPattern('anthropic/*', 'openai/gpt-5.2'), false);
+  });
+
+  // node --test --test-name-pattern='model group' test/contracts.test.mjs
+  it('combines a model group with include and exclude lists', () => {
+    const condition = { include: ['claude-*', 'deepseek-*'], exclude: ['deepseek-chat'], exclude_group: 'frontier' };
+    assert.equal(matchesModelCondition(condition, 'anthropic/claude-haiku-4-5'), true);
+    assert.equal(matchesModelCondition(condition, 'anthropic/claude-opus-4-6'), false);
+    assert.equal(matchesModelCondition(condition, 'deepseek/deepseek-chat'), false);
+    assert.equal(matchesModelCondition(condition, 'openai/gpt-4o-mini'), false);
+  });
+
+  it('rejects a pack with an unknown model group and never runs its rule', () => {
+    const pack = loadFixture('pack.universal.valid.json');
+    delete pack.digest;
+    for (const exclude_group of ['fronteir', 'toString', ['frontier'], null]) {
+      pack.rules[0].when.model = { exclude_group };
+      assert.deepEqual(
+        validateRulePack(pack).issues.map(({ code, path }) => [code, path.split('.').at(-1)]),
+        [[CONTRACT_ERROR_CODES.INVALID_ENUM, 'exclude_group']],
+        String(exclude_group),
+      );
+      assert.equal(matchesModelCondition({ exclude_group }, 'deepseek/deepseek-chat'), false);
+    }
   });
 });
 

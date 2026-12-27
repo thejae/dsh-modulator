@@ -4,7 +4,7 @@
   "layer": "universal",
   "version": "2.0.0",
   "owner": "pathguided",
-  "digest": "sha256:07637bbcd25bc417fb5b60861e6b7557166e644a21d74477bd74626b5eac7094",
+  "digest": "sha256:e4a32ed4ac6030d2241a427165481608f43ba0ae97807318f30b8a99e20d3c6f",
   "description": "Clean, hint-free universal defaults for chat, build, and review sessions. Provides low-cost recovery and output hygiene in chat, workhorse habit reminders with frontier model exclusions, and verification and gated isolated self-review in build and review.",
   "rules": [
     {
@@ -305,23 +305,7 @@
           "bash"
         ],
         "model": {
-          "exclude": [
-            "claude-opus-*",
-            "claude-sonnet-*",
-            "claude-fable-*",
-            "claude-mythos-*",
-            "gpt-5*",
-            "gpt-6*",
-            "gpt-*-latest",
-            "o3*",
-            "o4*",
-            "gemini-2.5-pro*",
-            "gemini-3*-pro*",
-            "gemini-pro-latest",
-            "gemini-*argon*",
-            "gemini-*carbon*",
-            "gemini-*neon*"
-          ]
+          "exclude_group": "frontier"
         },
         "detector": "shell_rewrote_source"
       },
@@ -352,22 +336,11 @@
           "review"
         ],
         "model": {
+          "exclude_group": "frontier",
           "exclude": [
-            "claude-opus-*",
-            "claude-sonnet-*",
-            "claude-fable-*",
-            "claude-mythos-*",
-            "gpt-5*",
-            "gpt-6*",
-            "gpt-*-latest",
-            "o3*",
-            "o4*",
-            "gemini-2.5-pro*",
-            "gemini-3*-pro*",
-            "gemini-pro-latest",
-            "gemini-*argon*",
-            "gemini-*carbon*",
-            "gemini-*neon*"
+            "hy4*",
+            "hy-*",
+            "hunyuan*"
           ]
         },
         "detector": "single_call_streak",
@@ -376,14 +349,14 @@
         }
       },
       "do": {
-        "tell": "Batch independent reads, searches, and checks into a single turn instead of issuing them one at a time."
+        "tell": "You have been making one tool call per turn. Before your next call, write one line that names every file you still need to read and every search or check you still need to run. Then send all of them together in that same turn."
       },
       "expect": {
         "detector": "batched_turn",
         "within_turns": 3
       },
       "limit": {
-        "per_session": 2,
+        "per_session": 4,
         "cooldown_turns": 6
       },
       "tags": [
@@ -475,23 +448,7 @@
         "event": "tool_result",
         "role": "build",
         "model": {
-          "exclude": [
-            "claude-opus-*",
-            "claude-sonnet-*",
-            "claude-fable-*",
-            "claude-mythos-*",
-            "gpt-5*",
-            "gpt-6*",
-            "gpt-*-latest",
-            "o3*",
-            "o4*",
-            "gemini-2.5-pro*",
-            "gemini-3*-pro*",
-            "gemini-pro-latest",
-            "gemini-*argon*",
-            "gemini-*carbon*",
-            "gemini-*neon*"
-          ]
+          "exclude_group": "frontier"
         },
         "detector": "tests_passed_diff_unread",
         "params": {
@@ -525,23 +482,7 @@
         "event": "tool_result",
         "role": "review",
         "model": {
-          "exclude": [
-            "claude-opus-*",
-            "claude-sonnet-*",
-            "claude-fable-*",
-            "claude-mythos-*",
-            "gpt-5*",
-            "gpt-6*",
-            "gpt-*-latest",
-            "o3*",
-            "o4*",
-            "gemini-2.5-pro*",
-            "gemini-3*-pro*",
-            "gemini-pro-latest",
-            "gemini-*argon*",
-            "gemini-*carbon*",
-            "gemini-*neon*"
-          ]
+          "exclude_group": "frontier"
         },
         "detector": "calls_made",
         "params": {
@@ -571,23 +512,7 @@
         "event": "tool_result",
         "role": "review",
         "model": {
-          "exclude": [
-            "claude-opus-*",
-            "claude-sonnet-*",
-            "claude-fable-*",
-            "claude-mythos-*",
-            "gpt-5*",
-            "gpt-6*",
-            "gpt-*-latest",
-            "o3*",
-            "o4*",
-            "gemini-2.5-pro*",
-            "gemini-3*-pro*",
-            "gemini-pro-latest",
-            "gemini-*argon*",
-            "gemini-*carbon*",
-            "gemini-*neon*"
-          ]
+          "exclude_group": "frontier"
         },
         "detector": "nothing_executed",
         "params": {
@@ -619,23 +544,7 @@
         "role": "review",
         "verdict": "needs-fix",
         "model": {
-          "exclude": [
-            "claude-opus-*",
-            "claude-sonnet-*",
-            "claude-fable-*",
-            "claude-mythos-*",
-            "gpt-5*",
-            "gpt-6*",
-            "gpt-*-latest",
-            "o3*",
-            "o4*",
-            "gemini-2.5-pro*",
-            "gemini-3*-pro*",
-            "gemini-pro-latest",
-            "gemini-*argon*",
-            "gemini-*carbon*",
-            "gemini-*neon*"
-          ]
+          "exclude_group": "frontier"
         },
         "detector": "blocking_findings_over",
         "params": {
@@ -666,23 +575,7 @@
         "role": "review",
         "verdict": "needs-fix",
         "model": {
-          "exclude": [
-            "claude-opus-*",
-            "claude-sonnet-*",
-            "claude-fable-*",
-            "claude-mythos-*",
-            "gpt-5*",
-            "gpt-6*",
-            "gpt-*-latest",
-            "o3*",
-            "o4*",
-            "gemini-2.5-pro*",
-            "gemini-3*-pro*",
-            "gemini-pro-latest",
-            "gemini-*argon*",
-            "gemini-*carbon*",
-            "gemini-*neon*"
-          ]
+          "exclude_group": "frontier"
         },
         "detector": "only_test_findings"
       },
@@ -732,23 +625,7 @@
         "event": "finish",
         "role": "build",
         "model": {
-          "exclude": [
-            "claude-opus-*",
-            "claude-sonnet-*",
-            "claude-fable-*",
-            "claude-mythos-*",
-            "gpt-5*",
-            "gpt-6*",
-            "gpt-*-latest",
-            "o3*",
-            "o4*",
-            "gemini-2.5-pro*",
-            "gemini-3*-pro*",
-            "gemini-pro-latest",
-            "gemini-*argon*",
-            "gemini-*carbon*",
-            "gemini-*neon*"
-          ]
+          "exclude_group": "frontier"
         },
         "detector": "diff_not_reviewed"
       },

@@ -12,6 +12,7 @@ import {
   getEventsIncludingCurrent,
   getHistoryEvents,
   getTotalToolCalls,
+  gitPath,
   hasMissingObservation,
   isCancelledOrTimedOut,
   isExecutionEvent,
@@ -71,12 +72,12 @@ export const UNIVERSAL_REVIEW_DETECTORS = Object.freeze([
       for (const ev of eventsToCheck) {
         if (!ev || isCancelledOrTimedOut(ev)) continue;
         if (ev.type === 'tool_result' && ev.tool === 'read' && ev.is_error === false) {
-          if (outsideDiff(ev.path, changedSet)) return detectorResult(true);
+          if (outsideDiff(gitPath(ev), changedSet)) return detectorResult(true);
         }
         const excerpts = ev.observations?.file_excerpts;
         if (Array.isArray(excerpts)) {
           for (const ex of excerpts) {
-            if (outsideDiff(ex?.path, changedSet)) return detectorResult(true);
+            if (outsideDiff(ex?.path === ev.path ? gitPath(ev) : ex?.path, changedSet)) return detectorResult(true);
           }
         }
       }

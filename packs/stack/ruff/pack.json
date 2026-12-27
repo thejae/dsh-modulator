@@ -1,0 +1,63 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-ruff",
+  "layer": "stack",
+  "version": "1.1.0",
+  "owner": "pathguided",
+  "digest": "sha256:4aba836d7332cc5a1954b1117b7c0494bcc913b3004e9fb7cd3dc865ace259d4",
+  "description": "Distinguish non-writing Ruff checks from authorized repairs.",
+  "rules": [
+    {
+      "id": "ruff-write-mode",
+      "pack": "stack",
+      "description": "Check write permissions when the local Ruff config enables automatic fixes.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "read"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "ruff-write-mode"
+        }
+      },
+      "do": {
+        "tell": "This Ruff configuration enables automatic fixes. Check the effective flags and write permissions. For an inspection, disable fixes and use format --check for formatting diagnostics. For authorized repairs, scope fixes to the intended files and review the diff."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "ruff",
+        "guidance"
+      ]
+    },
+    {
+      "id": "ruff-package-export",
+      "pack": "stack",
+      "description": "Protect public package imports when Ruff reports an unused import in a package initializer.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "stack_diagnostic",
+        "params": {
+          "diagnostic": "ruff-package-export"
+        }
+      },
+      "do": {
+        "tell": "An unused import in __init__.py may expose a public name. Check callers and the package’s export contract before removing it. For a deliberate re-export, follow the existing __all__ or explicit alias convention. Verify affected imports. Recheck without automatic writes unless authorized."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "ruff",
+        "recovery"
+      ]
+    }
+  ]
+}

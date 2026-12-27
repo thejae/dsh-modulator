@@ -1,0 +1,40 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-opinion-class-typescript",
+  "layer": "stack",
+  "version": "1.0.0",
+  "owner": "pathguided",
+  "digest": "sha256:6af6600fe20fc5d665eeeede0e8c7c67212151388b10bf6360b3d93ea26d7fd9",
+  "description": "Favor encapsulated objects for stateful TypeScript code.",
+  "rules": [
+    {
+      "id": "prefer-class-typescript",
+      "pack": "stack",
+      "description": "Favor encapsulated objects for stateful TypeScript code.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "read",
+          "edit",
+          "write"
+        ],
+        "path": [
+          "**/*.ts",
+          "**/*.mts",
+          "**/*.cts"
+        ],
+        "detector": "file_access_succeeded"
+      },
+      "do": {
+        "tell": "Style preference for TypeScript: group related mutable state and operations in a class with a small public interface when it fits. Preserve local conventions and existing APIs."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "opinion"
+      ]
+    }
+  ]
+}

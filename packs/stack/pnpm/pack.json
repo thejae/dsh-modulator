@@ -1,0 +1,117 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-pnpm",
+  "layer": "stack",
+  "version": "1.2.0",
+  "owner": "pathguided",
+  "digest": "sha256:d02a3d3bdfc452e07e2f6ddc532d09cc31528f3052c126150464025790e62de2",
+  "description": "Check the owning pnpm workflow and package manager changes.",
+  "rules": [
+    {
+      "id": "pnpm-choice",
+      "pack": "stack",
+      "description": "Choose the owning package and its pnpm workflow.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "read",
+          "edit",
+          "write"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "pnpm-choice"
+        }
+      },
+      "do": {
+        "tell": "This package uses pnpm. Check its declared version and workspace boundaries. Scope dependency changes and checks to the intended package. Follow local and CI policy for installs and lockfile updates."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "pnpm",
+        "guidance"
+      ]
+    },
+    {
+      "id": "pnpm-manager-change",
+      "pack": "stack",
+      "description": "Review a manager switch that leaves the local pnpm lock in place.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "pnpm-manager-change"
+        }
+      },
+      "do": {
+        "tell": "This manifest now selects another package manager while a pnpm lock remains. Confirm a migration is intended before installing or replacing locks. Otherwise keep the established pnpm workflow and avoid generating a second lockfile."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "pnpm",
+        "guidance"
+      ]
+    },
+    {
+      "id": "pnpm-workspace-root",
+      "pack": "stack",
+      "description": "Choose the owning workspace package when a root add is refused.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "stack_diagnostic",
+        "params": {
+          "diagnostic": "pnpm-workspace-root"
+        }
+      },
+      "do": {
+        "tell": "pnpm stopped an add at the workspace root. Locate the package that imports the dependency and check whether it needs a runtime or development entry. Target that package. Use the workspace root only for a confirmed root dependency."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "pnpm",
+        "recovery"
+      ]
+    },
+    {
+      "id": "pnpm-frozen-install",
+      "pack": "stack",
+      "description": "Preserve the reproducibility check when pnpm reports stale lock data.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "stack_diagnostic",
+        "params": {
+          "diagnostic": "pnpm-frozen-install"
+        }
+      },
+      "do": {
+        "tell": "The frozen pnpm install found stale lock data. Compare the affected manifests and project settings with the lock using the pinned pnpm version. If an update is authorized, review the scoped lock diff and retry frozen. Otherwise hand off the mismatch."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "pnpm",
+        "recovery"
+      ]
+    }
+  ]
+}

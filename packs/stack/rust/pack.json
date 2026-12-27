@@ -2,9 +2,9 @@
   "schema_version": "pathguided-modulator-rule-pack/v2",
   "pack_id": "pathguided-stack-rust",
   "layer": "stack",
-  "version": "1.0.0",
+  "version": "1.2.2",
   "owner": "pathguided",
-  "digest": "sha256:0f145c93b717f416778765a0116df3cf9ccdc30bfc116b62871f6206ec2624be",
+  "digest": "sha256:88d2c04eb011299574f67e880804c2edb8acfc8e39cd6f553fe4530f0d8f325f",
   "description": "Conservative stack pack for Rust projects that use Cargo.",
   "rules": [
     {
@@ -27,7 +27,7 @@
         }
       },
       "do": {
-        "tell": "Rust code or a Cargo manifest changed. Before finishing, run `cargo test` for the whole workspace, or `cargo check --all-targets` if the tests cannot run here."
+        "tell": "For each changed Cargo workspace, reuse a passing full check on the latest inputs. A check of a sibling or an earlier revision leaves it unverified. Where coverage is missing, run the permitted workspace check, such as `cargo test --workspace` or `cargo check --workspace --all-targets`."
       },
       "expect": {
         "detector": "command_passed_for_head",
@@ -67,7 +67,7 @@
         "within_turns": 10
       },
       "if_ignored": {
-        "refuse": "The current Rust code has no passing check. In the folder with `Cargo.lock`, run `cargo test`, or `cargo check --all-targets` if the tests cannot run here. Check the whole workspace, without a pipe, and fix what your changes broke."
+        "refuse": "The current Rust code has no passing check. In the folder with `Cargo.lock`, run `cargo test --workspace`, or `cargo check --workspace --all-targets` if the tests cannot run here. Run it without a pipe or `; echo`, and fix what your changes broke."
       },
       "limit": {
         "per_session": 1
@@ -76,6 +76,58 @@
         "rust",
         "cargo",
         "verification"
+      ]
+    },
+    {
+      "id": "rust-error",
+      "pack": "stack",
+      "description": "Review newly introduced panic sites in fallible Rust functions.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "rust-error"
+        }
+      },
+      "do": {
+        "tell": "This edit adds a potential panic inside a Result-returning function. For recoverable input or I/O failures, preserve context and return the error to the caller. Keep a panic only for a justified invariant."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "rust",
+        "guidance"
+      ]
+    },
+    {
+      "id": "rust-lock-drift",
+      "pack": "stack",
+      "description": "Keep locked verification intact when Cargo needs to change an existing lockfile.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "stack_diagnostic",
+        "params": {
+          "diagnostic": "rust-lock-drift"
+        }
+      },
+      "do": {
+        "tell": "Cargo would change the lockfile. Compare the active workspace, manifest edits and toolchain with the locked build. Preserve unrelated pins. If a lock change is intended, follow the owner’s update policy and inspect the diff. Recheck with --locked. A broad cargo update can upgrade unrelated dependencies."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "rust",
+        "recovery"
       ]
     }
   ]

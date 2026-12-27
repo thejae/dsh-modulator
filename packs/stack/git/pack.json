@@ -1,0 +1,158 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-git",
+  "layer": "stack",
+  "version": "1.1.0",
+  "owner": "pathguided",
+  "digest": "sha256:98aac66a8bad1986444a38c173ea16e1ba28bd9f4b8d1ee9da7305973da5602c",
+  "description": "Optional guidance for preserving uncommitted work, resolving conflicts and diagnosing a rejected push.",
+  "rules": [
+    {
+      "id": "git-history",
+      "pack": "stack",
+      "description": "Separate existing work from the requested change.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "git_status_changes",
+        "params": {
+          "kind": "dirty"
+        }
+      },
+      "do": {
+        "tell": "Git reports uncommitted files. Check the changed hunks and untracked paths against the task. Note which changes predate your edits before staging or cleaning up. Preserve existing work. Confirm the intended scope before discarding files or rewriting history."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "git",
+        "guidance"
+      ]
+    },
+    {
+      "id": "git-mixed-index",
+      "pack": "stack",
+      "description": "Preserve the boundary between staged and unstaged changes.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "git_status_changes",
+        "params": {
+          "kind": "mixed"
+        }
+      },
+      "do": {
+        "tell": "Git shows both staged and unstaged or untracked work. Compare `git diff --cached` with `git diff` and check untracked paths separately. A broad add or reset can erase that selection. Preserve existing staged hunks and isolate only the intended changes."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "git",
+        "guidance"
+      ]
+    },
+    {
+      "id": "git-unmerged",
+      "pack": "stack",
+      "description": "Inspect both sides of unresolved index entries before continuing.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "git_status_changes",
+        "params": {
+          "kind": "unmerged"
+        }
+      },
+      "do": {
+        "tell": "Git reports unmerged paths. Identify the operation in progress and inspect the competing changes before choosing a resolution. In a rebase, ours is the rebased history so far and theirs is the replayed commit. Preserve both sides’ intent, confirm ambiguous choices, stage only resolved paths and recheck for unmerged entries before continuing."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "git",
+        "guidance"
+      ]
+    },
+    {
+      "id": "git-stage-review",
+      "pack": "stack",
+      "description": "Review a broad add against changes present at build start.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "git_stage_review"
+      },
+      "do": {
+        "tell": "This build began with uncommitted files. After this repository-wide add, inspect `git diff --cached` for unintended hunks, deletions and newly tracked files before committing. Preserve earlier staged work. If the intended selection is unclear, confirm it before changing the index again."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "git",
+        "guidance"
+      ]
+    },
+    {
+      "id": "git-clean-preview",
+      "pack": "stack",
+      "description": "Use a cleanup preview to check deletion scope before files are lost.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "git_clean_preview"
+      },
+      "do": {
+        "tell": "The clean preview lists files for deletion. Git may have no copy of untracked or ignored files. Check each target against the authorized cleanup and preserve anything uncertain. If the scope changes, preview the exact narrower selection before deleting."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "git",
+        "guidance"
+      ]
+    },
+    {
+      "id": "git-push-rejected",
+      "pack": "stack",
+      "description": "Diagnose remote divergence before retrying a rejected push.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "git_push_rejected"
+      },
+      "do": {
+        "tell": "Git rejected a ref update that could skip remote history. Verify the destination and which refs succeeded. If authorized, fetch and compare both histories before choosing the project’s integration method. Recheck the result before retrying. A rejection gives no authority to force-push."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "git",
+        "guidance"
+      ]
+    }
+  ]
+}

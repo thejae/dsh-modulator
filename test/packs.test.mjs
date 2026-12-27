@@ -185,12 +185,60 @@ describe('Pack discovery, `.modulator/` loading, and digest verification (loader
       }, 'mypy without a configuration does not say what to check');
     });
 
-    it('loads no Python pack for a project that sets up neither pytest nor mypy', () => {
+    it('keeps marker priority while shared manifests change between discoveries', () => {
+      const pkg = '{"packageManager":"pnpm@10","dependencies":{"react":"19"}}';
+      const python = '[tool.uv]\n[tool.pytest.ini_options]\n[tool.mypy]\n';
+      const dir = makeProject({
+        'package.json': pkg, 'pyproject.toml': python,
+        'app/package.json': pkg, 'app/pyproject.toml': python, 'app/pytest.ini': '[pytest]\n',
+      });
+      assert.deepEqual(detected(dir), {
+        pnpm: 'package.json', react: 'package.json', uv: 'pyproject.toml',
+        'python-mypy': 'pyproject.toml', 'python-pytest': 'app/pytest.ini',
+      });
+      writeFileSync(join(dir, 'package.json'), '{"dependencies":{"vue":"3"}}');
+      writeFileSync(join(dir, 'pyproject.toml'), '[project]\nname="tools"\n');
+      assert.deepEqual(detected(dir), {
+        pnpm: 'app/package.json', react: 'app/package.json', vue: 'package.json', uv: 'app/pyproject.toml',
+        'python-mypy': 'app/pyproject.toml', 'python-pytest': 'app/pytest.ini',
+      });
+    });
+
+    it('keeps checking later manifests when the shared read budget fills', () => {
+      const description = 'x'.repeat(900 * 1024);
+      const large = JSON.stringify({ description });
+      const dir = makeProject({
+        'a/package.json': large, 'b/package.json': large, 'c/package.json': large,
+        'd/package.json': large,
+        'z/package.json': JSON.stringify({ description, packageManager: 'pnpm@9', dependencies: { typescript: '5' } }),
+        'z/setup.cfg': '[tool:pytest]\n[mypy]\n',
+      });
+      assert.deepEqual(detected(dir), {
+        pnpm: 'z/package.json', 'typescript-node': 'z/package.json',
+        'python-pytest': 'z/setup.cfg', 'python-mypy': 'z/setup.cfg',
+      });
+    });
+
+    it('loads only Ruff when pytest and mypy settings are commented out and pytest-cov is declared', () => {
       const dir = makeProject({
         'app.py': '', 'tests/test_app.py': '', 'setup.cfg': '[metadata]\nname = app\n', 'tox.ini': '[tox]\n',
         'pyproject.toml': '# [tool.pytest.ini_options]\n# [tool.mypy]\n[project]\ndependencies = ["pytest-cov"]\n[tool.ruff]\n',
       });
-      assert.deepEqual(detected(dir), {});
+      assert.deepEqual(detected(dir), { ruff: 'pyproject.toml' });
+    });
+
+    it('distinguishes Python dependency lists from examples and unrelated tool settings', () => {
+      const examples = [
+        '[project]', 'name = "pytest"', 'dependencies = ["pytest-cov"] # "pytest"',
+        'description = """', '[tool.mypy]', '[tool.pytest.ini_options]', '"""',
+        '[tool.ruff.lint.isort]', 'known-third-party = ["pytest"]',
+        '[project.scripts]', 'pytest = "demo:main"',
+      ].join('\n');
+      assert.deepEqual(detected(makeProject({
+        'pyproject.toml': examples,
+        'api/pyproject.toml': '[project.optional-dependencies]\nqa = [\n  "PyTest>=8", # suite\n]',
+        'worker/pyproject.toml': '[tool.mypy] # service',
+      })), { ruff: 'pyproject.toml', 'python-pytest': 'api/pyproject.toml', 'python-mypy': 'worker/pyproject.toml' });
     });
 
     it('loads nothing for dependencies, sample projects, untracked folders, deep files or unreadable manifests', () => {
@@ -205,6 +253,37 @@ describe('Pack discovery, `.modulator/` loading, and digest verification (loader
       assert.deepEqual(detected(dir), {});
     });
 
+    it('ignores test packages and framework output before counting monorepo candidates', () => {
+      const files = {
+        '.next/package.json': '{"dependencies":{"next":"15"}}',
+        '.expo/app/package.json': '{"dependencies":{"expo":"53"}}',
+        'dist/tsconfig.json': '{}',
+        'dist/BUILD.bazel': 'valdi_module(name="preview")',
+        'docs/site/package.json': '{"dependencies":{"vue":"3"}}',
+      };
+      for (let i = 0; i < 200; i++) {
+        files['__tests__/case-' + i + '/package.json'] = '{"dependencies":{"react":"19"}}';
+      }
+      assert.deepEqual(detected(makeProject(files)), { vue: 'docs/site/package.json' });
+    });
+
+    it('keeps linked package markers from borrowing ignored or neighboring project evidence', () => {
+      const markers = {
+        'package.json': '{"dependencies":{"react":"19"}}',
+        'tsconfig.json': '{}',
+        'BUILD.bazel': 'valdi_module(name="invoice")',
+      };
+      for (const folder of ['examples', 'apps/billing']) {
+        const dir = makeProject(Object.fromEntries(Object.entries(markers).map(([name, text]) =>
+          [folder + '/' + name, text])));
+        for (const name of Object.keys(markers)) symlinkSync(join(dir, folder, name), join(dir, name));
+        assert.deepEqual(detected(dir), folder === 'examples' ? {} : {
+          react: 'apps/billing/package.json', 'typescript-node': 'apps/billing/tsconfig.json',
+          valdi: 'apps/billing/BUILD.bazel',
+        });
+      }
+    });
+
     it('does not report a path that contains terminal control characters', { skip: process.platform === 'win32' }, () => {
       assert.deepEqual(detected(makeProject({ 'a\u001b[2Jb/mix.exs': MIX })), {});
     });
@@ -214,6 +293,15 @@ describe('Pack discovery, `.modulator/` loading, and digest verification (loader
       const outside = makeTempDir();
       writeFileSync(join(outside, 'mix.exs'), MIX);
       symlinkSync(join(outside, 'mix.exs'), join(dir, 'mix.exs'));
+      assert.deepEqual(detected(dir), {});
+    });
+
+    it('does not load Django or Rails for a manifest that links to a sample project', () => {
+      const dir = makeProject({
+        'examples/manage.py': 'from django.core.management import execute_from_command_line\n', 'examples/Gemfile': 'gem "rails"\n',
+      });
+      symlinkSync(join(dir, 'examples/manage.py'), join(dir, 'manage.py'));
+      symlinkSync(join(dir, 'examples/Gemfile'), join(dir, 'Gemfile'));
       assert.deepEqual(detected(dir), {});
     });
 
@@ -698,6 +786,31 @@ describe('Layer resolution, collision rejection, safety ceilings, model matching
     const resolvedAll = resolvePacks([incExcPack], { registry, capabilities: fullCaps });
     assert.equal(filterRulesForModel(resolvedAll.activeRules, 'isoquant/deepseek-v3.2').matched.length, 1);
     assert.equal(filterRulesForModel(resolvedAll.activeRules, 'openrouter/deepseek/deepseek-r1-0528').matched.length, 0);
+  });
+
+  it('excludes Hy family models from bundled universal batch-calls while keeping it active for Ember, DeepSeek, and Mistral', () => {
+    const universal = JSON.parse(readFileSync(join(process.cwd(), 'packs/universal/pack.json'), 'utf8'));
+    const fullRegistry = createDefaultRegistry();
+
+    for (const hyModel of [
+      'openrouter-tencent/tencent/hy4.1-flash',
+      'opencode-go/hy4-flash',
+      'tencent/hunyuan-turbo',
+    ]) {
+      const res = resolvePacks([universal], { registry: fullRegistry, capabilities: fullCaps, model: hyModel });
+      assert.equal(res.ok, true);
+      assert.equal(res.activeRules.some((r) => r.rule.id === 'batch-calls'), false, `expected batch-calls excluded for ${hyModel}`);
+    }
+
+    for (const activeModel of [
+      'openrouter-meta/meta/muse-ember-1.1',
+      'openrouter-pareto/deepseek/deepseek-v4.1-flash-1214',
+      'openrouter-mistral-contributor/mistralai/mistral-5-nano',
+    ]) {
+      const res = resolvePacks([universal], { registry: fullRegistry, capabilities: fullCaps, model: activeModel });
+      assert.equal(res.ok, true);
+      assert.equal(res.activeRules.some((r) => r.rule.id === 'batch-calls'), true, `expected batch-calls active for ${activeModel}`);
+    }
   });
 
   // node --test --test-name-pattern="adapter budgets" test/packs.test.mjs

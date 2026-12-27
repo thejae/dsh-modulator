@@ -1182,7 +1182,7 @@ describe('Cheap 1-Turn Checkpoint-Fork Screener (src/eval/checkpoint-screener.mj
   });
 });
 
-describe('Paired Full-Run Analyzer (src/eval/paired-analyzer.mjs)', () => {
+describe('Paired Full-Run Analyzer (@pathguided/agent-eval)', () => {
   function makePairedRuns(taskSpecs, { spendA = 0.5, spendB = 0.5, repeats = 3 } = {}) {
     const runs = [];
     for (let i = 0; i < taskSpecs.length; i += 1) {
@@ -1415,8 +1415,8 @@ describe('Paired Full-Run Analyzer (src/eval/paired-analyzer.mjs)', () => {
     assert.equal(interimHarm.verdict, PAIRED_VERDICTS.HARM);
     assert.equal(interimHarm.verdict_order, 2);
 
-    // 2. Retire (no practical benefit): 20 tasks with identical pass rates (0 pp diff, CI [0, 0], width 0 <= 10 pp)
-    const flatSpecs = Array.from({ length: 20 }, (_, i) => ({
+    // 2. Retire (no practical benefit): identical pass rates on enough tasks to rule out a 5 pp gain
+    const flatSpecs = Array.from({ length: 80 }, (_, i) => ({
       a: i % 2 === 0 ? [1, 1, 1] : [0, 1, 0],
       b: i % 2 === 0 ? [1, 1, 1] : [0, 1, 0],
     }));
@@ -1427,6 +1427,12 @@ describe('Paired Full-Run Analyzer (src/eval/paired-analyzer.mjs)', () => {
     });
     assert.equal(retireRes.verdict, PAIRED_VERDICTS.RETIRE_NO_PRACTICAL_BENEFIT);
     assert.equal(retireRes.verdict_order, 6);
+    const tooFewTied = analyzePairedRuns({
+      runs: makePairedRuns(flatSpecs.slice(0, 20)),
+      candidateRuleId: 'edit-mismatch',
+      config: { resamples: 2000, seed: 7 },
+    });
+    assert.equal(tooFewTied.verdict, PAIRED_VERDICTS.NOT_ENOUGH_RUNS);
 
     // 3. Not enough runs: fewer than 10 tasks
     const smallRes = analyzePairedRuns({

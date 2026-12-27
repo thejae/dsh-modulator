@@ -5,12 +5,18 @@ import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from
 import { basename, join } from 'node:path';
 import { isPathOutsideCheckout } from '../adapters/pi/index.mjs';
 import { listFindings } from '../adapters/pi/isolated-review.mjs';
-import { resolveInsideCheckout } from '../adapters/pi/observations.mjs';
+import { captureGitObservation, isGitDiffCommand, resolveInsideCheckout } from '../adapters/pi/observations.mjs';
 import { reviewFinishFields } from '../adapters/pi/spawn-review.mjs';
 import { BASH_TOOL, killGroups, runBash } from './bash.mjs';
 import { hangupStopsRun } from '../hangup.mjs';
+import { buildProtocol } from './behavior-protocol.mjs';
+import { changedFiles, compact, compactAt, estimateTokens, isTooLong, noteRequest } from './compaction.mjs';
+import { REMINDER_MESSAGE_TYPE } from '../adapters/pi/pi-hooks.mjs';
 import { startModulator } from './modulator.mjs';
-import { SESSION_VERSION } from './saved-session.mjs';
+import { REVIEW_PROMPT, splitReport } from './review.mjs';
+import { reminderKey, SESSION_VERSION } from './saved-session.mjs';
+import { SECOND_LOOK_MARK, runSecondLook } from './second-look.mjs';
+import { WITNESS_REPAIR_MS, createWitnessCheck } from './witness.mjs';
 
 const MAX_REFUSED_FINISHES = 8;
 
@@ -19,20 +25,18 @@ const CHECK_HINT = 'A check counts only when its exit code is the command\'s: ru
 
 const ROLE_PROMPT = {
   build: `Implement the spec you are given. Leave your changes uncommitted in the working tree; they are compared with the starting commit. When the work is done and checked, reply with a short report: what changed, which checks you ran and their results, and anything incomplete.`,
-  review: `Review the uncommitted change in this disposable copy: \`git status --short\` and \`git diff HEAD\`. Judge whether it does what was asked and what it breaks. Read the surrounding code and run what you need to confirm a finding. Do not fix anything. Reply at the end with only this JSON:
-{"verdict": "pass" | "needs-fix", "summary": "...", "findings": [{"severity": "blocking" | "minor" | "advisory", "summary": "...", "file": "...", "line": 1, "evidence": "...", "harm": "...", "correction": "..."}]}
-Give the code or command output that shows the problem as "evidence", what goes wrong for a user or caller as "harm", and the smallest fix as "correction". Leave out what you do not know.
-Use "needs-fix" when there is at least one blocking finding.`,
+  review: REVIEW_PROMPT,
 };
 
-function systemPrompt({ role, cwd, transcriptPath, startText, fileTools }) {
+function systemPrompt({ role, cwd, transcriptPath, startText, fileTools, protocol }) {
   const names = fileTools.map(tool => tool.declaration.name);
   return [
     `You are working alone in ${cwd}. Nobody will answer questions or approve steps, so decide and continue.`,
     `${names.length ? `Your tools are bash, ${names.join(', ')}. Use ${names.join(', ')} for files in that directory and bash for anything else.` : 'Your only tool is bash.'} Each command starts in a fresh shell in that directory. Set timeout_s for slow commands, and redirect the output of anything you leave running in the background. Exit codes are reported for you. ${CHECK_HINT}`,
     `This conversation is stored in ${transcriptPath} and re-read after your commands run. You may edit it${names.length ? ' with bash' : ''} to shorten or remove old content you no longer need. Keep it a valid JSON array and keep every tool call paired with its result. The status line after each result shows the context size, cost and time used.`,
-    `A reply without a tool call ends the task.`,
+    protocol?.planning ? `After the plan is accepted, a reply without a tool call ends the task.` : `A reply without a tool call ends the task.`,
     ROLE_PROMPT[role],
+    protocol?.instructions,
     startText,
   ].filter(Boolean).join('\n\n');
 }
@@ -62,16 +66,6 @@ function git(cwd, ...args) {
   return execFileSync('git', args, { cwd, detached: !hangupStopsRun, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).trim();
 }
 
-// The builder has no completion tool here, so it rejects findings in its reply.
-function splitReport(report) {
-  const rejections = [];
-  const brief = report.replace(/^[ \t*-]*Rejected (\d+)( evidence)?[ \t*-]*:(.*)$/gim, (_, finding, factual, text) => {
-    rejections.push({ finding: Number(finding), [factual ? 'evidence' : 'requirement']: text.trim() });
-    return '';
-  });
-  return { brief: brief.trim().slice(0, 4000), rejections };
-}
-
 const textOf = message => message.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim();
 
 /**
@@ -79,17 +73,22 @@ const textOf = message => message.content.filter(block => block.type === 'text')
  *
  * `complete(context, { signal, sessionId })` returns a Pi AssistantMessage.
  * `retry(request, signal)` applies the model's retry policy to individual requests.
+ * `repairComplete` uses the build model at the repair level after a rejected review.
  * `reviewer` is the `{ complete, retry, model, contextWindow }` used for self-reviews.
  * `createFileTools(cwd)` adds Pi's file tools to bash. A review gets only `read`, as in Pi.
  * `spend` is shared with self-reviews, so one limit covers the whole run.
  * `saved` is a session from `readSession` to continue instead of starting `task`.
  * `maxTurns` stops the run after that many new turns. Self-review turns do not count.
+ * `secondLook` is the `{ complete, retry, model, thinking }` for one tool-less check by
+ * another model after the self-review passes. Its cost counts toward `spend`.
+ * `witness` is `{ models, replacesReview }` for an executable check by one or two other models
+ * after the finish gates pass. With `replacesReview` an active build has no self-review.
  */
 export async function runSession({
-  role, task, cwd, repoPath = cwd, complete, model, contextWindow = null, mode = 'active', stacks = [],
+  role, task, cwd, repoPath = cwd, complete, repairComplete = complete, model, contextWindow = null, mode = 'active', stacks = [],
   retry = request => request(), reviewer = { complete, retry, model, contextWindow }, createFileTools = null,
   stateDir, runDir, signal, spend, startedAt = Date.now(), minutes, reviewDepth = 0, onWarning = () => {},
-  saved = null, maxTurns = Infinity,
+  saved = null, maxTurns = Infinity, protocol: enableProtocol = false, secondLook = null, witness = null,
 }) {
   if (saved) ({ task } = saved);
   if (!isPathOutsideCheckout(runDir, cwd)) throw new Error(`Run directory must be outside the checkout: ${runDir}`);
@@ -97,7 +96,7 @@ export async function runSession({
   const sessionId = `${role}-${basename(runDir)}`;
   const transcriptPath = join(runDir, 'transcript.json');
   // Pi's `--mode json` events, so tools that read Pi transcripts read these too.
-  // Only `modulator`, `harness_start` and `harness_end` are not Pi events.
+  // Only `modulator`, `compaction`, `second_look`, `witness`, `harness_start` and `harness_end` are not Pi events.
   const log = event => appendFileSync(join(runDir, 'events.jsonl'), JSON.stringify(event) + '\n', { mode: 0o600 });
   const logMessage = message => log({ type: 'message_end', message });
   const now = () => new Date().toISOString();
@@ -107,6 +106,13 @@ export async function runSession({
   const groups = new Set();
   const fileTools = createFileTools?.(cwd).filter(tool => role === 'build' || tool.declaration.name === 'read') ?? [];
   let reviews = 0;
+  let secondLookRecord = null;
+  if (role !== 'build') witness = null;
+  const reviewReplaced = mode === 'active' && Boolean(witness?.replacesReview);
+  let settled = null; // The accepted finish that a second look or witness reopened.
+  const earlierSecondLook = saved?.messages.some(({ role: from, content }) => from === 'user' &&
+    // Shortening the conversation makes it one of several blocks.
+    [content].flat().some(block => (block.text ?? block).startsWith?.(SECOND_LOOK_MARK)));
 
   async function reviewRunner({ workspacePath, signal: reviewSignal, reviewDepth: depth, reviewBrief }) {
     const result = await runSession({
@@ -122,10 +128,20 @@ export async function runSession({
     };
   }
 
+  const reminderCalls = { ...saved?.reminderCalls };
   log({ type: 'session', version: 3, id: sessionId, timestamp: now(), cwd });
-  const { controller, startText, openGates, reviewRequired, parentLimits, events, unrestoredChecks, lastReview: restoredReview } = await startModulator({
+  const { controller, startText, openGates, reviewRequired, canReviewAgain, parentLimits, events, unrestoredChecks, lastReview: restoredReview } = await startModulator({
     role, mode, cwd, repoPath, stacks, stateDir, scratchDir: join(runDir, 'scratch'), model, sessionId, reviewDepth, reviewRunner, onWarning,
-    fileTools: fileTools.length > 0, saved,
+    fileTools: fileTools.length > 0, saved, selfReview: !reviewReplaced,
+    onUserSteer: process.env.PI_MODULATOR_REMINDER_CHANNEL === 'tool_result'
+      ? null
+      : (text, details) => {
+          const message = { role: 'user', content: [{ type: 'text', text }], timestamp: Date.now() };
+          const key = reminderKey(message, messages.at(-1));
+          if (key && details?.call_ids?.length) reminderCalls[key] = details.call_ids;
+          messages.push(message);
+          logMessage(message);
+        },
     onDelivery: (event, actions, outcomes) => log({ type: 'modulator', timestamp: now(), event: event.type, actions, outcomes }),
   });
   if (parentLimits.max_spend_usd != null) spend.limit = Math.min(spend.limit, parentLimits.max_spend_usd);
@@ -134,15 +150,32 @@ export async function runSession({
     const remaining = Math.max(0, parentLimits.max_elapsed_ms - (Date.now() - startedAt));
     signal = AbortSignal.any([signal, AbortSignal.timeout(remaining)]);
   }
-  const system = systemPrompt({ role, cwd, transcriptPath, startText, fileTools });
+  const protocol = enableProtocol && role === 'build' && mode === 'active' ? buildProtocol(task, cwd) : null;
+  const remainingMs = () => minutes * 60_000 - (Date.now() - startedAt);
+  const witnessCheck = witness && createWitnessCheck({
+    models: witness.models, task, cwd, scratchDir: join(runDir, 'witness'), spend, signal, remainingMs, onWarning,
+    log: entry => log({ type: 'witness', timestamp: now(), ...entry }),
+    whyNotNow() {
+      if (mode !== 'active') return `Modulator is in ${mode} mode.`;
+      if (maxTurns - (turn - earlierTurns) < 2) return 'The turn limit leaves too few turns to edit and report.';
+      if (reviewRequired && !canReviewAgain()) return 'The review limit leaves no review for another edit.';
+      if (spend.usd >= spend.limit) return `The spending limit of $${spend.limit.toFixed(2)} was reached.`;
+      if (remainingMs() < WITNESS_REPAIR_MS) return 'The time limit leaves too little time for a repair.';
+      return null;
+    },
+  });
+  const system = systemPrompt({ role, cwd, transcriptPath, startText, fileTools, protocol });
   let messages = saved?.messages ?? [{ role: 'user', content: task, timestamp: Date.now() }];
   const earlierTurns = saved?.turns ?? 0;
   let turn = earlierTurns;
+  let compactedTurns = saved?.compactedTurns ?? 0;
   const withFindings = review => review?.verdict === 'needs-fix' ? { ...review, findings: listFindings(review) } : review;
   // Only an active run gates on a review.
   let lastReview = mode === 'active' ? withFindings(restoredReview) : null;
   let refused = 0;
-  let context = 0;
+  // The size up to the last reply. Results after it are estimated.
+  let context = saved ? estimateTokens(messages) : 0;
+  let shortenAt = compactAt(contextWindow);
   let report = '';
   log({ type: 'harness_start', timestamp: now(), run: { role, model, mode, baseSha, system, ...(saved && { earlierTurns }) } });
   log({ type: 'agent_start' });
@@ -161,6 +194,8 @@ export async function runSession({
     const complete = unanswered ? messages.slice(0, -1) : messages;
     writeFileSync(join(runDir, 'session.json'), JSON.stringify({
       version: SESSION_VERSION, startCommit: baseSha, task, messages: complete, ...(events && { events }),
+      ...(Object.keys(reminderCalls).length && { reminderCalls }),
+      ...(events && compactedTurns && { compactedTurns }),
     }), { mode: 0o600 });
   }
 
@@ -176,7 +211,10 @@ export async function runSession({
     save();
     if (role === 'build') saveSession(outcome);
     const result = {
-      outcome, reason, report, turns: turn - earlierTurns, usage, ...(saved && { unrestored_checks: unrestoredChecks }), ...rest,
+      ...(protocol && { protocol: protocol.summary }),
+      outcome, reason, report, turns: turn - earlierTurns, usage, ...(saved && { unrestored_checks: unrestoredChecks }),
+      ...(secondLookRecord && { second_look: secondLookRecord }),
+      ...(witnessCheck && { witness: witnessCheck.record }), ...rest,
     };
     log({ type: 'agent_settled', aborted: signal.aborted });
     log({ type: 'harness_end', timestamp: now(), result });
@@ -215,6 +253,7 @@ export async function runSession({
   async function runCall(call, truncatedReply) {
     const reject = text => ({ content: [{ type: 'text', text }], isError: true });
     if (truncatedReply) return reject('Your reply was cut off, so this command was not run. Send it again in smaller parts.');
+    if (protocol?.planning && call.name !== 'read') return reject('Submit your JSON plan before using bash or editing files.');
     const fileTool = fileTools.find(tool => tool.declaration.name === call.name);
     if (fileTool) return runFileCall(fileTool, call);
     const input = { ...call.arguments };
@@ -225,16 +264,23 @@ export async function runSession({
     const block = await controller.onToolCall(event);
     if (block?.block) return reject(block.reason);
     const timeoutS = Number.isFinite(input.timeout_s) ? Math.min(86400, Math.max(1, input.timeout_s)) : 120;
+    const before = protocol?.before(input.command);
     const run = await runBash({ command: input.command, timeoutS, cwd, signal, groups });
     const isError = run.exitCode !== 0;
     const content = [{ type: 'text', text: run.text }];
     const changed = await controller.onToolResult({
       ...event, content, isError, exitCode: run.exitCode, timedOut: run.timedOut, cancelled: run.cancelled,
       details: { truncation: { truncated: run.truncated } },
+      // The protocol credits only a diff that the builder saw in full.
+      keepText: Boolean(protocol && !isError && !run.truncated && isGitDiffCommand(input.command)),
+    });
+    const delivered = changed?.content ?? content;
+    protocol?.after(input.command, before, events.at(-1), {
+      text: run.text, truncated: run.truncated || delivered[0]?.text !== run.text,
     });
     // Added last so rules see only what the command printed.
     return {
-      content: [...(changed?.content ?? content), ...(isError ? [] : [{ type: 'text', text: 'Exit code 0' }])],
+      content: [...delivered, ...(isError ? [] : [{ type: 'text', text: 'Exit code 0' }])],
       isError, details: { exitCode: run.exitCode },
     };
   }
@@ -259,6 +305,7 @@ export async function runSession({
         const problem = transcriptProblem(edited, calls.map(call => call.id));
         if (problem) throw new Error(problem);
         messages = edited;
+        context = estimateTokens(messages);
         note = ' | transcript edit applied';
       }
     } catch (error) {
@@ -271,6 +318,45 @@ export async function runSession({
     });
     messages.push(...results);
     logTurn();
+  }
+
+  /**
+   * Finish a build that passed its checks, unless the second look first names
+   * parts to check, or a witness shows a failure. Neither stops the build if it fails.
+   */
+  async function finish(fields, reviewSettled) {
+    if (!secondLook && !witnessCheck) return end('finished', fields);
+    const change = captureGitObservation(cwd).git?.diff_sha256;
+    const reopen = message => {
+      settled = { fields, reviewSettled, change };
+      say(message);
+      return null;
+    };
+    const cancelled = () => signal.aborted && signal.reason?.name !== 'TimeoutError';
+    if (secondLook && !secondLookRecord) {
+      let skipReason;
+      if (mode !== 'active') skipReason = `Modulator is in ${mode} mode.`;
+      else if (!reviewReplaced && (!lastReview || !reviewSettled)) skipReason = 'No self-review passed for the current changes.';
+      else if (earlierSecondLook) skipReason = 'The saved session already had a second look.';
+      else if (maxTurns - (turn - earlierTurns) < 2) skipReason = 'The turn limit leaves too few turns to edit and report.';
+      else if (!reviewReplaced && !canReviewAgain()) skipReason = 'The review limit leaves no review for another edit.';
+      else if (spend.usd >= spend.limit) skipReason = `The spending limit of $${spend.limit.toFixed(2)} was reached.`;
+      const { message, ...record } = skipReason
+        ? { model: secondLook.model, status: 'skipped', reason: skipReason, cost_usd: 0 }
+        : await runSecondLook({
+          secondLook, task, cwd, spend, signal, sessionId: `${sessionId}-second-look`,
+          remainingMs: remainingMs(),
+        });
+      secondLookRecord = record;
+      log({ type: 'second_look', timestamp: now(), ...record });
+      if (!message) onWarning(`Second look ${record.status}: ${record.reason ?? record.error}`);
+      if (cancelled()) return null;
+      if (message) return reopen(message);
+    }
+    const observed = await witnessCheck?.check(change);
+    if (cancelled()) return null;
+    if (observed) return reopen(observed);
+    return end('finished', fields);
   }
 
   /** Return a final result, or null after telling the model why it is not finished. */
@@ -292,12 +378,25 @@ export async function runSession({
       return end(review.verdict, { findings: review.review_result.findings });
     }
 
+    if (protocol && /^[ \t]*Unverified:[ \t]*\S/im.test(report)) {
+      return end('blocked', { reason: 'The builder reported incomplete verification.' });
+    }
+    if (protocol?.planning) {
+      const problem = protocol.submit(report);
+      report = '';
+      if (problem) return refuse(problem);
+      say('Plan accepted. Proceed with the build and run the checks for your final changes.');
+      return null;
+    }
+
     // A commit would leave Modulator and the reviewer with an empty diff.
     if (git(cwd, 'rev-parse', 'HEAD') !== baseSha) {
       return refuse(`HEAD moved from the starting commit. Run \`git reset --soft ${baseSha}\` so your changes are uncommitted, then finish.`);
     }
     if (!git(cwd, 'status', '--porcelain')) return end('blocked', { reason: 'The model finished without changing anything.' });
 
+    const evidence = protocol?.assess(report);
+    if (evidence?.problem) return refuse(evidence.problem);
     const { brief, rejections } = splitReport(report);
     const attempt = await controller.onFinishAttempt({
       finish_kind: 'stop', signal, review_brief: brief,
@@ -321,9 +420,18 @@ export async function runSession({
     if (gates.length) {
       return end('blocked', { reason: `Finish checks still open: ${gates.join(', ')}.${skipped}`, findings: lastReview?.findings });
     }
+    if (protocol && protocol.currentRevision() !== evidence.revision) {
+      return end('blocked', { reason: 'The diff changed or became unreadable during the finish check.' });
+    }
+    const proof = protocol ? { protocol: { ...protocol.summary, ...evidence } } : {};
+    if (settled?.change && captureGitObservation(cwd).git?.diff_sha256 === settled.change) {
+      return finish({ ...settled.fields, ...proof }, settled.reviewSettled);
+    }
+    // The saved session had a self-review. This run checks the repair with witnesses instead.
+    if (reviewReplaced && (settled || attempt.changedSinceReview)) lastReview = null;
     // Rejecting every open finding settles the review only for the code it covered.
     if (attempt.rejectedFindings?.length && !attempt.changedSinceReview) {
-      return end('finished', { reviewed: false, findings: lastReview.findings, rejected_findings: attempt.rejectedFindings });
+      return finish({ ...proof, reviewed: false, findings: lastReview.findings, rejected_findings: attempt.rejectedFindings }, false);
     }
     if (lastReview && lastReview.verdict !== 'pass') {
       return end('blocked', { reason: `The last self-review asked for fixes and no later review passed.${skipped}`, findings: lastReview.findings });
@@ -332,22 +440,73 @@ export async function runSession({
       return end('blocked', { reason: `The current changes did not receive the required self-review.${skipped}` });
     }
     const reviewed = lastReview?.verdict === 'pass' && Boolean(attempt.reviewResult || attempt.alreadyReviewed);
-    return end('finished', { reviewed, findings: lastReview?.findings ?? [] });
+    return finish({ ...proof, reviewed, findings: lastReview?.findings ?? [] }, reviewed);
   }
 
   // Pi returns only the last response. Charge and record each provider attempt
   // here so a paid transient failure counts before the next request.
-  async function request() {
+  async function send(conversation) {
     signal.throwIfAborted();
     if (spend.usd >= spend.limit) throw new Error('Spending limit reached before retry.');
-    const reply = await complete({ systemPrompt: system, messages, tools: [BASH_TOOL, ...fileTools.map(tool => tool.declaration)] }, { signal, sessionId });
-    logMessage(reply);
-    controller.onMessageEnd({ message: reply });
+    const request = lastReview?.verdict === 'needs-fix' ? repairComplete : complete;
+    const reply = await request({ systemPrompt: system, messages: conversation, tools: [BASH_TOOL, ...fileTools.map(tool => tool.declaration)] }, { signal, sessionId });
     for (const key of ['input', 'output', 'cacheRead', 'cacheWrite']) usage[key] += reply.usage?.[key] ?? 0;
     const cost = reply.usage?.cost?.total ?? 0;
     usage.cost.total += cost;
     spend.usd += cost;
     return reply;
+  }
+
+  async function request() {
+    const reply = await send(messages);
+    logMessage(reply);
+    controller.onMessageEnd({ message: reply });
+    return reply;
+  }
+
+  const contextNow = () => context + estimateTokens(messages.slice(messages.findLastIndex(message => message.role === 'assistant') + 1));
+
+  /** Replace older steps with a record of them. Returns whether the conversation is shorter now. */
+  async function shorten(reason) {
+    const before = messages;
+    const tokensBefore = contextNow();
+    const spent = spend.usd;
+    let note = '';
+    // Without a reply there is nothing to note. After a refusal there is no room to ask.
+    if (reason === 'threshold' && messages.some(message => message.role === 'assistant')) {
+      const question = { role: 'user', content: noteRequest(role), timestamp: Date.now() };
+      try {
+        const reply = await retry(() => send([...messages, question]), signal);
+        if (!['error', 'aborted'].includes(reply.stopReason)) note = textOf(reply);
+      } catch { /* The record is useful without the note. */ }
+      if (signal.aborted) return false;
+    }
+    // A refusal shows that the real limit is lower than this conversation.
+    const window = reason === 'refused' ? Math.min(contextWindow || Infinity, tokensBefore) : contextWindow;
+    const steerDetails = new WeakMap();
+    for (const [index, message] of messages.entries()) {
+      const key = reminderKey(message, messages[index - 1]);
+      if (key && reminderCalls[key]) steerDetails.set(message, { call_ids: reminderCalls[key] });
+    }
+    const result = compact(messages, { window, role, note, reminders: steerDetails, changed: changedFiles(cwd, baseSha ?? 'HEAD') });
+    if (result) {
+      ({ messages, tokens: context } = result);
+      // A refused request has already started a turn but added no reply.
+      const completed = reason === 'refused' ? turn - 1 : turn;
+      compactedTurns = completed - messages.filter(message => message.role === 'assistant').length;
+      const entries = list => () => list.map(message => steerDetails.has(message)
+        ? { type: 'custom_message', customType: REMINDER_MESSAGE_TYPE, details: steerDetails.get(message), message }
+        : { type: 'message', message });
+      // Rules may repeat the reminders that are gone.
+      controller.onSessionCompact({}, { sessionManager: { getEntries: entries(before), buildContextEntries: entries(messages) } });
+      save();
+    }
+    shortenAt = compactAt(contextWindow, contextNow());
+    log({
+      type: 'compaction', timestamp: now(), reason, shortened: Boolean(result), tokens_before: tokensBefore, tokens_after: contextNow(),
+      steps: result?.steps, left_out: result?.leftOut, note, cost_usd: spend.usd - spent,
+    });
+    return Boolean(result);
   }
 
   try {
@@ -360,6 +519,10 @@ export async function runSession({
       }
       if (spend.usd >= spend.limit) return await end('out-of-budget', { reason: `Spending limit of $${spend.limit.toFixed(2)} reached.` });
       if (turn - earlierTurns >= maxTurns) return await end('turn-limit', { reason: `Turn limit reached. New turns: ${maxTurns}.` });
+      if (contextNow() >= shortenAt) {
+        await shorten('threshold');
+        continue; // The note may have reached a limit.
+      }
 
       turn += 1;
       log({ type: 'turn_start' });
@@ -367,6 +530,9 @@ export async function runSession({
       let reply;
       try {
         reply = await retry(request, signal);
+        if (reply.stopReason === 'error' && isTooLong(reply.errorMessage ?? '') && await shorten('refused')) {
+          reply = await retry(request, signal);
+        }
       } catch (error) {
         if (signal.aborted || spend.usd >= spend.limit) continue;
         return await end('error', { reason: error?.message ?? String(error) });
@@ -379,8 +545,12 @@ export async function runSession({
 
       messages.push(reply);
       const calls = reply.content.filter(block => block.type === 'toolCall');
-      if (calls.length) await runCalls(reply, calls);
-      else {
+      if (calls.length) {
+        await runCalls(reply, calls);
+        // An interrupted batch has no results. Leave its unanswered reply last
+        // so saveSession can remove it before the next run.
+        if (signal.aborted) continue;
+      } else {
         log({ type: 'turn_end', message: reply, toolResults: [] });
         const result = await tryFinish(reply);
         if (result) return result;
@@ -389,5 +559,6 @@ export async function runSession({
     }
   } finally {
     killGroups(groups);
+    witnessCheck?.dispose();
   }
 }

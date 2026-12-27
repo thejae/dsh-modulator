@@ -1,0 +1,63 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-jetpack-compose",
+  "layer": "stack",
+  "version": "1.1.0",
+  "owner": "pathguided",
+  "digest": "sha256:e280965499d8979d4405d603bf4cc4da54e3e5296d5e4a77df310e039790577d",
+  "description": "Check resolved Compose APIs and local state lifetime.",
+  "rules": [
+    {
+      "id": "compose-api",
+      "pack": "stack",
+      "description": "Check Compose components against the module’s resolved libraries.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "read"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "compose-api"
+        }
+      },
+      "do": {
+        "tell": "Check the Compose API in this module’s resolved dependencies. Match the component and parameters to its imported library, especially Material versus Material 3. Check opt-in requirements before using experimental APIs."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "jetpack-compose",
+        "guidance"
+      ]
+    },
+    {
+      "id": "compose-state",
+      "pack": "stack",
+      "description": "Check newly created state for resets on recomposition.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "compose-state"
+        }
+      },
+      "do": {
+        "tell": "This Compose edit creates mutableStateOf directly in a composable. If the value must survive recomposition, hoist it to its owner or use remember with the intended reset keys. Verify an unrelated recomposition preserves the value."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "jetpack-compose",
+        "guidance"
+      ]
+    }
+  ]
+}

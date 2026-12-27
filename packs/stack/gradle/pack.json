@@ -1,0 +1,64 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-gradle",
+  "layer": "stack",
+  "version": "1.0.0",
+  "owner": "pathguided",
+  "digest": "sha256:192248791a51647e2d02c33fe27f3fcda1c49c0b2a08e8d267a5ac3024d04a66",
+  "description": "Check the owning Gradle launcher and pinned distribution.",
+  "rules": [
+    {
+      "id": "gradle-wrapper",
+      "pack": "stack",
+      "description": "Choose the launcher associated with the owning Gradle build.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "read",
+          "edit"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "gradle-wrapper"
+        }
+      },
+      "do": {
+        "tell": "This Gradle build has a versioned wrapper. Check the project’s approved launcher and trust requirements before running it. For authorized local work, prefer the owning wrapper and the intended module task. Follow any required managed runner instead."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "gradle",
+        "guidance"
+      ]
+    },
+    {
+      "id": "gradle-wrapper-checksum",
+      "pack": "stack",
+      "description": "Review a removed or unchanged checksum after a Gradle distribution change.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "gradle-wrapper-checksum"
+        }
+      },
+      "do": {
+        "tell": "The Gradle archive changed while its previous checksum was removed or reused. Verify the new archive against an approved independent checksum source before running the wrapper. Keep verification enabled and follow the project’s upgrade process."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "gradle",
+        "guidance"
+      ]
+    }
+  ]
+}

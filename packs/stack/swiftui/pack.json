@@ -1,0 +1,63 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-swiftui",
+  "layer": "stack",
+  "version": "1.1.0",
+  "owner": "pathguided",
+  "digest": "sha256:1b207eb52d445a3675d48b88d423b825aa5af0724e5e575eb414dc20a26285b7",
+  "description": "Review SwiftUI APIs and view state for the current target.",
+  "rules": [
+    {
+      "id": "swift-ui",
+      "pack": "stack",
+      "description": "Review SwiftUI APIs and view state for the current target.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "read"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "swift-ui"
+        }
+      },
+      "do": {
+        "tell": "Check the SwiftUI API against this target’s platforms and minimum OS versions. Verify where the view owns its state and how updates follow the view lifecycle."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "swiftui",
+        "guidance"
+      ]
+    },
+    {
+      "id": "swift-observed-object",
+      "pack": "stack",
+      "description": "Check ownership when a SwiftUI view initializes an observed object.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "swift-observed-object"
+        }
+      },
+      "do": {
+        "tell": "This SwiftUI view creates an @ObservedObject inline. A new view value can recreate the model. Inject an existing object from its owner, or consider @StateObject for a view-owned ObservableObject if the deployment target supports it. Verify updates preserve the intended identity."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "swiftui",
+        "guidance"
+      ]
+    }
+  ]
+}

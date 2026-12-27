@@ -8,6 +8,8 @@ import {
   isVerificationCommand,
   sha256Prefixed,
 } from './pi/observations.mjs';
+import { projectTool } from './project-coverage.mjs';
+import { restoreFlutterState } from './flutter-check.mjs';
 import { commandMatch, globMatcher } from '../contracts/patterns.mjs';
 import { ELIXIR_INPUT_GLOBS, fileCheckPrefix, matchesAnyGlob, RE_ELIXIR_NON_CHECK_CMD, RE_MIX_NO_RESULT, TS_INPUT_GLOBS } from '../detectors/helpers.mjs';
 import { powerShellMixInfo } from '../shell-command.mjs';
@@ -50,7 +52,8 @@ export function fileCheckRules(activeRules) {
 /** What a session tracks for each different `files_edited` rule. Rules with the same parameters share it. */
 function createFileChecks(rules, verified) {
   const checks = new Map();
-  for (const { id, when, expect } of rules) {
+  for (const rule of rules) {
+    const { id, when, expect } = rule;
     const run = expect?.detector === 'command_passed_for_head' ? expect.params : null;
     const [globs, excluded] = [when.params.globs, when.params.exclude_globs ?? []].map(list => list.map(globMatcher));
     const { command_patterns: patterns = [], exclude_command_patterns: rejected = [], directory, project_files: projectFiles } = run ?? {};
@@ -65,6 +68,8 @@ function createFileChecks(rules, verified) {
     };
     checks.set(prefix, {
       ruleId: id,
+      tool: projectTool(rule),
+      projects: shared.projects ??= {},
       prefix,
       patterns,
       projectFiles,
@@ -161,6 +166,7 @@ export function createStackSession({ observeTypeScript, observeElixir, fileRules
     },
   } : null;
   const elixir = observeElixir ? {
+    projects: verified.elixirProjects ??= {},
     baselineDigest: null,
     lastDigest: null,
     get lastVerifiedDigest() { return verified.elixir ?? null; },
@@ -178,19 +184,45 @@ export function createStackSession({ observeTypeScript, observeElixir, fileRules
       const factsOf = event => event?.observations?.facts ?? {};
       const start = factsOf(events.find(event => event.type === 'start'));
       const later = events.filter(event => event.type !== 'start').map(factsOf);
+      // A check can be open without any failed tests. Only replay explicit
+      // failure transitions, including those on inputs later edited away.
+      for (const check of fileChecks) {
+        if (check.tool === 'flutter') continue;
+        const { prefix } = check;
+        const outstanding = new Set();
+        for (const facts of later) {
+          const failed = facts[`${prefix}_failed_tests`];
+          const cleared = facts[`${prefix}_cleared_tests`];
+          if (Array.isArray(failed)) for (const key of failed) outstanding.add(key);
+          if (Array.isArray(cleared)) for (const key of cleared) outstanding.delete(key);
+        }
+        check.restoredFailures = outstanding.size ? outstanding : null;
+      }
       const unrecorded = {};
       for (const [state, stack, isInput] of [
         [ts, 'ts', path => matchesAnyGlob(path, TS_INPUT_GLOBS)],
         [elixir, 'elixir', path => matchesAnyGlob(path, ELIXIR_INPUT_GLOBS)],
         ...fileChecks.map(check => [check, check.prefix, check.isInput]),
       ]) {
-        const current = state?.lastDigest; // From the start of this run.
+        let current = state?.lastDigest; // From the start of this run.
         if (!current) continue;
         const [input, baseline, verified] = ['input', 'baseline_input', 'last_verified_input'].map(name => `${stack}_${name}_digest`);
         const recorded = later.filter(facts => facts[input]);
         if (start[input] || recorded.length) {
           state.baselineDigest = later.find(facts => facts[baseline])?.[baseline] ?? start[input] ?? UNKNOWN_INPUTS;
           const last = recorded.at(-1) ?? start;
+          // Do not infer a clean sibling from a pre-coverage trace or an
+          // unrecorded edit. Partial passes never cross a session boundary.
+          if (state.tool === 'flutter' && restoreFlutterState(state, start, later)) {
+            current = state.lastDigest;
+          } else if (state.projects?.baseline && state.baselineDigest !== current) {
+            const affected = last[`${stack}_changed_projects`];
+            const roots = state.projects.baseline;
+            if (last[input] === current && Array.isArray(affected) && affected.some(dir => roots.has(dir))) {
+              for (const dir of affected) roots.delete(dir);
+            } else roots.clear();
+            state.projects.digest = null;
+          }
           const failed = last[`${stack}_${stack === 'ts' ? 'typecheck' : 'check'}_verified`] === false && last[verified] === last[input];
           state.lastVerifiedDigest = failed ? null : last[verified] ?? null;
           // A later untracked interval closed the old check. Re-evaluate the
@@ -201,6 +233,10 @@ export function createStackSession({ observeTypeScript, observeElixir, fileRules
         } else {
           if (!changedFiles.some(isInput)) continue;
           state.baselineDigest = UNKNOWN_INPUTS;
+          if (state.projects?.baseline) {
+            state.projects.baseline.clear();
+            state.projects.digest = null;
+          }
         }
         unrecorded[input] = current;
         unrecorded[baseline] = state.baselineDigest;

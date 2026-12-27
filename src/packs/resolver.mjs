@@ -281,6 +281,15 @@ export function enforceToolPermissions(adapterAllowedTools, packOrConfig) {
   };
 }
 
+function modelConditionReason(condition, model, normalizedModel) {
+  const group = condition?.exclude_group;
+  // The pack does not list a group's models, so say when the group is the cause.
+  const cause = group && !matchesModelCondition({ exclude_group: group }, model)
+    ? `is in the excluded model group "${group}"`
+    : 'does not match rule model condition';
+  return `model "${model}" (normalized "${normalizedModel}") ${cause}`;
+}
+
 /**
  * Filter a list of resolved rules for a specific raw model ID using provider/router prefix
  * normalization and include/exclude matching (`exclude` always takes precedence over `include`).
@@ -301,7 +310,7 @@ export function filterRulesForModel(resolvedRules, model) {
     } else {
       excluded.push({
         resolved,
-        reason: `model "${model}" (normalized "${normalizedModel}") does not match rule model condition`,
+        reason: modelConditionReason(cond, model, normalizedModel),
       });
     }
   }
@@ -371,6 +380,7 @@ export function enginePackOptions(discovery, resolution) {
  *   strictUnapprovedError?: boolean,
  *   disabledRules?: Iterable<string>,
  *   disabledRulesSource?: string | ((ruleId: string) => string),
+ *   disabledAutomaticRules?: Record<string, string>, // Host exclusions for automatically loaded rules only
  *   builtInRules?: Record<string, string>, // Rule IDs the host makes unnecessary, with the reason
  *   protectedRuleIds?: Iterable<string>,
  *   model?: string | null,
@@ -870,7 +880,7 @@ export function resolvePacks(packInputs, options = {}) {
     if (existing) {
       existing.disabled = true;
       existing.disabledBy = disabledSource;
-      existing.disabledReason = `explicitly disabled via ${disabledSource}`;
+      existing.disabledReason = (disabledSource === 'adapter' && options.builtInRules?.[targetId]) || `explicitly disabled via ${disabledSource}`;
     } else {
       explain.push({
         rule_id: targetId,
@@ -910,6 +920,13 @@ export function resolvePacks(packInputs, options = {}) {
         disabled_by: entry.disabledBy,
         reason: entry.disabledReason ?? `disabled by ${entry.disabledBy}`,
       });
+      continue;
+    }
+
+    // Apply host exclusions to the winning rule so explicit replacements still get capability checks.
+    if (entry.automatic && Object.hasOwn(options.disabledAutomaticRules ?? {}, ruleId)) {
+      builtInRules.push(ruleId);
+      explain.push({ ...baseEntry, status: 'disabled', disabled_by: 'adapter', reason: options.disabledAutomaticRules[ruleId] });
       continue;
     }
 
@@ -955,7 +972,7 @@ export function resolvePacks(packInputs, options = {}) {
         ...baseEntry,
         status: 'disabled',
         disabled_by: 'model_condition',
-        reason: `model "${rawModel}" (normalized "${normalizedModel}") does not match rule model condition`,
+        reason: modelConditionReason(entry.resolved.rule.when.model, rawModel, normalizedModel),
       });
       continue;
     }

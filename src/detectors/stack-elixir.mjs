@@ -30,9 +30,9 @@ function getCurrentElixirDigest(event, state) {
 
 function mixCheckKey(run) {
   const command = run.command.trim();
-  if (RE_ELIXIR_NON_CHECK_CMD.test(command) || /[;&|\r\n`$<>]/.test(command)) return null;
+  if (RE_ELIXIR_NON_CHECK_CMD.test(command)) return null;
   const target = run.target?.trim();
-  if (target && /^(?:elixir|mix):(?:compile|test)(?::.+)?$/i.test(target)) return target;
+  if (target && !/[;&|\r\n`$<>]/.test(command) && /^(?:elixir|mix):(?:compile|test)(?::.+)?$/i.test(target)) return target;
   return mixCheckCommand(command);
 }
 
@@ -50,7 +50,7 @@ export const STACK_ELIXIR_DETECTORS = Object.freeze([
       const verifiedDigest = facts.elixir_last_verified_input_digest;
 
       if (event?.type === 'tool_result') {
-        if (!isCancelledOrTimedOut(event) && EDIT_TOOLS.has(event.tool) && event.is_error === false) {
+        if (!currentDigest && !isCancelledOrTimedOut(event) && EDIT_TOOLS.has(event.tool) && event.is_error === false) {
           if (matchesAnyGlob(event.path ?? '', ELIXIR_INPUT_GLOBS)) {
             return detectorResult(true);
           }

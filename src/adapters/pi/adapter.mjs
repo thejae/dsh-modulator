@@ -330,10 +330,8 @@ export function createPiAdapter(options = {}) {
       sessions.set(key, {
         cwd: defaultCwd,
         startSections: {},
-        startTokens: 0,
         startFrozen: false,
-        startBytes: 0,
-        startMessages: 0,
+        startSent: [], // The start rules in the context, which share one budget.
         promptPrefixSha256: sha256Prefixed('{}'),
         pendingTells: new Map(),
         spentMs: 0,
@@ -628,27 +626,29 @@ export function createPiAdapter(options = {}) {
             });
             continue;
           }
-          const separator = (ctx.startAsMessage ? ctx.turnTailMessages.length : sessionState.startMessages) ? '\n\n' : '';
+          const separator = (ctx.startAsMessage ? ctx.turnTailMessages.length : sessionState.startSent.length) ? '\n\n' : '';
           const addedBytes = bytes + separator.length;
           const tokens = Math.ceil(addedBytes / 4);
           const maxBytes = budgets.start.max_bytes;
           const maxMessages = budgets.start.max_messages ?? Infinity;
+          const usedBytes = sessionState.startSent.reduce((sum, sent) => sum + sent.bytes, 0);
+          const usedTokens = sessionState.startSent.reduce((sum, sent) => sum + sent.tokens, 0);
+          const nextMessage = sessionState.startSent.length + 1;
           if (
-            sessionState.startBytes + addedBytes > maxBytes ||
-            sessionState.startTokens + tokens > (budgets.start.max_tokens ?? Infinity) ||
-            sessionState.startMessages + 1 > maxMessages
+            usedBytes + addedBytes > maxBytes ||
+            usedTokens + tokens > (budgets.start.max_tokens ?? Infinity) ||
+            nextMessage > maxMessages
           ) {
             outcomes.push({
               ...id,
               status: 'failed',
               injected_bytes: 0,
-              failure_reason: `Start prompt budget exceeded (used ${sessionState.startBytes}+${addedBytes}/${maxBytes} bytes, ${sessionState.startMessages + 1}/${maxMessages} messages)`,
+              failure_reason: `Start prompt budget exceeded (used ${usedBytes}+${addedBytes}/${maxBytes} bytes, ${nextMessage}/${maxMessages} messages)`,
             });
             continue;
           }
-          sessionState.startBytes += addedBytes;
-          sessionState.startTokens += tokens;
-          sessionState.startMessages += 1;
+          // A compaction can remove a message, but not the system prompt.
+          sessionState.startSent.push({ seq: ctx.startAsMessage ? event.seq : null, bytes: addedBytes, tokens });
           if (ctx.startAsMessage) {
             ctx.turnTailMessages.push(message);
             outcomes.push({ ...id, status: 'delivered', injected_bytes: addedBytes, prompt_position: 'turn_tail' });
@@ -860,6 +860,15 @@ export function createPiAdapter(options = {}) {
             });
             continue;
           }
+          if (ctx.toolResult?.keepText) {
+            outcomes.push({
+              ...id,
+              status: 'failed',
+              injected_bytes: 0,
+              failure_reason: 'The harness needs this text unchanged',
+            });
+            continue;
+          }
           if (outputChanged) {
             outcomes.push({
               ...id,
@@ -1005,6 +1014,7 @@ export function createPiAdapter(options = {}) {
             preferWorktree,
             clock,
             reviewRunner,
+            createWorkspace: options.createReviewWorkspace,
           });
         } finally {
           sessionState.activeReviewControllers.delete(reviewController);
@@ -1106,6 +1116,12 @@ export function createPiAdapter(options = {}) {
     },
 
     settleTells,
+
+    /** Free the start budget of messages from the events `seqs`, which a compaction removed. */
+    forgetStartRules(sessionId, seqs) {
+      const state = ensureSessionState(sessionId);
+      state.startSent = state.startSent.filter(({ seq }) => !seqs.includes(seq));
+    },
 
     failPendingTells(sessionId, reason) {
       const state = ensureSessionState(sessionId);

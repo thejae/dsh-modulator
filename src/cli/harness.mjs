@@ -8,9 +8,13 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSyn
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { checkGitEnvironment } from '../adapters/env.mjs';
 import { isPathOutsideCheckout } from '../adapters/pi/index.mjs';
+import { splitThinking } from '../adapters/pi/spawn-review.mjs';
+import { resolveWorkloadThinking } from '../config/family-policy.mjs';
+import { isSelfReference, parseWitnessModels } from '../config/user-config.mjs';
 import { hangupStopsRun } from '../hangup.mjs';
-import { openPiFileTools, openPiModel } from '../harness/pi-model.mjs';
+import { capThinkingLevel, openPiFileTools, openPiModel } from '../harness/pi-model.mjs';
 import { readSession } from '../harness/saved-session.mjs';
 import { runSession } from '../harness/session.mjs';
 import { defaultStateDir } from '../packs/index.mjs';
@@ -32,7 +36,16 @@ Options:
   --spec <file>                        Requirements to review the change against (review only)
   --stack <name>                       Add a stack pack, such as typescript-node (repeatable)
   --mode <active|silent|off>           Modulator mode (default: MODULATOR_MODE or active)
+  --protocol                           Require current check evidence and a plan for hard tasks (build or continue)
   --pi-tools                           Give the model Pi's read, edit and write tools as well as bash
+  --second-look <provider/model[:thinking]>
+                                       After the self-review passes, ask this model once, without tools,
+                                       which parts of the spec to check again (build or continue)
+  --witness <provider/model[:thinking][,model2]>
+                                       When the build passes its checks, let one or two other models prove
+                                       remaining defects with probes that run on this computer. Replaces the
+                                       self-review unless --review-model is set (build or continue;
+                                       default: MODULATOR_WITNESS). "self" is the build model
 
 "build" needs a clean checkout and leaves its changes there, uncommitted.
 "continue" needs a checkout that already contains the saved session's changes.
@@ -84,14 +97,6 @@ async function execute(command, args, { cwd, env, signal, maxBuffer = 1024 * 102
   } finally {
     signal?.removeEventListener('abort', stop);
   }
-}
-
-// A Git hook can export absolute paths into the caller's repository. They
-// override cwd for both clone setup and the adapter's isolated review probes.
-function checkGitEnvironment() {
-  const override = Object.keys(process.env).find(key =>
-    /^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|SHALLOW_FILE)$/i.test(key));
-  if (override) throw new Error(`Unset ${override} before running the harness so Git uses the intended checkout.`);
 }
 
 /** Clone the change so its base is HEAD and the change itself is uncommitted. */
@@ -172,7 +177,10 @@ async function run(argv, openModel, cancel) {
     options: {
       model: { type: 'string' }, 'review-model': { type: 'string' }, spec: { type: 'string' }, budget: { type: 'string', default: '5' }, minutes: { type: 'string', default: '60' }, turns: { type: 'string' },
       stack: { type: 'string', multiple: true, default: [] }, mode: { type: 'string', default: process.env.MODULATOR_MODE || 'active' },
+      protocol: { type: 'boolean', default: false },
       'pi-tools': { type: 'boolean', default: false },
+      'second-look': { type: 'string' },
+      witness: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -184,6 +192,15 @@ async function run(argv, openModel, cancel) {
   }
   if (!['build', 'review'].includes(role) || !target || positionals.length > 2) throw new Error(`Expected "build <spec.md>", "continue <session.json>" or "review <PR>". See --help.`);
   if (!['active', 'silent', 'off'].includes(values.mode)) throw new Error('--mode must be active, silent or off.');
+  if (role === 'review' && values.protocol) throw new Error('--protocol applies to build and continue.');
+  if (role === 'review' && values['second-look'] !== undefined) throw new Error('--second-look applies to build and continue.');
+  if (values['second-look'] !== undefined && !values['second-look'].trim()) throw new Error('--second-look needs a model, such as openai/gpt-5.5-mini.');
+  if (role === 'review' && values.witness !== undefined) throw new Error('--witness applies to build and continue.');
+  const witnessSetting = role === 'build' ? values.witness ?? (process.env.MODULATOR_WITNESS?.trim() || null) : null;
+  const witnessNames = witnessSetting === null ? [] : parseWitnessModels(witnessSetting);
+  if (!witnessNames) {
+    throw new Error(`${values.witness === undefined ? 'MODULATOR_WITNESS' : '--witness'} needs one or two provider/model[:thinking] or self names separated by a comma, got "${witnessSetting}".`);
+  }
   if (role === 'review' && values['review-model']) throw new Error('--review-model applies to build. Use --model to choose the reviewer.');
   if (role === 'build' && values.spec !== undefined) throw new Error('--spec applies to review. Give a build its spec as "build <spec.md>".');
   const reviewSpec = values.spec === undefined ? null : readTask(values.spec);
@@ -216,12 +233,53 @@ async function run(argv, openModel, cancel) {
     if (status) throw new Error('The checkout has uncommitted changes. Commit them or use a new worktree.');
   }
   const createFileTools = values['pi-tools'] ? await openPiFileTools() : null;
-  const model = await openModel(values.model, root);
-  const reviewModel = values['review-model'] ? await openModel(values['review-model'], root) : model;
-  for (const { warning, priced, label } of new Set([model, reviewModel])) {
+  const modelOptions = { workload: role };
+  if (role === 'build' && values.mode !== 'active') {
+    // Skip automatic build bounds while still honoring explicit workload overrides.
+    modelOptions.env = { ...process.env, PI_MODULATOR_FAMILY_POLICY: 'off' };
+  }
+  const model = await openModel(values.model, root, modelOptions);
+  const forWorkload = workload => {
+    const { thinking, changed } = resolveWorkloadThinking(model.label, workload, model.thinking);
+    return changed && model.withThinking ? model.withThinking(thinking) : model;
+  };
+  const reviewModel = values['review-model']
+    ? await openModel(values['review-model'], root, { workload: 'review' })
+    : role === 'build' ? forWorkload('review') : model;
+  const repairModel = role === 'build' ? forWorkload('repair') : model;
+  // One short answer is enough, so a high thinking level only adds cost.
+  const secondLookModel = values['second-look'] ? await openModel(values['second-look'], root, { thinkingCap: 'high', workload: 'second_look' }) : null;
+  // Resolve these now, so that a wrong name or missing key stops the run before it costs anything.
+  const witnessModels = [];
+  const openedWitnesses = [];
+  for (const name of witnessNames) {
+    let opened;
+    if (isSelfReference(name)) { // The build already opened this model.
+      const explicitWitnessThinking = splitThinking(name).thinking;
+      const resolvedWitnessThinking = resolveWorkloadThinking(model.label, 'witness', model.thinking, {
+        explicitThinking: explicitWitnessThinking,
+      }).thinking;
+      opened = { label: model.label, thinking: capThinkingLevel(resolvedWitnessThinking ?? model.thinking, 'high'), self: true };
+    } else {
+      opened = await openModel(name, root, { thinkingCap: 'high', requireRegistered: true, workload: 'witness' });
+      openedWitnesses.push(opened);
+    }
+    if (!witnessModels.some(({ label }) => label === opened.label)) witnessModels.push(opened); // Each model searches once.
+  }
+  for (const { warning, priced, label } of new Set([model, reviewModel, secondLookModel, ...openedWitnesses].filter(Boolean))) {
     if (warning) warn(warning);
     if (!priced) warn(`Pi has no price for ${label}, so its requests do not count toward the spending limit.`);
   }
+  if (secondLookModel?.label === model.label) {
+    warn(`--second-look uses the build model (${model.label}). A different model gives a more independent look.`);
+  }
+  if (witnessModels.some(({ label, self }) => label === model.label && !self)) {
+    warn(`--witness uses the build model (${model.label}). A different model gives a more independent check.`);
+  }
+  const witness = witnessModels.length ? {
+    models: witnessModels.map(({ label, thinking }) => thinking ? `${label}:${thinking}` : label),
+    replacesReview: !values['review-model'],
+  } : null;
 
   const startedAt = Date.now();
   const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(timeoutMs)]);
@@ -240,9 +298,14 @@ async function run(argv, openModel, cancel) {
       warn(`${command} with ${model.label}, events in ${runDir}`);
       session = await runSession({
         role, task, cwd, repoPath: root, complete: model.complete, retry: model.retry, model: model.label, contextWindow: model.contextWindow,
+        repairComplete: repairModel.complete,
         reviewer: { complete: reviewModel.complete, retry: reviewModel.retry, model: reviewModel.label, contextWindow: reviewModel.contextWindow },
         mode: values.mode, stacks: values.stack, stateDir, runDir, spend, minutes, onWarning: warn,
-        createFileTools, saved, maxTurns, signal, startedAt,
+        createFileTools, saved, maxTurns, signal, startedAt, protocol: values.protocol,
+        secondLook: secondLookModel && {
+          complete: secondLookModel.complete, retry: secondLookModel.retry, model: secondLookModel.label, thinking: secondLookModel.thinking,
+        },
+        witness,
       });
     } catch (error) {
       if (!signal.aborted) throw error;
@@ -252,7 +315,7 @@ async function run(argv, openModel, cancel) {
     }
     const result = {
       ...session,
-      model: model.label, ...(role === 'build' ? { review_model: reviewModel.label } : {}), cost_usd: spend.usd, run_dir: runDir,
+      model: model.label, ...(role === 'build' ? { review_model: witness?.replacesReview ? null : reviewModel.label } : {}), cost_usd: spend.usd, run_dir: runDir,
     };
     const text = JSON.stringify(result, null, 2) + '\n';
     writeFileSync(join(runDir, 'result.json'), text, { mode: 0o600 });
@@ -261,7 +324,9 @@ async function run(argv, openModel, cancel) {
   } finally {
     rmSync(workspace, { recursive: true, force: true });
     await model.close?.();
-    if (reviewModel !== model) await reviewModel.close?.();
+    if (values['review-model']) await reviewModel.close?.();
+    await secondLookModel?.close?.();
+    for (const opened of openedWitnesses) await opened.close?.();
   }
 }
 

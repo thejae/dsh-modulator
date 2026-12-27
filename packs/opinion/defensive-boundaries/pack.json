@@ -1,0 +1,30 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-opinion-defensive-boundaries",
+  "layer": "stack",
+  "version": "1.0.0",
+  "owner": "pathguided",
+  "digest": "sha256:e125187e9e7425a336e46f295b54cc2ee275d1b17c8d07099fecefeb23269044",
+  "description": "Favor validation at the edges of a system.",
+  "rules": [
+    {
+      "id": "prefer-defensive-boundaries",
+      "pack": "stack",
+      "description": "Favor validation at the edges of a system.",
+      "when": {
+        "event": "start",
+        "role": "build",
+        "detector": "always"
+      },
+      "do": {
+        "tell": "Style preference: validate inputs at trust boundaries, handle expected failures explicitly, and use the existing error policy. Avoid duplicating checks inside trusted code."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "opinion"
+      ]
+    }
+  ]
+}

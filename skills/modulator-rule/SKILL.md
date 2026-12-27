@@ -107,7 +107,7 @@ This reminder measures whether a command follows a native migration edit. `execu
 - **Contamination.** Remove benchmark and holdout names, scenario checklists, absolute paths, ticket and session IDs, hashes, secrets and raw traces. Prefer portable globs and specific tool, path or command filters.
 - **Privileges.** Never grant permissions, relax retry or spend limits, or bypass approval and safety checks. Transformed inputs require the same approvals as direct tool calls.
 - **Message.** Give one actionable instruction. Aim under 500 characters and respect the default 1,200 character lint limit. Keep chat lightweight. Limit verification gates to build or review.
-- **Model.** For a model-specific habit, use `when.model.include` or `when.model.exclude`. Check the normalized model match with `explain`.
+- **Model.** For a model-specific habit, use `when.model.include` or `when.model.exclude`. To skip the high-cost models that the bundled habit rules skip, use `"model": { "exclude_group": "frontier" }`. Check the normalized model match with `explain`.
 
 ## 4. Stamp and validate the draft
 

@@ -24,6 +24,7 @@ import {
   getLatestDiffSha256,
   getSingleCallStreak,
   getSingleLookupStreak,
+  gitPath,
   hasMissingObservation,
   isCancelledOrTimedOut,
   isLookupEvent,
@@ -36,6 +37,9 @@ import {
 } from './helpers.mjs';
 import { sourceLanguage } from '../source-end.mjs';
 import { testCaseName, testCheckKey } from '../shell-command.mjs';
+
+// A reviewer needs every line of the change. `output_over` still moves a very long diff to a file.
+const RE_READS_DIFF = /\bgit\b[^;&|\n]*\s(?:diff|show)\b/;
 
 // Match the revision recorded by the shell adapters on a clean checkout.
 function observedTestRevision(event) {
@@ -245,13 +249,23 @@ export const UNIVERSAL_BUILD_DETECTORS = Object.freeze([
         return detectorResult(false);
       }
       const origin = extractOrigin(state, paramsOrOrigin);
-      const originPath = normalizePath(origin?.path ?? '');
-      const eventPath = normalizePath(event?.path ?? '');
-      if (originPath) {
-        if (!eventPath) return unknownResult();
-        return detectorResult(eventPath === originPath);
+      if (origin?.path) {
+        if (!event.path) return unknownResult();
+        return detectorResult(gitPath(event) === gitPath(origin));
       }
       return unknownResult();
+    },
+  }),
+
+  Object.freeze({
+    name: 'file_access_succeeded',
+    description: 'A native read, edit or write returned successfully for a named file.',
+    events: ['tool_result'],
+    supportsExpect: false,
+    run: (event) => {
+      if (isCancelledOrTimedOut(event)) return unknownResult();
+      return detectorResult((event.tool === 'read' || EDIT_TOOLS.has(event.tool)) &&
+        !!event.path && event.is_error === false);
     },
   }),
 
@@ -413,7 +427,7 @@ export const UNIVERSAL_BUILD_DETECTORS = Object.freeze([
 
   Object.freeze({
     name: 'long_shell_output',
-    description: 'Matches verbose shell tool outputs exceeding `min_lines` or `min_bytes`.',
+    description: 'Matches verbose shell tool outputs exceeding `min_lines` or `min_bytes`, except the diff that a reviewer reads.',
     events: ['tool_result'],
     supportsExpect: false,
     params: {
@@ -422,6 +436,7 @@ export const UNIVERSAL_BUILD_DETECTORS = Object.freeze([
     },
     run: (event, _state, paramsOrOrigin) => {
       if (!SHELL_TOOLS.has(event?.tool)) return detectorResult(false);
+      if (event.role === 'review' && RE_READS_DIFF.test(event.command ?? '')) return detectorResult(false);
       const params = extractParams(paramsOrOrigin);
       const hasLines = typeof params.min_lines === 'number';
       const hasBytes = typeof params.min_bytes === 'number';
@@ -512,7 +527,8 @@ export const UNIVERSAL_BUILD_DETECTORS = Object.freeze([
       }
 
       const origin = extractOrigin(state, paramsOrOrigin);
-      const targetPath = normalizePath(origin?.path ?? event?.path ?? '');
+      const sameFile = origin?.path && event?.path && gitPath(event) === gitPath(origin);
+      const targetPath = normalizePath((sameFile ? event.path : origin?.path ?? event?.path) ?? '');
       if (!targetPath) return unknownResult();
       const match = excerpts.find((ex) => normalizePath(ex?.path) === targetPath);
 

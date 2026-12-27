@@ -7,6 +7,7 @@ import {
   evaluateInputs,
   extractParams,
   fileCheckPrefix,
+  gitPath,
   hasMissingObservation,
   isCancelledOrTimedOut,
   matchesAnyGlob,
@@ -70,7 +71,8 @@ export const FILE_CHECK_DETECTORS = Object.freeze([
         // A host or a saved session without digests still shows native edits.
         const { globs = [], exclude_globs: excluded = [] } = extractParams(params);
         if (event?.type === 'tool_result' && EDIT_TOOLS.has(event.tool) && event.is_error === false) {
-          return detectorResult(matchesAnyGlob(event.path ?? '', globs) && !matchesAnyGlob(event.path ?? '', excluded));
+          const path = event.path ? gitPath(event) : '';
+          return detectorResult(matchesAnyGlob(path, globs) && !matchesAnyGlob(path, excluded));
         }
         return unknownResult();
       }

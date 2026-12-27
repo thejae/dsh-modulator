@@ -1,0 +1,119 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-tailwind",
+  "layer": "stack",
+  "version": "1.0.0",
+  "owner": "pathguided",
+  "digest": "sha256:5e527b592154f7f5eb27783139c8abfef3c84cfed7ed3eb19e666046ce582e79",
+  "description": "Choose the right source of Tailwind utilities in an identified CLI input.",
+  "rules": [
+    {
+      "id": "tailwind-v3-entry",
+      "pack": "stack",
+      "description": "Extend a v3 theme without replacing the existing utility palette.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "read"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "tailwind-v3-entry",
+          "major": 3
+        }
+      },
+      "do": {
+        "tell": "Tailwind ({framework_version}). For an additional utility token, check which config this CLI input loads and use theme.extend there to keep existing values. Verify the rendered class is in the configured content paths."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "tailwind",
+        "guidance"
+      ]
+    },
+    {
+      "id": "tailwind-v4-entry",
+      "pack": "stack",
+      "description": "Choose a v4 theme variable for a new utility in a CSS entry.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "read"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "tailwind-v4-entry",
+          "major": 4
+        }
+      },
+      "do": {
+        "tell": "Tailwind ({framework_version}). Check who consumes the token. Use a regular CSS variable in :root or its local scope for CSS-only use. Use the matching @theme namespace when utilities should exist. A JavaScript config needs explicit @config."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "tailwind",
+        "guidance"
+      ]
+    },
+    {
+      "id": "tailwind-v4-compat",
+      "pack": "stack",
+      "description": "Check both sources of theme values before changing a v4 compatibility entry.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "read"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "tailwind-v4-compat",
+          "major": 4
+        }
+      },
+      "do": {
+        "tell": "Tailwind ({framework_version}). This input explicitly references a config. Check its values alongside @theme. CSS wins on overlap, and removing @config could drop other tokens or plugins."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "tailwind",
+        "guidance"
+      ]
+    },
+    {
+      "id": "tailwind-config-removed",
+      "pack": "stack",
+      "description": "Check for lost theme values and plugins after removing a v4 compatibility directive.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "tailwind-config-removed",
+          "major": 4
+        }
+      },
+      "do": {
+        "tell": "Tailwind ({framework_version}). This edit removed @config. A JavaScript config on disk alone will no longer supply its values. Check generated utilities and plugins against the migration scope. Restore the reference if the removal was accidental."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "tailwind",
+        "guidance"
+      ]
+    }
+  ]
+}

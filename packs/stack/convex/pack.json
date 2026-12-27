@@ -1,0 +1,63 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-convex",
+  "layer": "stack",
+  "version": "1.1.0",
+  "owner": "pathguided",
+  "digest": "sha256:508889d788aa1962ce02df231a417a4957dc884008b2cedb0619776401b55fcf",
+  "description": "Check local Convex guidance before changing a function contract.",
+  "rules": [
+    {
+      "id": "convex-docs",
+      "pack": "stack",
+      "description": "Check local Convex guidance before changing a function contract.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "read"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "convex-docs"
+        }
+      },
+      "do": {
+        "tell": "Convex ({framework_version}). Check convex/_generated/ai/guidelines.md when present and confirm the function contract against this package’s generated types before changing validators, queries or mutations."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "convex",
+        "guidance"
+      ]
+    },
+    {
+      "id": "convex-arguments",
+      "pack": "stack",
+      "description": "Check runtime input validation on new public Convex handlers.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "convex-arguments"
+        }
+      },
+      "do": {
+        "tell": "A public Convex handler now takes arguments without a visible args validator. Check the public contract and validate input at runtime. Type annotations alone cannot reject invalid calls. Exercise a malformed input as well as a valid one."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "convex",
+        "guidance"
+      ]
+    }
+  ]
+}

@@ -2,9 +2,9 @@
   "schema_version": "pathguided-modulator-rule-pack/v2",
   "pack_id": "pathguided-stack-elixir",
   "layer": "stack",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "owner": "pathguided",
-  "digest": "sha256:b4c3387ad969f325ded1c243fd9bdbd74b6d62e75908711c0d990a36ff2cd09d",
+  "digest": "sha256:88aed21d4491c19e43f7f534ab20b8c1e73fa587eb710b9ce9459208128c20bc",
   "description": "Conservative starter stack pack for Elixir projects using Mix and ExUnit.",
   "rules": [
     {
@@ -15,23 +15,7 @@
         "event": "start",
         "role": "build",
         "model": {
-          "exclude": [
-            "claude-opus-*",
-            "claude-sonnet-*",
-            "claude-fable-*",
-            "claude-mythos-*",
-            "gpt-5*",
-            "gpt-6*",
-            "gpt-*-latest",
-            "o3*",
-            "o4*",
-            "gemini-2.5-pro*",
-            "gemini-3*-pro*",
-            "gemini-pro-latest",
-            "gemini-*argon*",
-            "gemini-*carbon*",
-            "gemini-*neon*"
-          ]
+          "exclude_group": "frontier"
         },
         "detector": "always"
       },
@@ -67,7 +51,7 @@
         "within_turns": 10
       },
       "if_ignored": {
-        "refuse": "The current Elixir changes need a passing check. Run `mix compile --warnings-as-errors` or the relevant `mix test` suite and resolve failures before finishing. In PowerShell, run `mix.bat` instead of `mix`, which hides failures there."
+        "refuse": "The current Elixir changes need a passing check. Run `mix compile --warnings-as-errors` or the relevant `mix test` suite without a pipe or `; echo`, which hide the result, and resolve failures before finishing. In PowerShell, run `mix.bat` instead of `mix`, which hides failures there."
       },
       "limit": {
         "per_session": 1
@@ -77,6 +61,58 @@
         "mix",
         "exunit",
         "verification"
+      ]
+    },
+    {
+      "id": "elixir-lock-mismatch",
+      "pack": "stack",
+      "description": "Distinguish a stale fetched dependency from a request to upgrade it.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "stack_diagnostic",
+        "params": {
+          "diagnostic": "elixir-lock-mismatch"
+        }
+      },
+      "do": {
+        "tell": "Mix reports a dependency out of sync with its lock. Check the active project, environment and any shared umbrella lock. If fetching is permitted, restore the locked versions through the project workflow and verify mix.lock stayed intact. An upgrade can unlock transitive dependencies. Rerun the failed check."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "elixir",
+        "recovery"
+      ]
+    },
+    {
+      "id": "elixir-test-path",
+      "pack": "stack",
+      "description": "Recover an unmatched ExUnit file path in the correct Mix project.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "stack_diagnostic",
+        "params": {
+          "diagnostic": "elixir-test-path"
+        }
+      },
+      "do": {
+        "tell": "Mix could not find the requested test file. Locate it and check the working directory against the owning mix.exs. From an umbrella root include the child app path. From the child use its local test path. Rerun the intended file and confirm its tests ran."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "elixir",
+        "recovery"
       ]
     }
   ]

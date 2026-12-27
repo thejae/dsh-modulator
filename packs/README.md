@@ -16,17 +16,56 @@ Resolution rules:
 - **Explicit disablement:** any higher-precedence pack or team config can disable a rule by ID via `disabled_rules` (for example, disabling `fresh-self-review` to avoid an extra review session).
 - **Protected ceilings:** adapter safety checks and user spend/retry ceilings live outside overridable pack IDs.
 
+## Optional styles
+
+[Opinion packs](opinion/README.md) let a user select build preferences such as functional JavaScript or test-first development. They use stack precedence and leave automatic stack detection active.
+
 ## Bundled Packs
+
+Use the short name after `pathguided-stack-` to select a pack. [Automatic discovery](../docs/cli-and-configuration.md#automatic-stack-packs) can load several packs in a mixed project. Git and strict Flutter checks require explicit selection. File evidence, command results and outstanding verification then determine which individual rules can act.
+
+For example, a Flutter binding edit can prompt a check of the generator input. A failed analysis that reports context use across an asynchronous gap calls for a different repair. Neither reminder requires analysis to pass before finishing. Choose `flutter-strict` as well if your team requires a local check and your host can enforce one.
 
 | Pack | Layer | Guide & Manifest | Purpose |
 | --- | --- | --- | --- |
 | `pathguided-universal` | `universal` | **[Guide](universal/README.md)** · [`pack.json`](universal/pack.json) | 23 cross-language rules for `chat`, `build`, and `review`. `inspect-diff` and `verify-after-edit` are [off by default](universal/README.md#rules-that-are-off-by-default). |
-| `pathguided-stack-typescript-node` | `stack` | **[Guide](stack/typescript-node/README.md)** · [`pack.json`](stack/typescript-node/pack.json) | TypeScript on Node.js typecheck enforcement and native ESM relative import recovery. |
-| `pathguided-stack-elixir` | `stack` | **[Guide](stack/elixir/README.md)** · [`pack.json`](stack/elixir/pack.json) | Conservative starter pack for Elixir projects using Mix and ExUnit. |
-| `pathguided-stack-rust` | `stack` | **[Guide](stack/rust/README.md)** · [`pack.json`](stack/rust/pack.json) | A passing Cargo test, check or build before a finish. |
-| `pathguided-stack-go` | `stack` | **[Guide](stack/go/README.md)** · [`pack.json`](stack/go/pack.json) | A passing `go test`, `go vet` or `go build` for all packages before a finish. |
-| `pathguided-stack-python-pytest` | `stack` | **[Guide](stack/python-pytest/README.md)** · [`pack.json`](stack/python-pytest/pack.json) | A passing pytest suite before a finish, in projects that set up pytest. |
-| `pathguided-stack-python-mypy` | `stack` | **[Guide](stack/python-mypy/README.md)** · [`pack.json`](stack/python-mypy/pack.json) | A passing mypy run before a finish, in projects that configure mypy. |
+| `pathguided-stack-angular` | `stack` | **[Guide](../docs/web-signals.md)** · [`pack.json`](stack/angular/pack.json) | Check component conventions and whether an import belongs to a standalone component or its module. |
+| `pathguided-stack-convex` | `stack` | **[Guide](../docs/web-signals.md)** · [`pack.json`](stack/convex/pack.json) | Review local function registration and argument validation at a mutation boundary. |
+| `pathguided-stack-django` | `stack` | **[Guide](../docs/schema-guidance.md)** · [`pack.json`](stack/django/pack.json) | Identify who writes migrations, flag destructive operations and handle conflicting leaves. |
+| `pathguided-stack-docker-compose` | `stack` | **[Guide](../docs/tooling-guidance.md)** · [`pack.json`](stack/docker-compose/pack.json) | Choose the project and service, check port exposure and distinguish stopped services. |
+| `pathguided-stack-elixir` | `stack` | **[Guide](stack/elixir/README.md)** · [`pack.json`](stack/elixir/pack.json) | Choose Mix and ExUnit scope, check compile and test results, and recover from dependency or path errors. |
+| `pathguided-stack-expo` | `stack` | **[Guide](../docs/behavior-context.md)** · [`pack.json`](stack/expo/pack.json) | Confirm SDK compatibility, native dependency changes and reported version mismatches. |
+| `pathguided-stack-flutter` | `stack` | **[Guide](../docs/mobile-signals.md)** · [`pack.json`](stack/flutter/pack.json) | Check the package SDK, generated bindings and widget context across asynchronous gaps. |
+| `pathguided-stack-flutter-strict` | `stack` | **[Guide](stack/flutter-strict/README.md)** · [`pack.json`](stack/flutter-strict/pack.json) | Opt in to a current passing check for every changed Flutter package. |
+| `pathguided-stack-git` | `stack` | **[Guide](stack/git/README.md)** · [`pack.json`](stack/git/pack.json) | Opt in to warnings about overlapping edits, staging, conflicts, cleanup, history and rejected pushes. |
+| `pathguided-stack-go` | `stack` | **[Guide](stack/go/README.md)** · [`pack.json`](stack/go/pack.json) | Verify the edited module, identify generator ownership and review module drift. |
+| `pathguided-stack-gradle` | `stack` | **[Guide](../docs/build-tool-signals.md)** · [`pack.json`](stack/gradle/pack.json) | Check the approved wrapper and task, then verify checksums when changing the archive. |
+| `pathguided-stack-jetpack-compose` | `stack` | **[Guide](../docs/mobile-signals.md)** · [`pack.json`](stack/jetpack-compose/pack.json) | Check resolved UI APIs and state that may reset on recomposition. |
+| `pathguided-stack-nextjs` | `stack` | **[Guide](../docs/behavior-context.md)** · [`pack.json`](stack/nextjs/pack.json) | Check version-specific APIs and client and server boundaries, including build failures. |
+| `pathguided-stack-openapi` | `stack` | **[Guide](../docs/openapi-signals.md)** · [`pack.json`](stack/openapi/pack.json) | Distinguish edits to a generated binding from changes to the client generator input. |
+| `pathguided-stack-pnpm` | `stack` | **[Guide](../docs/tooling-guidance.md)** · [`pack.json`](stack/pnpm/pack.json) | Scope dependency changes, catch manager switches and recover from root or frozen-lock errors. |
+| `pathguided-stack-prisma` | `stack` | **[Guide](../docs/stack-signals.md)** · [`pack.json`](stack/prisma/pack.json) | Review client generation, direct output edits, partial migrations and shadow database failures. |
+| `pathguided-stack-python-mypy` | `stack` | **[Guide](stack/python-mypy/README.md)** · [`pack.json`](stack/python-mypy/pack.json) | Verify the current type check and diagnose imports without usable type information. |
+| `pathguided-stack-python-pytest` | `stack` | **[Guide](stack/python-pytest/README.md)** · [`pack.json`](stack/python-pytest/pack.json) | Require a passing pytest run and investigate empty test selection. |
+| `pathguided-stack-rails` | `stack` | **[Guide](../docs/schema-guidance.md)** · [`pack.json`](stack/rails/pack.json) | Review migrations, direct snapshot changes, destructive edits, pending tests and irreversible rollback. |
+| `pathguided-stack-react` | `stack` | **[Guide](../docs/web-signals.md)** · [`pack.json`](stack/react/pack.json) | Review hook usage, conditional calls and asynchronous effects. |
+| `pathguided-stack-ruff` | `stack` | **[Guide](../docs/build-tool-signals.md)** · [`pack.json`](stack/ruff/pack.json) | Check automatic write settings and protect public imports in package initializers. |
+| `pathguided-stack-rust` | `stack` | **[Guide](stack/rust/README.md)** · [`pack.json`](stack/rust/pack.json) | Verify the Cargo workspace, review panic paths and resolve lockfile drift. |
+| `pathguided-stack-swiftui` | `stack` | **[Guide](../docs/mobile-signals.md)** · [`pack.json`](stack/swiftui/pack.json) | Check API availability and who owns an observed view model. |
+| `pathguided-stack-tailwind` | `stack` | **[Guide](stack/tailwind/README.md)** · [`pack.json`](stack/tailwind/pack.json) | Match the active CLI input, utility generation and configuration changes to the installed major version. |
+| `pathguided-stack-terraform` | `stack` | **[Guide](../docs/tooling-guidance.md)** · [`pack.json`](stack/terraform/pack.json) | Review plans and resource moves, distinguish stale plans from state locks and preserve approval boundaries. |
+| `pathguided-stack-typescript-node` | `stack` | **[Guide](stack/typescript-node/README.md)** · [`pack.json`](stack/typescript-node/pack.json) | Verify the project typecheck, review type escapes and correct Node ESM import extensions. |
+| `pathguided-stack-uv` | `stack` | **[Guide](../docs/tooling-guidance.md)** · [`pack.json`](stack/uv/pack.json) | Choose the owning environment, review lockfile edits and diagnose stale locks. |
+| `pathguided-stack-valdi` | `stack` | **[Guide](../docs/web-signals.md)** · [`pack.json`](stack/valdi/pack.json) | Follow the local render lifecycle and catch React hook calls introduced in Valdi components. |
+| `pathguided-stack-vue` | `stack` | **[Guide](../docs/web-signals.md)** · [`pack.json`](stack/vue/pack.json) | Preserve reactive props and review new mutations of parent-owned values. |
+
+Follow a rule from the [file operation](../docs/stack-explain.md) to the [failed command](../docs/stack-diagnostics.md) or [language diagnostic](../docs/language-diagnostics.md). For checks that can block completion, see [project boundaries and current evidence](../docs/project-checks.md).
+
+### Optional Git guidance
+
+Select [`git`](stack/git/pack.json) explicitly, for example with `MODULATOR_STACK=go,git`. Include the other stacks you want because an explicit selection replaces automatic detection. Simply working in a Git checkout leaves this pack off.
+
+The [Git guide](stack/git/README.md) covers unresolved conflicts, mixed staged and unstaged work, changes present at build start, cleanup previews and rejected pushes. Each reminder uses evidence from a particular command result. The pack runs no commands and leaves decisions about ownership, integration and authorization to the user and project.
 
 ## Role Gating (`chat` vs. `build` / `review`)
 
@@ -39,6 +78,7 @@ Resolution rules:
 Write the patterns in `when.path` relative to the folder where the agent session runs, normally the repository root: `src/billing/**`. They also match when the agent names a file in that folder by its absolute path.
 
 - A pattern that contains the absolute path of that folder does not match its files. Remove that part of the pattern.
+- A file behind a link has two paths in the project: with `src/linked` pointing to `shared`, both `src/linked/**` and `shared/**` match `src/linked/a.js`. If the link points outside the folder, only its name matches.
 - `src/billing/**` never matches a file outside the folder. A pattern that starts with `**/` can.
 
 ## Unresolved Checks and Self-Review
@@ -119,11 +159,13 @@ modulator trust approve --pack-id my-team-checks
 
 **When the check is off.** The check does not hold the finish or skip the self-review when the files exceed the limit, when none of the commands is installed, or when the command could not start or found no tests. It is recorded as unknown and never as passed. In Pi, `/modulator status` gives the reason.
 
-**Where it works.** Pi, DSH and the headless harness. In DSH, an agent and its subagents in the same folder share the result, and a check that a subagent leaves open moves to its parent. OpenCode cannot refuse a finish, so it rejects a team pack with such a rule.
+**Where it works.** Pi, DSH, OpenCode from 2.6.7 and the headless harness. In DSH, an agent and its subagents in the same folder share the result, and a check that a subagent leaves open moves to its parent. Earlier OpenCode versions cannot refuse a finish, so they reject a team pack with such a rule.
 
 ## Model Exclusions
 
-Rules tuned specifically for affordable workhorse habits (such as serial-call batching, shell-edit reminders, review inspection nudges, and default isolated self-review) exclude high-cost frontier model families via `when.model.exclude` after router/provider prefix normalization. Universal ergonomics, safety, regression guards, and compiler/typecheck obligations apply across all models. Teams can override any rule's `when.model` condition at the `team` layer.
+Rules tuned specifically for affordable workhorse habits (such as serial-call batching, shell-edit reminders, review inspection nudges, and default isolated self-review) exclude high-cost frontier models via `"model": { "exclude_group": "frontier" }` in `when`, after router/provider prefix normalization. Universal ergonomics, safety, regression guards, and compiler/typecheck obligations apply across all models. Teams can override any rule's `when.model` condition at the `team` layer.
+
+`frontier` is the only model group. The [universal guide](universal/README.md#workhorse-habit-rules-frontier-models-excluded-by-default) lists its models. The list is part of Modulator, not of the pack, so a team rule that uses the group follows the installed Modulator version without a new digest or approval. To fix the list in your pack instead, write the patterns in `when.model.exclude`. You can use both fields in one rule. Earlier Modulator versions reject a pack that contains `exclude_group`.
 
 ## Zero-Hint Policy
 

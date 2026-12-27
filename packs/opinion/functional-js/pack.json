@@ -1,0 +1,40 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-opinion-functional-js",
+  "layer": "stack",
+  "version": "1.0.0",
+  "owner": "pathguided",
+  "digest": "sha256:cb03e181166c9f82d0fae0fe4ee0ceda6149449883ebdb0878c2979ce71c355b",
+  "description": "Favor functional JavaScript in implementation files.",
+  "rules": [
+    {
+      "id": "prefer-functional-js",
+      "pack": "stack",
+      "description": "Favor functional JavaScript in implementation files.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "read",
+          "edit",
+          "write"
+        ],
+        "path": [
+          "**/*.js",
+          "**/*.mjs",
+          "**/*.cjs"
+        ],
+        "detector": "file_access_succeeded"
+      },
+      "do": {
+        "tell": "Style preference for JavaScript: use small pure functions and explicit inputs where practical. Keep I/O at the edges. Preserve existing APIs and avoid unrelated rewrites."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "opinion"
+      ]
+    }
+  ]
+}

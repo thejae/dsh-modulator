@@ -1,0 +1,89 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-react",
+  "layer": "stack",
+  "version": "1.1.0",
+  "owner": "pathguided",
+  "digest": "sha256:cf6c1aed1894c298e518c624abbd86896aab55e3e576daea0739367c0d6a5740",
+  "description": "Keep React hook calls stable when adding conditions or effects.",
+  "rules": [
+    {
+      "id": "react-hooks",
+      "pack": "stack",
+      "description": "Keep React hook calls stable when adding conditions or effects.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "read"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "react-hooks"
+        }
+      },
+      "do": {
+        "tell": "React ({framework_version}). Call hooks in the same order before conditional returns. Derive values during render when possible. For external subscriptions, guard inside the effect and clean up when dependencies change."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "react",
+        "guidance"
+      ]
+    },
+    {
+      "id": "react-hook-order",
+      "pack": "stack",
+      "description": "Review newly conditional React hooks.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "react-hook-order"
+        }
+      },
+      "do": {
+        "tell": "A React hook now follows a conditional guard. Keep hook calls in the same order on every render. Move the guard inside the effect or split the conditional subtree into its own component. Check both sides of the condition."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "react",
+        "guidance"
+      ]
+    },
+    {
+      "id": "react-async-effect",
+      "pack": "stack",
+      "description": "Catch an async effect callback before React treats its promise as cleanup.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "react-async-effect"
+        }
+      },
+      "do": {
+        "tell": "This effect now takes an async callback. Start the asynchronous work inside a synchronous effect and return a cleanup function when needed. Check what happens if the component unmounts or its inputs change before the work finishes."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "react",
+        "guidance"
+      ]
+    }
+  ]
+}

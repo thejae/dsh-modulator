@@ -1,0 +1,63 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-valdi",
+  "layer": "stack",
+  "version": "1.1.0",
+  "owner": "pathguided",
+  "digest": "sha256:87bbe2369ce729ff112beeab2e8642fd62da525abafe1576a86e6454bfb3f202",
+  "description": "Keep Valdi component changes consistent with the local render lifecycle.",
+  "rules": [
+    {
+      "id": "valdi-api",
+      "pack": "stack",
+      "description": "Keep Valdi component changes consistent with the local render lifecycle.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "read"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "valdi-api"
+        }
+      },
+      "do": {
+        "tell": "This TSX class uses Valdi. Check a nearby Valdi component and the target’s base class for how state changes schedule a render. React hooks assume a different lifecycle."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "valdi",
+        "guidance"
+      ]
+    },
+    {
+      "id": "valdi-react-hook",
+      "pack": "stack",
+      "description": "Catch React hook calls introduced into Valdi component files.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "valdi-react-hook"
+        }
+      },
+      "do": {
+        "tell": "A React hook appeared in a file with a Valdi component. Verify which renderer owns that code. Inside the Valdi class, use the target’s state and render lifecycle. Keep any React-only helper on the React side of the boundary."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "valdi",
+        "guidance"
+      ]
+    }
+  ]
+}

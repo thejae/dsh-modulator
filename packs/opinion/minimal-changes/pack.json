@@ -1,0 +1,30 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-opinion-minimal-changes",
+  "layer": "stack",
+  "version": "1.0.0",
+  "owner": "pathguided",
+  "digest": "sha256:e108f0f18b7eafe0199c4d79763d08b74b6fc4ab7f8bc8cdef7cdaf9f5cc05b5",
+  "description": "Favor direct solutions with few moving parts.",
+  "rules": [
+    {
+      "id": "prefer-minimal-changes",
+      "pack": "stack",
+      "description": "Favor direct solutions with few moving parts.",
+      "when": {
+        "event": "start",
+        "role": "build",
+        "detector": "always"
+      },
+      "do": {
+        "tell": "Style preference: use the smallest clear solution that meets the requirements. Introduce a new dependency or abstraction only for a concrete need."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "opinion"
+      ]
+    }
+  ]
+}

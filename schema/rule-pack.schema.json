@@ -104,6 +104,10 @@
               "minItems": 1,
               "maxItems": 64,
               "items": { "$ref": "#/$defs/modelPattern" }
+            },
+            "exclude_group": {
+              "type": "string",
+              "enum": ["frontier"]
             }
           }
         }

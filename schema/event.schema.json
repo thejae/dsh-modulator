@@ -153,6 +153,11 @@
       "minLength": 1,
       "maxLength": 500,
       "description": "Explicit marker when event capture was partial or truncated."
+    },
+    "compacted_reminders": {
+      "type": "array",
+      "items": { "type": "integer", "minimum": 0 },
+      "description": "Sequence numbers of earlier events whose reminders a compaction removed from the model's context. Rules can send those reminders again."
     }
   },
   "allOf": [

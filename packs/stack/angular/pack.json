@@ -1,0 +1,63 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-angular",
+  "layer": "stack",
+  "version": "1.1.0",
+  "owner": "pathguided",
+  "digest": "sha256:c51d5d7609ef395ef3aa8177645f26c2b8c712d81c1eb939b044db64448ff528",
+  "description": "Use the owning Angular component’s dependency scope.",
+  "rules": [
+    {
+      "id": "angular-components",
+      "pack": "stack",
+      "description": "Use the owning Angular component’s dependency scope.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "read"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "angular-components"
+        }
+      },
+      "do": {
+        "tell": "Angular ({framework_version}). Check this component’s standalone setting and the installed version’s defaults. Add template dependencies to the owning component’s imports for standalone components or its declaring NgModule otherwise."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "angular",
+        "guidance"
+      ]
+    },
+    {
+      "id": "angular-import-scope",
+      "pack": "stack",
+      "description": "Detect component imports on a declaration that opts out of standalone scope.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "angular-import-scope"
+        }
+      },
+      "do": {
+        "tell": "This component declares standalone: false and now has component imports. Check its declaring NgModule and supply template dependencies through that module. Converting the component to standalone also changes its ownership and requires a separate review."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "angular",
+        "guidance"
+      ]
+    }
+  ]
+}

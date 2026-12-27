@@ -14,6 +14,7 @@ import {
   FINISH_KIND_SET,
   FINISH_STATUS_SET,
   INCOMPLETE_TRACE_REASON_SET,
+  MODEL_GROUPS,
   PACK_LAYER_SET,
   PACK_LAYERS,
   PACK_PRECEDENCE,
@@ -27,6 +28,7 @@ import {
   SCHEMA_VERSIONS,
   SUPPRESSION_REASON_SET,
 } from './constants.mjs';
+import { isModelGroup } from './model-id.mjs';
 import { computePackDigest, extractTemplatePlaceholders } from './patterns.mjs';
 import { createRegistry } from './registry.mjs';
 
@@ -244,6 +246,7 @@ const EVENT_ALLOWED = new Set([
   'timestamp',
   'redacted',
   'incomplete_reason',
+  'compacted_reminders',
 ]);
 
 const FORBIDDEN_BY_EVENT_TYPE = {
@@ -682,6 +685,15 @@ export function validateEvent(event) {
   if (Object.hasOwn(event, 'incomplete_reason')) {
     checkNonEmptyString(event.incomplete_reason, 500, 'event.incomplete_reason', issues);
   }
+  if (Object.hasOwn(event, 'compacted_reminders')) {
+    const path = 'event.compacted_reminders';
+    if (!Array.isArray(event.compacted_reminders)) {
+      addIssue(issues, CONTRACT_ERROR_CODES.INVALID_TYPE, path, `${path}: expected array`);
+    } else {
+      event.compacted_reminders.forEach((seq, idx) =>
+        checkIntRange(seq, 0, Number.MAX_SAFE_INTEGER, `${path}[${idx}]`, issues));
+    }
+  }
 
   return makeResult(issues);
 }
@@ -758,7 +770,7 @@ const RULE_ALLOWED = new Set([
 const WHEN_ALLOWED = new Set([
   'event', 'role', 'model', 'detector', 'params', 'tool', 'path', 'command', 'verdict', 'finish_kind',
 ]);
-const MODEL_COND_ALLOWED = new Set(['include', 'exclude']);
+const MODEL_COND_ALLOWED = new Set(['include', 'exclude', 'exclude_group']);
 const CHANGE_OBJ_ALLOWED = new Set(['transform', 'params']);
 const EXPECT_ALLOWED = new Set(['detector', 'params', 'command', 'within_turns']);
 const IF_IGNORED_ALLOWED = new Set(['refuse', 'blocks_review']);
@@ -770,14 +782,17 @@ function validateModelCondition(cond, path, issues, ruleId) {
     return;
   }
   if (!isPlainObject(cond)) {
-    addIssue(issues, CONTRACT_ERROR_CODES.INVALID_TYPE, path, `${path}: expected model pattern string or { include?, exclude? } object`, ruleId);
+    addIssue(issues, CONTRACT_ERROR_CODES.INVALID_TYPE, path, `${path}: expected model pattern string or { include?, exclude?, exclude_group? } object`, ruleId);
     return;
   }
   checkUnknownKeys(cond, MODEL_COND_ALLOWED, path, issues, ruleId);
   const keys = Object.keys(cond);
   if (keys.length === 0) {
-    addIssue(issues, CONTRACT_ERROR_CODES.MISSING_REQUIRED, path, `${path}: model condition must specify at least one of "include" or "exclude"`, ruleId);
+    addIssue(issues, CONTRACT_ERROR_CODES.MISSING_REQUIRED, path, `${path}: model condition must specify at least one of "include", "exclude" or "exclude_group"`, ruleId);
     return;
+  }
+  if (Object.hasOwn(cond, 'exclude_group') && !isModelGroup(cond.exclude_group)) {
+    addIssue(issues, CONTRACT_ERROR_CODES.INVALID_ENUM, `${path}.exclude_group`, `${path}.exclude_group: expected one of: ${Object.keys(MODEL_GROUPS).join(', ')}`, ruleId);
   }
   for (const field of ['include', 'exclude']) {
     if (!Object.hasOwn(cond, field)) continue;
@@ -1624,7 +1639,7 @@ const DELIVERY_ALLOWED = new Set([
 ]);
 const INPUT_REWRITE_ALLOWED = new Set(['before_sha256', 'after_sha256', 'summary']);
 const RESPONSE_ALLOWED = new Set([
-  'status', 'expected_within_turns', 'observed_at_turn',
+  'status', 'expected_within_turns', 'observed_at_turn', 'interrupted_at_turn',
   'turns_after_delivery', 'deadline_turn', 'cleared_finish_gate', 'detail',
 ]);
 const COST_ALLOWED = new Set(['direct', 'total']);
@@ -1846,6 +1861,7 @@ export function validateRecord(record) {
       }
       if (Object.hasOwn(r, 'expected_within_turns')) checkNullableNumber(r.expected_within_turns, 1, Number.MAX_SAFE_INTEGER, true, `${rp}.expected_within_turns`, issues);
       if (Object.hasOwn(r, 'observed_at_turn')) checkNullableNumber(r.observed_at_turn, 0, Number.MAX_SAFE_INTEGER, true, `${rp}.observed_at_turn`, issues);
+      if (Object.hasOwn(r, 'interrupted_at_turn')) checkNullableNumber(r.interrupted_at_turn, 0, Number.MAX_SAFE_INTEGER, true, `${rp}.interrupted_at_turn`, issues);
       if (Object.hasOwn(r, 'turns_after_delivery')) checkNullableNumber(r.turns_after_delivery, 0, Number.MAX_SAFE_INTEGER, true, `${rp}.turns_after_delivery`, issues);
       if (Object.hasOwn(r, 'deadline_turn')) checkNullableNumber(r.deadline_turn, 0, Number.MAX_SAFE_INTEGER, true, `${rp}.deadline_turn`, issues);
       if (Object.hasOwn(r, 'cleared_finish_gate') && typeof r.cleared_finish_gate !== 'boolean') {

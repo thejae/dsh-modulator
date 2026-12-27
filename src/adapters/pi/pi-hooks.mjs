@@ -20,8 +20,11 @@ import {
   readFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { stackFileFacts } from '../stack-signals.mjs';
+import { frameworkFacts } from '../framework-context.mjs';
 import { canonicalizeRepoPath, withStoreLock } from '../../packs/local-files.mjs';
 import {
+  ISOLATED_REVIEW_PHASE,
   ROLE_SET,
   RUN_MODE_SET,
   SCHEMA_VERSIONS,
@@ -42,14 +45,17 @@ import {
 } from './observations.mjs';
 import { citesSource, describeFinding, findingsToAnswer, quotesRequirement, REVIEW_OPT_OUT_REASON, withoutFindingDetails } from './isolated-review.mjs';
 import { reviewFinishFields } from './spawn-review.mjs';
+import { formatReplayMessage, formatWitnessMessage, oneLine } from './witness.mjs';
 import { createStackSession, finishStackEvidence } from '../stack-session.mjs';
 import { RE_SHELL_REWRITE, SHELL_TOOLS } from '../../detectors/helpers.mjs';
 import { powerShellToPosix, readPowerShellResult } from '../../shell-command.mjs';
 import { PARENT_LIMIT_REASONS, describeUnresolvedChecks } from '../unresolved-checks.mjs';
+import { formatModulatorNotes } from '../reminder-format.mjs';
 
 const RE_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const RE_PHASE = /^[a-z0-9][a-z0-9._:-]{0,63}$/;
 const CUT_OFF_ENTRY = 'modulator-cut-off-reply';
+export const REMINDER_MESSAGE_TYPE = 'modulator-reminder';
 const MAX_CUT_OFF_CONTINUATIONS = 2; // Per session. Each one is an extra paid request.
 // Pi reports a stopped command only as the last line of an error without an exit code.
 const RE_COMMAND_TIMED_OUT = /(?:^|\n)Command timed out after [\d.]+ seconds(?:\. The shell exited with code [^\n]*)?$/;
@@ -240,6 +246,19 @@ function startMessages(entries = []) {
       ? [entry.details] : []);
 }
 
+/** What can hold a reminder in a list of Pi session entries: the tool results and the start messages. */
+function reminderCarriers(entries) {
+  return new Set([
+    ...startMessages(entries).map(({ role }) => `start:${role}`),
+    ...entries.flatMap(({ type, customType, details, message }) => {
+      if (type === 'custom_message' && customType === REMINDER_MESSAGE_TYPE && Array.isArray(details?.call_ids)) {
+        return details.call_ids.map((id) => `steer:${boundedCallId(id)}`);
+      }
+      return type === 'message' && message.role === 'toolResult' ? [`call:${boundedCallId(message.toolCallId)}`] : [];
+    }),
+  ]);
+}
+
 // A shared prefix must not merge two long provider call IDs.
 export function boundedCallId(id) {
   const value = String(id);
@@ -336,9 +355,9 @@ function formatModelLabel(model) {
   return 'unknown-model';
 }
 
-function defaultPhaseForRole(role) {
+function defaultPhaseForRole(role, reviewDepth = 0) {
   if (role === 'build') return 'build-1';
-  if (role === 'review') return 'review-1';
+  if (role === 'review') return reviewDepth > 0 ? ISOLATED_REVIEW_PHASE : 'review-1';
   return 'chat';
 }
 
@@ -400,9 +419,13 @@ export function createPiHookController({
   onEvent = null,
   onDelivery = null,
   onFinishResult = null,
+  onUserSteer = null,
   rejectionHelp = 'Call modulator_complete_build with rejected_findings. For a requirement conflict, use { "finding": <number>, "requirement": "<exact words from the spec or the user>" }. For a factual error, use { "finding": <number>, "evidence": "<path>:<line>: <exact source text, 8+ characters>" }. The user must verify your interpretation.',
   // Null where every repair is reviewed again, so that the builder need not list its fixes.
   fixHelp = 'If you had several findings to answer, list the numbers of the ones you fixed in fixed_findings when you call modulator_complete_build.',
+  secondLookRunner = null, // Asks another model once where a reviewed build may still be wrong.
+  // Runs executable checks by other models: { models, replacesReview, search(params), replay(found, params) }.
+  witness = null,
   onReviewSkipped = (message) => process.stderr.write(`modulator: ${message}\n`),
   onWarning = onReviewSkipped,
 } = {}) {
@@ -424,7 +447,7 @@ export function createPiHookController({
   let sessionCwd = cwd;
   let sessionId = sanitizeSessionId('pi-session');
   let role = ROLE_SET.has(initialRole) ? initialRole : 'chat';
-  let phase = defaultPhaseForRole(role);
+  let phase = defaultPhaseForRole(role, reviewDepth);
   let model = 'unknown-model';
   let startedAtMs = clock();
   let turn = 0;
@@ -443,16 +466,27 @@ export function createPiHookController({
   let turnCallIndex = 0;
   let plannedTurnCallCount = 1;
   let pendingTurnTailMessages = [];
+  let pendingUserSteerMessages = [];
   // Role to the IDs of its start rules in the system prompt.
   let systemPromptRules = new Map();
+  // The start event of a reload or resume that found this role's start rules in an earlier message.
+  let inheritedStart = null;
   // Roles that need no message with start rules, for example because they have none.
   let startedRoles = new Set();
   let pendingUsage = {};
+  let compactedReminders = []; // Events whose reminders a compaction removed. The next event reports them.
   let startMetadata = {};
   let engineMode = null;
   let cancellationRecorded = false;
   // The review whose findings the builder has not answered yet.
   let openReview = null;
+  let answeredReview = null; // How the builder answered a review, kept while a second look is open.
+  let secondLookUsed = false; // Once per session, whatever came of it.
+  let extraCheckAbort = null; // Stops the second look or witness check that is running.
+  let nextWitnessModel = 0; // Each model looks for witnesses once per session.
+  let openWitnesses = null; // Keep all frozen probes for replay and the latest failures for an unchanged finish.
+  let witnessSearched = false; // A search ran since the last accepted finish.
+  let witnessedChange; // The change that finish accepted.
   let lastReviewFailure = null;
   let finalMessage = null; // The last assistant message. Settling does not receive it.
   let verdictRefused = false; // The completion tool refused a verdict and has not accepted one since.
@@ -499,6 +533,8 @@ export function createPiHookController({
     if (Object.keys(pendingUsage).length) event.usage = pendingUsage;
     else delete event.usage;
     pendingUsage = {};
+    if (compactedReminders.length) event.compacted_reminders = compactedReminders;
+    compactedReminders = [];
     if (event.review_result) event.review_result = withoutFindingDetails(event.review_result);
     const check = validateEvent(event);
     if (!check.ok) {
@@ -548,6 +584,24 @@ export function createPiHookController({
     if (!Object.keys(adapter.getStartPrefixSections(sessionId)).length) systemPromptRules.clear();
     pendingTurnTailMessages = [];
     adapter.abortInFlightReviews(sessionId, new Error(reason));
+    extraCheckAbort?.abort();
+  }
+
+  /** Delete the probes of the open witness check. */
+  function dropWitnesses() {
+    openWitnesses?.found.dispose();
+    openWitnesses = null;
+  }
+
+  /** Stop a running second look or witness check, and delete its files. */
+  function endExtraChecks() {
+    extraCheckAbort?.abort();
+    dropWitnesses();
+  }
+
+  /** Extra checks by other models run only in an active build that is not itself a review. */
+  function allowsExtraChecks() {
+    return role === 'build' && adapter.getMode() === 'active' && adapter.getAllowReviewCalls() && !(startMetadata.review_depth > 0);
   }
 
   function formatStatusLine() {
@@ -655,7 +709,7 @@ export function createPiHookController({
       };
     }
     role = next;
-    phase = defaultPhaseForRole(role);
+    phase = defaultPhaseForRole(role, reviewDepth);
     verdictRefused = false;
     if (role === 'build' && pausedAt) {
       const now = markHead(sessionCwd);
@@ -689,7 +743,7 @@ export function createPiHookController({
 
     if (event.role && ROLE_SET.has(event.role)) {
       role = event.role;
-      phase = defaultPhaseForRole(role);
+      phase = defaultPhaseForRole(role, reviewDepth);
     }
     if (event.phase) phase = sanitizePhase(event.phase, phase);
     if (event.mode && RUN_MODE_SET.has(event.mode)) {
@@ -704,10 +758,17 @@ export function createPiHookController({
     turn = 0;
     seq = Math.max(nextSessionSeq.get(sessionId) ?? 0, started ? 0 : (Number.isSafeInteger(initialSeq) && initialSeq >= 0 ? initialSeq : 0));
     pendingUsage = {};
+    compactedReminders = [];
     cancellationRecorded = false;
     repairRound = 0;
     reviewRound = 0;
     openReview = null;
+    answeredReview = null;
+    secondLookUsed = false;
+    dropWitnesses();
+    nextWitnessModel = 0;
+    witnessSearched = false;
+    witnessedChange = undefined;
     lastReviewFailure = null;
     finalMessage = null;
     verdictRefused = false;
@@ -723,6 +784,7 @@ export function createPiHookController({
     plannedTurnCallCount = 1;
     pendingTurnTailMessages = [];
     startedRoles = new Set();
+    inheritedStart = null;
     systemPromptRules = new Map(adapter.getMode() === 'active' ? [[role, new Set()]] : []);
     openCalls.clear();
     adapter.resetSession(sessionId, sessionCwd);
@@ -740,11 +802,18 @@ export function createPiHookController({
       return { started: true, mode: 'off', event: null, decision: null, outcomes: [] };
     }
 
+    return emitSessionStart(currentMode, ctx, event.facts);
+  }
+
+  /** Emit the start of the session or of a new mode, without rules that a visible start message already has. */
+  async function emitSessionStart(currentMode, ctx, facts) {
     // The start message of an earlier run or pack reload can still be in the conversation.
-    const sent = startMessages(ctx.sessionManager?.buildContextEntries?.()).filter(message => message.role === role);
-    return emitStart(currentMode, ctx, {
-      facts: event.facts, delivery: { sentStartRules: new Set(sent.flatMap(message => message.rule_ids)) },
+    const sent = startMessages(ctx?.sessionManager?.buildContextEntries?.()).filter(message => message.role === role);
+    const result = await emitStart(currentMode, ctx, {
+      facts, delivery: { sentStartRules: new Set(sent.flatMap(message => message.rule_ids)) },
     });
+    if (sent.length) inheritedStart = { role, seq: result.event.seq };
+    return result;
   }
 
   // The v2 event contract carries mode only on start. Re-entering a mode
@@ -807,16 +876,16 @@ export function createPiHookController({
    */
   async function startSwitchedRole(ctx) {
     const brief = role === 'review' ? reviewBrief : null;
-    if (!started || role === 'chat' || startedRoles.has(role) || (systemPromptRules.has(role) && !brief)) return null;
-    // Unlike the context, the branch keeps a message that a compaction summarized.
-    const branch = ctx.sessionManager?.getBranch?.();
-    if (startMessages(branch).some(message => message.role === role)) return null;
+    const inSystemPrompt = systemPromptRules.has(role) && inheritedStart?.role !== role;
+    if (!started || role === 'chat' || startedRoles.has(role) || (inSystemPrompt && !brief)) return null;
+    const context = ctx.sessionManager?.buildContextEntries?.();
+    if (startMessages(context).some(message => message.role === role)) return null;
     const { outcomes, messages } = await emitStart(adapter.getMode(), ctx, {
       facts: brief ? { review_brief: brief() } : null,
       delivery: { startAsMessage: true, sentStartRules: systemPromptRules.get(role) },
     });
-    // Pi saves the message only when the run starts, so with a branch an aborted run gets it again.
-    if (!messages.length || !branch) startedRoles.add(role);
+    // Pi saves the message only when the run starts, so with a session an aborted run gets it again.
+    if (!messages.length || !context) startedRoles.add(role);
     if (!messages.length) return null;
     return {
       customType: START_MESSAGE_TYPE,
@@ -824,6 +893,29 @@ export function createPiHookController({
       display: false,
       details: { role, rule_ids: outcomes.filter(({ status }) => status === 'delivered').map(({ rule_id }) => rule_id) },
     };
+  }
+
+  /**
+   * Find the reminders that a compaction removed from the context. The rules can send them again at their
+   * next trigger. A copy that Pi has not saved, for example because the call still runs, is not lost.
+   * Reminders in the system prompt survive a compaction.
+   */
+  function onSessionCompact(_event = {}, { sessionManager } = {}) {
+    if (!started || !sessionManager?.buildContextEntries) return;
+    const saved = reminderCarriers(sessionManager.getEntries());
+    const inContext = reminderCarriers(sessionManager.buildContextEntries());
+    const isLost = carrier => saved.has(carrier) && !inContext.has(carrier);
+    const lost = engine.getRecords().filter(({ session_id, role: from, opportunity, delivery }) => {
+      if (session_id !== sessionId || opportunity.action_type !== 'tell' || delivery.prompt_position === 'start_prefix' ||
+          !['proposed', 'delivered'].includes(delivery.status)) return false;
+      const callCarrier = typeof onUserSteer === 'function' ? `steer:${opportunity.call_id}` : `call:${opportunity.call_id}`;
+      return isLost(opportunity.event_type === 'start' ? `start:${from}` : callCarrier);
+    });
+    const seqs = lost.map(({ opportunity }) => opportunity.seq);
+    if (inheritedStart && isLost(`start:${inheritedStart.role}`)) seqs.push(inheritedStart.seq);
+    compactedReminders = [...new Set(seqs)];
+    adapter.forgetStartRules(sessionId, compactedReminders);
+    startedRoles.clear();
   }
 
   /**
@@ -842,6 +934,7 @@ export function createPiHookController({
     const history = events.filter(event => event.type !== 'start');
     const lastChangeIndex = history.lastIndexOf(lastChange);
     const diffs = [];
+    const seqs = new Map(); // Saved sequence number to the one in this run.
     let readCurrentDiff = false;
     for (const [index, saved] of history.entries()) {
       // Earlier cost and time do not count toward this run's limits.
@@ -866,6 +959,10 @@ export function createPiHookController({
       }
       event.session_id = sessionId;
       event.seq = nextSeq();
+      seqs.set(saved.seq, event.seq);
+      if (event.compacted_reminders) {
+        event.compacted_reminders = event.compacted_reminders.flatMap(seq => seqs.get(seq) ?? []);
+      }
       recordAndValidateEvent(event);
       const { actions } = engine.evaluate(event);
       const reviewRan = history[index + 1]?.review_result;
@@ -939,7 +1036,7 @@ export function createPiHookController({
       }
       adapter.setMode(verb);
       if (started && verb !== 'off' && engineMode !== verb) {
-        await emitStart(verb, ctx);
+        await emitSessionStart(verb, ctx);
       }
       updateUiStatus(ctx);
       ctx?.ui?.notify?.(`modulator: mode set to ${verb}`, 'info');
@@ -1028,6 +1125,14 @@ export function createPiHookController({
 
   function onTurnEnd() {
     plannedTurnCallCount = 1;
+    if (pendingUserSteerMessages.length > 0 && adapter.getMode() === 'active' && typeof onUserSteer === 'function') {
+      const queued = pendingUserSteerMessages.splice(0);
+      const content = formatModulatorNotes(queued.map((item) => item.text));
+      const callIds = [...new Set(queued.map((item) => item.callId).filter(Boolean))];
+      onUserSteer(content, { call_ids: callIds });
+    } else {
+      pendingUserSteerMessages.length = 0;
+    }
   }
 
   // Pi returns a blocked call as an immediate error and skips tool_result.
@@ -1232,7 +1337,11 @@ export function createPiHookController({
       // A later commit removes these paths from the working tree diff at finish.
       includeGit: trackShellEdits && role === 'build' && SHELL_TOOLS.has(toolName) &&
         !isError && !cancelled && RE_SHELL_REWRITE.test(checked.command ?? ''),
-      extraFacts: shellFact(),
+      extraFacts: {
+        ...shellFact(),
+        ...frameworkFacts(engine, sessionCwd, role, toolName, pathVal, model),
+        ...stackFileFacts(engine, sessionCwd, role, toolName, pathVal, inputObj, model),
+      },
       ...stackSession.contexts(tracked?.startDigests, exitCode, checked.exitCode),
     });
 
@@ -1273,6 +1382,7 @@ export function createPiHookController({
         text: rawText,
         content: originalContent,
         isError,
+        keepText: event.keepText === true,
       },
     });
 
@@ -1287,8 +1397,16 @@ export function createPiHookController({
     const pendingCallNotes = settleTells(callId);
     const allNotes = [...pendingCallNotes, ...deliveryCtx.appendedToolNotes];
     const wasTransformed = Boolean(deliveryCtx.toolResult?.transformed);
+    const deliverViaSteer = typeof onUserSteer === 'function';
+    const toolNotes = deliverViaSteer ? [] : allNotes;
 
-    if (!wasTransformed && allNotes.length === 0) {
+    if (deliverViaSteer && allNotes.length > 0) {
+      for (const text of allNotes) {
+        pendingUserSteerMessages.push({ text, callId });
+      }
+    }
+
+    if (!wasTransformed && toolNotes.length === 0) {
       return undefined;
     }
 
@@ -1298,7 +1416,7 @@ export function createPiHookController({
 
     const finalContent = [
       ...baseContent,
-      ...allNotes.map((text) => ({ type: 'text', text })),
+      ...toolNotes.map((text) => ({ type: 'text', text })),
     ];
 
     const existingDetails =
@@ -1366,7 +1484,10 @@ export function createPiHookController({
     const finishEvidence = finishStackEvidence;
 
     function recordAccepted(attempt, reason) {
-      if (role === 'build') openReview = null;
+      if (role === 'build') {
+        openReview = null;
+        dropWitnesses();
+      }
       const accepted = recordAndValidateEvent({
         schema_version: SCHEMA_VERSIONS.EVENT,
         session_id: sessionId, phase, role, turn, seq: nextSeq(),
@@ -1394,6 +1515,8 @@ export function createPiHookController({
       return { accepted: true, refused: false, chatBypass: true, event: acceptedEvent };
     }
 
+    // Witnesses come from another model and from running code, so a review by the build's own model adds little.
+    const witnessReplacesReview = Boolean(witness?.replacesReview) && allowsExtraChecks();
     const observations = captureObservationsForEvent({
       cwd: sessionCwd,
       eventType: 'finish',
@@ -1404,7 +1527,7 @@ export function createPiHookController({
       diffReads,
       extraFacts: {
         ...(event.review_brief ? { review_brief: event.review_brief } : {}),
-        ...(adapter.getAllowReviewCalls() ? {} : { reviews_disabled: true }),
+        ...(adapter.getAllowReviewCalls() && !witnessReplacesReview ? {} : { reviews_disabled: true }),
         session_folder: resolveInsideCheckout(checkoutRoot(sessionCwd), sessionCwd, { literal: true }).relPath,
         ...shellFact(),
       },
@@ -1524,6 +1647,10 @@ export function createPiHookController({
         await evaluateAndDeliver(reviewEvent, verdictCtx);
 
         if (!verdictCtx.finishRefusal && !reviewOut.needsRepair && rr.verdict === 'pass') {
+          const rejected = event.rejected_findings?.length || openReview?.rejected.length;
+          const held = (rejected ? null : await takeSecondLook(event, ctx, decision, observations.git)) ??
+            await takeWitnesses(event, ctx, decision, observations.git);
+          if (held) return { ...held, reviewResult: rr, decision, outcomes };
           recordAccepted(observations);
           return {
             accepted: true,
@@ -1594,24 +1721,181 @@ export function createPiHookController({
       pendingTurnTailMessages.push(...deliveryCtx.turnTailMessages);
     }
 
+    const lookDue = witnessReplacesReview ? currentChange(observations.git) !== null
+      : answer?.changedSinceReview && !answer.rejectedFindings.length;
+    const reviewAnswer = answer ?? answeredReview;
+    const held = (lookDue ? await takeSecondLook(event, ctx, decision, observations.git) : null) ??
+      await takeWitnesses(event, ctx, decision, observations.git);
+    if (held) {
+      answeredReview = reviewAnswer;
+      return { ...held, decision, outcomes };
+    }
+    answeredReview = null;
+
     // One rule may have hit its own limit while another was still eligible.
-    const reviewsDisabled = observations.facts?.reviews_disabled === true;
+    const reviewsDisabled = observations.facts?.reviews_disabled === true && !witnessReplacesReview;
     const optedOut = role === 'build' && reviewsDisabled && decision.records?.some(rec =>
       isSuppressedReview(rec) && rec.decision.suppression_reason === 'rule_disabled');
     // The quoted requirements stay out of the event log, like the spec itself.
     recordAccepted(observations, answer?.rejectedFindings.length
       ? `Builder rejected review findings: ${answer.rejectedFindings.map(r => r.number).join(', ')}`
       : optedOut ? REVIEW_OPT_OUT_REASON : undefined);
-    const reviewSkipReason = reviewsDisabled ? null : describeSkippedReview(decision);
+    const reviewSkipReason = witnessReplacesReview ? describeSkippedWitnesses(decision, observations.git)
+      : reviewsDisabled ? null : describeSkippedReview(decision);
     return {
       accepted: true,
       refused: false,
       ...(optedOut ? { reviewSkipped: true, reason: REVIEW_OPT_OUT_REASON, reviewResult: null } : {}),
       ...(reviewSkipReason ? { reviewSkipReason } : {}),
-      ...answer,
+      ...reviewAnswer,
       decision,
       outcomes,
     };
+  }
+
+  /**
+   * Run a check by another model within the limits of the build. `run` gets the project, the time left and
+   * a signal, and resolves to a result or to `{ skipped }`. Returns that, or `{ stop }` with the finish
+   * result if the build was cancelled, or `{ ended: true }` if the check no longer applies.
+   */
+  async function runExtraCheck(name, event, ctx, git, run) {
+    const limits = caps.budgets?.parent_task_limits ?? {};
+    const maxSpendUsd = limits.max_spend_usd ?? Infinity;
+    const accounting = adapter.getSessionAccounting(sessionId);
+    const spentUsd = accounting.spentUsd + (pendingUsage.spend_usd ?? 0);
+    if (spentUsd >= maxSpendUsd) return { skipped: 'the spending limit was reached' };
+
+    const session = sessionId;
+    const finishSignal = event.signal ?? ctx.signal ?? null;
+    const ownAbort = new AbortController();
+    extraCheckAbort = ownAbort;
+    let result;
+    try {
+      result = await run({
+        root: checkoutRoot(sessionCwd),
+        baseSha: git?.review_base_sha ?? null,
+        buildModel: model,
+        remainingMs: (maxElapsedMs ?? Infinity) - Math.max(elapsedMs(), accounting.spentMs),
+        signal: finishSignal ? AbortSignal.any([finishSignal, ownAbort.signal]) : ownAbort.signal,
+      });
+    } catch (error) {
+      result = { skipped: String(error?.message ?? error) };
+    } finally {
+      extraCheckAbort = null;
+    }
+    if (sessionId !== session) return { stop: { accepted: false, refused: true, reason: `Session changed during the ${name}` } };
+    // Charged to the build with its next event.
+    if (limits.charge_reviews_and_retries !== false) addUsage(result?.usage);
+    if (cancellationRecorded || finishSignal?.aborted) {
+      return { stop: { accepted: false, refused: true, reason: `Cancelled during the ${name}` } };
+    }
+    if (!result || ownAbort.signal.aborted || adapter.getMode() !== 'active' || role !== 'build') return { ended: true };
+    if (!result.skipped && spentUsd + (result.usage?.spend_usd ?? 0) >= maxSpendUsd) return { skipped: 'it reached the spending limit' };
+    return result;
+  }
+
+  function tellCheckSkipped(name, reason, ctx) {
+    warnUser(`The ${name} was skipped: ${reason.replace(/\s+/g, ' ').slice(0, 500)}.`, ctx);
+  }
+
+  /**
+   * Ask the second model once where the reviewed change may still be wrong. Resolves to a result
+   * that sends its picks to the builder, or to null when the build can end. A second look that
+   * fails or finds nothing never holds a build that passed.
+   */
+  async function takeSecondLook(event, ctx, decision, git) {
+    if (!secondLookRunner || secondLookUsed || !allowsExtraChecks() || decision.remaining_gaps?.length) return null;
+    secondLookUsed = true;
+    const look = await runExtraCheck('second look', event, ctx, git, secondLookRunner);
+    if (look.stop) return look.stop;
+    if (look.ended) return null;
+    if (!look.message) {
+      tellCheckSkipped('second look', look.skipped ?? 'it gave no answer', ctx);
+      return null;
+    }
+
+    openReview = null;
+    phase = 'second-look';
+    updateUiStatus(ctx);
+    return {
+      accepted: false, refused: true, reason: look.message,
+      secondLook: { model: look.model, mode: look.mode, picks: look.picks },
+    };
+  }
+
+  /**
+   * Give the builder the counterexamples that other models found and Modulator confirmed. After its
+   * repair, run the same probes again: one that still fails holds the build once more, and only once.
+   * Then the next model looks at the result. Resolves to a result that holds the build, or to null
+   * when it can end. A search that fails or finds nothing never holds a build that passed.
+   */
+  async function takeWitnesses(event, ctx, decision, git) {
+    if (!witness || !allowsExtraChecks() || decision.remaining_gaps?.length) return null;
+    const change = currentChange(git);
+    const hold = (reason, { model: by, witnesses }, replay) => {
+      openReview = null;
+      phase = 'witness';
+      updateUiStatus(ctx);
+      return {
+        accepted: false, refused: true, reason,
+        witness: {
+          model: by, replay,
+          witnesses: witnesses.map(({ section, quote, summary, runCmd, run }) => ({ section, quote, summary, command: runCmd, status: run.status })),
+        },
+      };
+    };
+
+    if (openWitnesses) {
+      const { found, retried } = openWitnesses;
+      let failing = openWitnesses.failing;
+      // Without a change since the last message, the result is known and the builder made its decision.
+      if (change !== openWitnesses.change) {
+        const replay = await runExtraCheck('witness replay', event, ctx, git, params => witness.replay(found, params));
+        if (replay.stop) return replay.stop;
+        if (replay.skipped) tellCheckSkipped('witness replay', replay.skipped, ctx);
+        failing = replay.witnesses ?? [];
+        if (failing.length && !retried) {
+          openWitnesses.retried = true;
+          openWitnesses.change = change;
+          openWitnesses.failing = failing;
+          return hold(formatReplayMessage({ witnesses: failing }, found.witnesses.length), { model: found.model, witnesses: failing }, true);
+        }
+      }
+      if (failing.length) {
+        warnUser(`The agent finished although these probes of ${found.model} still fail. Check whether the task requires what they expect: ${
+          failing.map(({ summary, runCmd }) => oneLine(summary || runCmd, 300)).join(' | ')}`, ctx);
+      }
+      dropWitnesses();
+    }
+
+    while (change !== null && allowsExtraChecks() && nextWitnessModel < witness.models.length) {
+      const reference = witness.models[nextWitnessModel++];
+      let found;
+      const result = await runExtraCheck('witness check', event, ctx, git, async params => {
+        found = await witness.search({ ...params, model: reference });
+        return found;
+      });
+      // A duplicate returns null. It cannot cover a later build after a session reload.
+      if (found !== null) witnessSearched = true;
+      if (result.witnesses?.length) {
+        openWitnesses = { found: result, failing: result.witnesses, change, retried: false };
+        return hold(formatWitnessMessage(result), result, false);
+      }
+      found?.dispose?.();
+      if (result.stop) return result.stop;
+      if (result.skipped) tellCheckSkipped(`witness check by ${reference}`, result.skipped, ctx);
+    }
+    return null;
+  }
+
+  /** Explain why an accepted change got neither a witness check nor the review that it replaces. */
+  function describeSkippedWitnesses(decision, git) {
+    const change = currentChange(git);
+    const covered = witnessSearched || change === null || change === witnessedChange;
+    witnessSearched = false;
+    if (decision.remaining_gaps?.length && !covered) return 'finish checks are still unresolved';
+    witnessedChange = change;
+    return covered ? null : 'each witness model checks only one build per session';
   }
 
   function unanswered(result, reviewedDiff) {
@@ -1869,9 +2153,12 @@ export function createPiHookController({
     pi.on('session_start', (event, ctx) => onSessionStart(event, ctx));
     pi.on('session_shutdown', () => {
       abandonPending('Session ended before delivery');
+      endExtraChecks();
+      pendingUserSteerMessages.length = 0;
       openCalls.clear();
       started = false;
     });
+    pi.on('session_compact', (event, ctx) => onSessionCompact(event, ctx));
     pi.on('model_select', (event, ctx) => onModelSelect(event, ctx));
     pi.on('input', (event, ctx) => onInput(event, ctx));
     pi.on('before_agent_start', (event, ctx) => onBeforeAgentStart(event, ctx));
@@ -1905,6 +2192,7 @@ export function createPiHookController({
   return {
     attachToPi,
     onSessionStart,
+    onSessionCompact,
     restore,
     onModelSelect,
     onInput,
@@ -1918,6 +2206,7 @@ export function createPiHookController({
     onAgentBeforeSettle,
     onCancelOrTimeout,
     handleCommand,
+    endExtraChecks,
     getState() {
       return {
         sessionId,

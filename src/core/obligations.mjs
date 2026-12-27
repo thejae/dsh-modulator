@@ -30,6 +30,14 @@ function parseDetectorOutcome(raw) {
   return { matched: false, unknown: false, unmeasured: false, detail: null };
 }
 
+function markInterrupted(rec, reasons, turn) {
+  // A later cancellation must not date an earlier gap whose timing is unknown.
+  if (!hasInterruptingReason(rec.trace) && rec.response.status !== 'unknown') {
+    rec.response.interrupted_at_turn = turn;
+  }
+  mergeTraceIncompleteReasons(rec.trace, reasons);
+}
+
 function updateLinkedRecords(obligation, recordStore, saveRecord, mutator) {
   for (const recordId of obligation.linkedRecordIds) {
     const rec = recordStore.get(recordId);
@@ -120,6 +128,7 @@ export function armOrResetObligation({
     call_id: event.call_id ?? null,
     tool: event.tool ?? null,
     path: event.path ?? null,
+    real_path: event.observations?.facts?.real_path ?? null,
     command: detectorOrigin?.command ?? event.command ?? null,
     diff_sha256: originDiff,
     revision_sha256: originRevision,
@@ -381,7 +390,7 @@ export function evaluateObligationsForEvent({
       if (hasMissingObs) reasons.push('missing_observations');
       obl.sawUnknown ||= hasMissingObs;
       updateLinkedRecords(obl, recordStore, saveRecord, (rec) => {
-        mergeTraceIncompleteReasons(rec.trace, reasons);
+        markInterrupted(rec, reasons, event.turn);
         rec.response.status = obl.sawUnknown ? 'unknown' : 'incomplete';
         rec.response.cleared_finish_gate = false;
         rec.response.detail = hasMissingObs
@@ -487,7 +496,7 @@ export function finalizeObligationsOnFinish({
 
     updateLinkedRecords(obl, recordStore, saveRecord, (rec) => {
       if (traceReasons.length > 0) {
-        mergeTraceIncompleteReasons(rec.trace, traceReasons);
+        markInterrupted(rec, traceReasons, event.turn);
         const useUnknown = hasMissingObs || obl.sawUnknown;
         rec.response.status = useUnknown ? 'unknown' : 'incomplete';
         rec.response.cleared_finish_gate = false;

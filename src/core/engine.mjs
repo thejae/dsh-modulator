@@ -20,7 +20,10 @@ import {
   validateRulePack,
   validateRulePacksForActivation,
 } from '../contracts/index.mjs';
+import { META_UV_EXPLICIT_POLICY_TELL, resolveFamilyPolicy } from '../config/family-policy.mjs';
+import { profileRules } from './model-profiles.mjs';
 import { timingRules, resolveYokedMessages } from './timing.mjs';
+import { checkMicroPlan, microArm } from './micro.mjs';
 import {
   resolveFinishCandidates,
   resolveStartCandidates,
@@ -44,6 +47,7 @@ import {
   buildTraceForEvent,
   createDetectorStateView,
   createSessionState,
+  estimateTokens,
   getOrCreateRuleState,
   hasInterruptingReason,
   updateSessionFromEvent,
@@ -142,7 +146,9 @@ function evaluateRuleTrigger(resolvedRule, event, session, registry, obligations
 
   if (w.path) {
     const pats = Array.isArray(w.path) ? w.path : [w.path];
-    if (!event.path || !pats.some((p) => globMatch(p, event.path))) return { matched: false };
+    // A file behind a link has two names in the project. A rule can use either.
+    const paths = [event.path, event.observations?.facts?.real_path].filter(Boolean);
+    if (!paths.some((path) => pats.some((p) => globMatch(p, path)))) return { matched: false };
   }
 
   if (w.command) {
@@ -319,7 +325,10 @@ function normalizeSilentObserverRules({
  *   silentObserverRules?: Array<import('../contracts/types.mjs').RuleDefinition | Partial<import('../contracts/types.mjs').ResolvedRule>>,
  *   silentObserverPacks?: import('../contracts/types.mjs').RulePack[],
  *   silentRuleIds?: string[],
+ *   modelProfiles?: object[], // Validated, host- and context-selected profiles
  *   timingStudy?: {arm: string, queue: object[]},
+ *   microRandomize?: {seed: string, rules: object, onAssign?: (row: object) => void}, // See micro.mjs
+ *   familyPolicyEnv?: Record<string, string | undefined>,
  *   recordSink?: import('../contracts/types.mjs').RecordSinkInterface | null,
  * }} options
  */
@@ -334,7 +343,10 @@ export function createEngine({
   silentObserverRules = [],
   silentObserverPacks = [],
   silentRuleIds = [],
+  modelProfiles = [],
   timingStudy = null,
+  microRandomize = null,
+  familyPolicyEnv = undefined,
   recordSink = null,
 } = {}) {
   if (mode !== undefined && !VALID_ENGINE_MODES.has(mode)) {
@@ -363,9 +375,16 @@ export function createEngine({
     throw new Error(`Engine activation failed:\n- ${activation.errors.join('\n- ')}`);
   }
 
+  if (microRandomize && timingStudy) throw new Error('microRandomize cannot run inside a timing study');
+  // A study may raise a session limit so that one session yields more decision points.
+  const microRules = microRandomize && checkMicroPlan(microRandomize, activation.activeRules).rules;
+  if (microRules && silentRuleIds.some(id => microRules[id])) throw new Error('microRandomize cannot draw a silent rule');
+  const withStudyLimit = (resolved) => (microRules[resolved.rule.id]?.limit
+    ? { ...resolved, rule: { ...resolved.rule, limit: { ...resolved.rule.limit, ...microRules[resolved.rule.id].limit } } }
+    : resolved);
   const rules = timingStudy
     ? timingRules(activation.activeRules, timingStudy.arm === 't2-live-facts')
-    : activation.activeRules;
+    : microRules ? activation.activeRules.map(withStudyLimit) : activation.activeRules;
   const observeOnly = ['t0-none', 't1-upfront', 't4-yoked-reminder'].includes(timingStudy?.arm);
   const yokedRules = timingStudy?.arm === 't4-yoked-reminder'
     ? new Map(rules.map(r => [r.rule.id, r])) : null;
@@ -379,8 +398,45 @@ export function createEngine({
     skipUnapprovedTeamPacks,
   });
 
+  const reminders = timingStudy || !modelProfiles.length ? [] : profileRules(structuredClone(modelProfiles), {
+    registry, capabilities,
+    blocked: new Set([...disabledRules, ...silentRuleIds, ...activation.explain.map(r => r.rule_id),
+      ...observerRules.map(r => r.rule.id)]),
+  });
   const budgets = mergeBudgets(capabilities.budgets);
   const conflictResolution = mergeConflictResolution(capabilities.conflict_resolution);
+
+  /**
+   * Apply a compaction. Once no copy of a rule's reminder is left in the context, its limit and cooldown
+   * start again. Only `tell` rules have reminders, so refusals, reviews and open checks keep their state.
+   */
+  function forgetReminders(session, seqs) {
+    for (const seq of seqs) session.compactedReminders.add(seq);
+    const selected = [...records.values()].filter(({ session_id, opportunity, decision }) =>
+      session_id === session.sessionId && opportunity.action_type === 'tell' && decision.status === 'selected');
+    const isObserver = (rec) => observerRecords.has(rec.record_id);
+    const isCompacted = (rec) => session.compactedReminders.has(rec.opportunity.seq);
+    // The system prompt survives a compaction. Outside active mode nobody can tell where a start rule went.
+    const inSystemPrompt = (rec) => rec.mode === 'active' && rec.delivery.prompt_position === 'start_prefix';
+    const kept = selected.filter((rec) => rec.delivery.status !== 'failed' && (!isCompacted(rec) || inSystemPrompt(rec)));
+    // A failed delivery counts here: after a resume, the text came from an earlier message.
+    for (const rec of selected.filter(isCompacted)) {
+      const { rule_id: ruleId } = rec.opportunity;
+      if (kept.some((other) => other.opportunity.rule_id === ruleId && isObserver(other) === isObserver(rec))) continue;
+      // A withheld reminder has no message to compact. Keep a randomized rule's limits in every arm.
+      if (microRules?.[ruleId]) continue;
+      (isObserver(rec) ? session.observerRuleState : session.ruleState).delete(ruleId);
+    }
+    // The start budget limits the start text in the context. The budget of a turn stays spent.
+    const start = kept.filter((rec) => rec.opportunity.event_type === 'start' && !isObserver(rec));
+    const sum = (count) => start.reduce((total, rec) => total + count(rec.delivery.proposed_bytes), 0);
+    session.startBudgetUsed = {
+      bytes: sum((bytes) => bytes),
+      tokens: sum(estimateTokens),
+      messages: start.length,
+      consumers: start.map((rec) => rec.opportunity.rule_id),
+    };
+  }
 
   function shouldArmExpectation(actionType, status, reason) {
     if (status === 'selected') return true;
@@ -414,6 +470,19 @@ export function createEngine({
   function effectiveModeForSession(session) {
     if (pinnedMode !== undefined) return pinnedMode;
     return session.modeOverride ?? 'active';
+  }
+
+  function resolveEffectiveTellTemplate(resolvedRule, template, session) {
+    if (timingStudy || template === undefined) return template;
+    if (
+      resolvedRule.pack_layer === 'stack' &&
+      resolvedRule.pack_id === 'pathguided-stack-uv' &&
+      resolvedRule.rule.id === 'python-env' &&
+      resolveFamilyPolicy(session.model, { env: familyPolicyEnv ?? process.env }).settings.uv_explicit_policy === true
+    ) {
+      return META_UV_EXPLICIT_POLICY_TELL;
+    }
+    return template;
   }
 
   function saveRecordToMap(targetMap, record) {
@@ -499,6 +568,7 @@ export function createEngine({
     };
     if (obligationArmed) {
       response.expected_within_turns = expectedWithinTurns ?? null;
+      if (interrupted) response.interrupted_at_turn = event.turn;
       if (deadlineTurn !== null && deadlineTurn !== undefined) {
         response.deadline_turn = deadlineTurn;
       }
@@ -617,7 +687,11 @@ export function createEngine({
       const { rule } = resolvedRule;
 
       const info = describeActionForRule(rule, budgets);
-      const rendered = renderTemplateForEvent(info.template, event, trig.detectorFacts);
+      const rendered = renderTemplateForEvent(
+        resolveEffectiveTellTemplate(resolvedRule, info.template, session),
+        event,
+        trig.detectorFacts,
+      );
 
       // Check only this observer rule's own per-rule limits (zero interference with active pack).
       const rs = getOrCreateRuleState(session.observerRuleState, rule.id);
@@ -719,7 +793,7 @@ export function createEngine({
   return {
     version: ENGINE_VERSION,
 
-    evaluate(event) {
+    evaluate(event, { skipModelProfiles = false } = {}) {
       const evCheck = validateEvent(event);
       if (!evCheck.ok) {
         throw new Error(`Invalid event:\n- ${evCheck.errors.join('\n- ')}`);
@@ -729,6 +803,7 @@ export function createEngine({
       updateSessionFromEvent(session, event, {
         chargeReviewsAndRetries: budgets.parent_task_limits.charge_reviews_and_retries !== false,
       });
+      if (event.compacted_reminders) forgetReminders(session, event.compacted_reminders);
 
       const currentMode = effectiveModeForSession(session);
       if (currentMode === 'off') {
@@ -814,16 +889,28 @@ export function createEngine({
           }
 
           const info = describeActionForRule(resolvedRule.rule, budgets);
-          const rendered = renderTemplateForEvent(info.template, event, trig.detectorFacts);
+          const effectiveTemplate = resolveEffectiveTellTemplate(resolvedRule, info.template, session);
+          // A study arm may carry its own wording in place of the template.
+          const studyArm = microRandomize?.rules[resolvedRule.rule.id] && event.type === 'tool_result'
+            ? microArm(microRandomize, event.session_id, resolvedRule.rule.id, event.seq) : undefined;
+          const arms = studyArm && microRandomize.rules[resolvedRule.rule.id].arms;
+          const shipped = renderTemplateForEvent(effectiveTemplate, event, trig.detectorFacts);
+          const rendered = typeof arms?.[studyArm] === 'string'
+            ? renderTemplateForEvent(arms[studyArm], event, trig.detectorFacts) : shipped;
+          // Every arm claims the bytes of the longest wording and shares the shipped text's facts
+          // check. Otherwise the wording could decide whether the reminder is selected at all.
+          const armBytes = !arms ? rendered.bytes : Math.max(shipped.bytes, ...Object.values(arms)
+            .filter(text => typeof text === 'string').map(text => renderTemplateForEvent(text, event, trig.detectorFacts).bytes));
 
           matchedCandidates.push({
             resolvedRule,
-            facts_unavailable: info.action_type === 'tell' && rendered.empty,
+            ...(studyArm ? { studyArm, withhold: arms[studyArm] === null } : {}),
+            facts_unavailable: info.action_type === 'tell' && shipped.empty,
             action_type: info.action_type,
             target: info.target,
             prompt_position: info.prompt_position,
             message: rendered.text,
-            proposed_bytes: rendered.bytes,
+            proposed_bytes: armBytes,
             transform: info.transform,
             transform_params: info.transform_params,
             obligation: null,
@@ -903,6 +990,26 @@ export function createEngine({
         remainingGaps = finishResolution.remainingGaps;
       }
 
+      // Resolve additional reminders last, with only the remaining message
+      // budget. Never rearrange the normal rules or their obligations.
+      if (!skipModelProfiles && reminders.length && (event.type === 'start' || event.type === 'tool_result')) {
+        const candidates = [];
+        for (const resolvedRule of reminders) {
+          if (resolvedRule.profileModel !== session.model) continue;
+          const trig = evaluateRuleTrigger(resolvedRule, event, session, registry);
+          if (!trig.matched) continue;
+          const { rule, escalation } = resolvedRule;
+          const count = session.ruleState.get(rule.id)?.sessionCount ?? 0;
+          const info = describeActionForRule(rule, budgets);
+          const template = escalation && count >= escalation.after ? escalation.tell : info.template;
+          const rendered = renderTemplateForEvent(template, event, trig.detectorFacts);
+          candidates.push({ resolvedRule, ...info, message: rendered.text, proposed_bytes: rendered.bytes,
+            facts_unavailable: rendered.empty, detectorFacts: trig.detectorFacts });
+        }
+        const resolve = event.type === 'start' ? resolveStartCandidates : resolveToolResultCandidates;
+        if (candidates.length) resolvedOutcomes.push(...resolve({ candidates, session, event, budgets, conflictResolution }));
+      }
+
       // 6. Emit records, arm/reset obligations, and construct actions.
       const proposedActions = [];
       const emittedRecords = [];
@@ -914,6 +1021,13 @@ export function createEngine({
         const { rule } = resolvedRule;
 
         const recordId = boundedId('rec', event.session_id, ++recordCounter);
+        // The draw counts only where the reminder would have been sent. A withheld reminder keeps
+        // its limit, cooldown and expectation, so every arm meets the same later decision points.
+        const drawn = cand.studyArm !== undefined && item.status === 'selected';
+        const withheld = drawn && cand.withhold;
+        if (drawn) {
+          microRandomize.onAssign?.({ session_id: event.session_id, rule_id: rule.id, arm: cand.studyArm, turn: event.turn, seq: event.seq });
+        }
 
         if (cand.action_type === 'review' && item.status === 'selected') {
           session.pendingReview = { recordId, diffSha256: event.observations?.git?.review_sha256 ?? session.lastDiffSha256 };
@@ -971,8 +1085,8 @@ export function createEngine({
           target: cand.target,
           promptPosition: cand.prompt_position,
           proposedBytes: cand.proposed_bytes,
-          decisionStatus: item.status,
-          suppressionReason: item.suppression_reason ?? null,
+          decisionStatus: withheld ? 'suppressed' : item.status,
+          suppressionReason: withheld ? 'study_withheld' : item.suppression_reason ?? null,
           supersededByRuleId: item.superseded_by_rule_id,
           budgetSlotConsumerRuleId: item.budget_slot_consumer_rule_id,
           combinedWithRuleIds: item.combined_with_rule_ids,
@@ -986,7 +1100,7 @@ export function createEngine({
         saveActiveRec(rec);
         emittedRecords.push(structuredClone(rec));
 
-        if (item.status === 'selected') {
+        if (item.status === 'selected' && !withheld) {
           proposedActions.push({
             record_id: recordId,
             rule_id: rule.id,
@@ -1189,13 +1303,19 @@ export function createEngine({
       return [...activation.warnings];
     },
 
-    usesDetector(name) {
-      const matches = ({ rule }) => rule.when.detector === name;
-      return activeRules.some(matches) || observerRules.some(matches);
+    // Adapters can restrict fact collection to the current route. A null
+    // model requests only ordinary rules and observers.
+    usesDetector(name, params = {}, { model, role } = {}) {
+      const matches = ({ rule }) => rule.when.detector === name &&
+        Object.entries(params).every(([key, value]) => rule.when.params?.[key] === value);
+      return activeRules.some(matches) || observerRules.some(matches) ||
+        reminders.some(r => (model === undefined || r.profileModel === model) &&
+          (role === undefined || r.rule.when.role === role) && matches(r));
     },
 
     explain() {
-      return structuredClone(activation.explain);
+      return structuredClone([...activation.explain, ...reminders.map(({ rule, profileModel, pack_id, pack_digest }) =>
+        ({ rule_id: rule.id, pack_id, pack_digest, model: profileModel, role: rule.when.role, status: 'conditional' }))]);
     },
   };
 }

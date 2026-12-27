@@ -1,0 +1,90 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-django",
+  "layer": "stack",
+  "version": "1.2.0",
+  "owner": "pathguided",
+  "digest": "sha256:4a25aa91c892c95711157c0483ecdbc194620c792009fc3d4f43eef5765885d6",
+  "description": "Check migration ownership and scope after changing Django models.",
+  "rules": [
+    {
+      "id": "django-schema",
+      "pack": "stack",
+      "description": "Check migration ownership and scope after changing Django models.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit",
+          "write"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "django-schema"
+        }
+      },
+      "do": {
+        "tell": "Check whether this Django model change needs a migration and who owns it. If authorized, use the project workflow to generate and inspect a migration for the affected app only. If maintainers handle generation, report the pending schema change. Applying a migration needs separate authorization."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "django",
+        "guidance"
+      ]
+    },
+    {
+      "id": "django-removal",
+      "pack": "stack",
+      "description": "Review data preservation when a Django migration adds a field or model removal.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "django-removal"
+        }
+      },
+      "do": {
+        "tell": "Check whether this Django removal was meant to rename a field or model. A remove-and-add pair can lose existing values. If data must survive, review a rename or staged copy with the migration owner. Confirm authorization before applying anything."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "django",
+        "guidance"
+      ]
+    },
+    {
+      "id": "django-migration-conflict",
+      "pack": "stack",
+      "description": "Review divergent migration leaves before attempting a merge.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "stack_diagnostic",
+        "params": {
+          "diagnostic": "django-migration-conflict"
+        }
+      },
+      "do": {
+        "tell": "Django found competing migration leaves. Compare their dependencies, operation order and data effects. If the branches are independent, use the project’s approved merge workflow and inspect the result. If they overlap, resolve the conflict with the owner before applying anything."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "django",
+        "recovery"
+      ]
+    }
+  ]
+}

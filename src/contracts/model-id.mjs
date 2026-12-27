@@ -1,6 +1,7 @@
 // Model ID normalization and include/exclude condition matching.
 // Strips router/provider prefixes and thinking/routing suffixes so affordable-model rules
 // work consistently across direct providers and routers without burdening frontier models.
+import { MODEL_GROUPS } from './constants.mjs';
 
 const KNOWN_ROUTERS = new Set([
   'openrouter',
@@ -51,6 +52,10 @@ const KNOWN_PROVIDERS = new Set([
 const RE_VARIANT_SUFFIX = /:(?:thinking|off|minimal|low|medium|high|xhigh|max|free|exacto|nitro|floor|online|extended|0|1)$/i;
 // Bedrock IDs are "<vendor>.<model>", optionally behind an inference-profile region ("us.", "jp.", "global.").
 const RE_BEDROCK_VENDOR_PREFIX = /^(?:[a-z-]+\.)?(anthropic|openai|amazon|meta|mistral|cohere|deepseek)\./i;
+
+export function isModelGroup(name) {
+  return typeof name === 'string' && Object.hasOwn(MODEL_GROUPS, name);
+}
 
 function escapeRegex(str) {
   return str.replace(/[.+^${}()|[\]\\?]/g, '\\$&');
@@ -166,7 +171,7 @@ export function matchesModelPattern(pattern, rawModelId) {
  * Evaluate a rule's `when.model` condition against a raw model ID.
  * - Undefined/null condition matches all models.
  * - String condition acts as `{ include: [pattern] }`.
- * - Object `{ include?, exclude? }`: `exclude` always takes precedence over `include`.
+ * - Object `{ include?, exclude?, exclude_group? }`: both exclusions always take precedence over `include`.
  */
 export function matchesModelCondition(condition, rawModelId) {
   if (condition === undefined || condition === null) return true;
@@ -178,6 +183,12 @@ export function matchesModelCondition(condition, rawModelId) {
 
   if (typeof condition !== 'object' || Array.isArray(condition)) {
     return false;
+  }
+
+  if (condition.exclude_group !== undefined) {
+    // An unknown group matches no model, so a pack that skipped validation cannot start billed reviews.
+    if (!isModelGroup(condition.exclude_group)) return false;
+    if (matchesModelCondition(MODEL_GROUPS[condition.exclude_group], rawModelId)) return false;
   }
 
   if (Array.isArray(condition.exclude)) {

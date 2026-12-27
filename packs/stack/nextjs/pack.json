@@ -1,0 +1,118 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-nextjs",
+  "layer": "stack",
+  "version": "1.3.0",
+  "owner": "pathguided",
+  "digest": "sha256:2eb1370fe26041aacd0155d3a5b2a9a28d68e910ad73018e8fbfab602823eda4",
+  "description": "Version-aware API guidance for Next.js projects.",
+  "rules": [
+    {
+      "id": "nextjs-api-reference",
+      "pack": "stack",
+      "description": "Consult the matching Next.js reference when working on this package’s routes or configuration.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "read",
+          "edit",
+          "write"
+        ],
+        "detector": "framework_source",
+        "params": {
+          "framework": "nextjs"
+        }
+      },
+      "do": {
+        "tell": "Next.js ({framework_version}). Before relying on a routing API, check the installed next/dist/docs guide if available. Otherwise use a reference matching the project's Next.js version."
+      },
+      "limit": {
+        "per_session": 2,
+        "cooldown_turns": 8
+      },
+      "tags": [
+        "nextjs",
+        "documentation"
+      ]
+    },
+    {
+      "id": "next-boundary",
+      "pack": "stack",
+      "description": "Keep server imports separate from interactive client code.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "read"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "next-boundary"
+        }
+      },
+      "do": {
+        "tell": "This App Router file has a server import. Keep server-only dependencies on the server. If interaction needs browser APIs, isolate it in a small client component and pass serializable data across the boundary."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "nextjs",
+        "guidance"
+      ]
+    },
+    {
+      "id": "next-client-hook",
+      "pack": "stack",
+      "description": "Limit the client boundary when a server render fails on a client hook.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "stack_diagnostic",
+        "params": {
+          "diagnostic": "next-client-hook"
+        }
+      },
+      "do": {
+        "tell": "Trace the failing hook through the import chain. Keep server data access in the server component. Move the interactive part behind a small client boundary with serializable inputs, then rebuild the affected route."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "nextjs",
+        "recovery"
+      ]
+    },
+    {
+      "id": "next-client-server",
+      "pack": "stack",
+      "description": "Review a new conflict between a client directive and a server import.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "next-client-server"
+        }
+      },
+      "do": {
+        "tell": "This App Router edit combines a client directive with a server-only import. Keep request data and secrets on the server. Move the interaction into a client component and pass only the serializable values it needs. Check the affected route."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "nextjs",
+        "guidance"
+      ]
+    }
+  ]
+}

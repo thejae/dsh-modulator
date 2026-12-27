@@ -1,0 +1,22 @@
+name: modulator
+version: 1.0.0
+description: Apply Modulator project guidance, tool checks and build reviews in local Hermes sessions.
+provides_hooks:
+  - pre_llm_call
+  - pre_tool_call
+  - transform_tool_result
+  - pre_verify
+  - on_session_finalize
+  - on_session_reset
+  - subagent_stop
+  - post_compaction
+  - subagent_start
+provides_tools:
+  - modulator_review
+config_schema:
+  mode: {type: str, description: "active, silent or off"}
+  role: {type: str, description: "chat, or build to add finish checks and one review of each build"}
+  stack: {type: str, description: "Comma-separated stack packs, or none"}
+  opinions: {type: str, description: "Comma-separated opinion packs"}
+  disable_rules: {type: str, description: "Comma-separated rule IDs"}
+  state_dir: {type: str, description: "Folder for records, outside your projects"}

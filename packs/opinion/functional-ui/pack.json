@@ -1,0 +1,39 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-opinion-functional-ui",
+  "layer": "stack",
+  "version": "1.0.0",
+  "owner": "pathguided",
+  "digest": "sha256:4a4f65f0d4e873be6409ba9c01cafacde493844db81c31d14bf3298599a4732b",
+  "description": "Favor functional components and separated effects in JSX.",
+  "rules": [
+    {
+      "id": "prefer-functional-ui",
+      "pack": "stack",
+      "description": "Favor functional components and separated effects in JSX.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "read",
+          "edit",
+          "write"
+        ],
+        "path": [
+          "**/*.jsx",
+          "**/*.tsx"
+        ],
+        "detector": "file_access_succeeded"
+      },
+      "do": {
+        "tell": "Style preference for JSX: prefer function components. Derive view data from inputs and keep effects separate from rendering. Follow the framework and nearby components."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "opinion"
+      ]
+    }
+  ]
+}

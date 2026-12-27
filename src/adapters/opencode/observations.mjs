@@ -10,13 +10,19 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  analyzeVerificationCommand,
   captureEditTarget,
   captureGitObservation,
   captureSourceEnd,
+  captureStackObservations,
   checkJson,
   extractTestRunObservation,
   isGitDiffCommand,
+  isMixCheck,
   isVerificationCommand,
+  projectPath,
+  realPathFact,
+  startFacts,
 } from '../pi/observations.mjs';
 
 export { captureGitObservation, extractTestRunObservation, isGitDiffCommand };
@@ -111,8 +117,9 @@ export function isPathOutsideCheckout(targetPath, checkoutDir) {
 
 /**
  * Extract a tool path from OpenCode tool arguments (`filePath`, `path`, `file`, etc.).
- * Preserves root, home, parent-traversal, and out-of-checkout raw paths so safety detectors
- * inspect them accurately; normalizes in-checkout paths to clean POSIX repo-relative paths.
+ * `projectPath` makes the path of a project file relative to `cwd`, so rules match it.
+ * OpenCode never expands `@`. Only 2.x expands `~` and, for every file tool, a Git Bash drive such as `/c/`.
+ * This function does not know the version, so it expands neither.
  */
 export function extractOpenCodePath(args, cwd = null) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) return undefined;
@@ -120,24 +127,8 @@ export function extractOpenCodePath(args, cwd = null) {
   if (typeof candidate !== 'string') return undefined;
   const trimmed = candidate.trim();
   if (!trimmed) return undefined;
-
-  const hasParentSegment = trimmed.split(/[\\/]/).includes('..');
-  const isRootOrHome =
-    trimmed === '/' ||
-    /^[a-z]:[\\/]?$/i.test(trimmed) ||
-    trimmed === '~' ||
-    trimmed.startsWith('~/') ||
-    trimmed.startsWith('~\\');
-
-  if (hasParentSegment || isRootOrHome || !cwd) {
-    return trimmed.slice(0, 4096);
-  }
-
-  const resolved = resolveInsideCheckout(cwd, trimmed);
-  if (resolved.ok && resolved.relPath) {
-    return resolved.relPath.slice(0, 4096);
-  }
-  return trimmed.slice(0, 4096);
+  const asWritten = !cwd || /^~(?:[\\/]|$)/.test(trimmed);
+  return (asWritten ? trimmed : projectPath(cwd, trimmed, (path) => path)).slice(0, 4096);
 }
 
 /**
@@ -334,6 +325,12 @@ export function captureObservationsForEvent({
   extraFacts = null,
   extraMissing = null,
   previousTestRuns = null,
+  tsContext = null,
+  elixirContext = null,
+  elixirStartDigest = null,
+  powerShellMix,
+  fileChecks = [],
+  fileStartDigests = null,
   gitTimeoutMs = DEFAULT_GIT_TIMEOUT_MS,
 }) {
   const safeElapsed = Math.max(0, Math.floor(Number.isFinite(elapsedMs) ? elapsedMs : 0));
@@ -346,13 +343,26 @@ export function captureObservationsForEvent({
   }
 
   const missing = Array.isArray(extraMissing) ? [...extraMissing] : [];
-  const facts = extraFacts && typeof extraFacts === 'object' ? { ...extraFacts } : {};
+  const facts = { ...(extraFacts && typeof extraFacts === 'object' ? extraFacts : {}), ...(path && cwd ? realPathFact(cwd, path) : {}) };
   const fileExcerpts = [];
   const dirListings = [];
   const testRuns = Array.isArray(previousTestRuns) ? [...previousTestRuns] : [];
   let gitObs = null;
 
+  const shellResult = eventType === 'tool_result' && tool === 'bash' && Boolean(command);
+  const cmdAnalysis = tsContext && shellResult ? analyzeVerificationCommand(command, { cwd }) : null;
+  const isPendingEsmRerun = Boolean(
+    shellResult && tsContext?.pendingEsmError?.originalCommand &&
+      command.trim() === tsContext.pendingEsmError.originalCommand,
+  );
+  const isEsmError = Boolean(tsContext && shellResult && isError &&
+    /\b(?:TS2834|TS2835|ERR_MODULE_NOT_FOUND)\b/.test(outputExcerpt));
+  // The stack checks record the test runs of these commands themselves.
+  const stackCheck = cmdAnalysis?.tsTypecheckSegments.length > 0 || isPendingEsmRerun ||
+    Boolean(shellResult && elixirContext && isMixCheck(command, cwd));
+
   const needsGit =
+    stackCheck ||
     includeGit ||
     eventType === 'start' ||
     (eventType === 'tool_result' &&
@@ -388,13 +398,7 @@ export function captureObservationsForEvent({
   }
 
   if (eventType === 'start' && cwd) {
-    const parts = [`node ${process.version}`];
-    if (gitObs?.branch) {
-      parts.push(`git ${gitObs.dirty ? 'dirty' : 'clean'} on ${gitObs.branch}`);
-    }
-    if (!Object.hasOwn(facts, 'facts')) {
-      facts.facts = parts.join('; ');
-    }
+    if (!Object.hasOwn(facts, 'facts')) facts.facts = startFacts(cwd, gitObs);
   }
 
   if (eventType === 'tool_result' && cwd) {
@@ -412,9 +416,10 @@ export function captureObservationsForEvent({
     if (tool === 'write' && !isError && path && path.endsWith('.json')) {
       const cap = captureFileExcerpt(cwd, path);
       if (cap.excerpt) {
-        fileExcerpts.push(cap.excerpt);
+        // Detectors match an excerpt by the event's path, which can go through a link.
+        fileExcerpts.push({ ...cap.excerpt, path });
         if (cap.excerpt.parse_ok === false) {
-          facts.file = cap.excerpt.path;
+          facts.file = path;
           facts.parse_error = cap.excerpt.parse_error ?? 'File failed to parse';
         }
       } else if (cap.missing) {
@@ -435,7 +440,7 @@ export function captureObservationsForEvent({
       }
     }
 
-    if (tool === 'bash' && command) {
+    if (tool === 'bash' && command && !stackCheck) {
       const revSha =
         gitObs?.diff_sha256 ?? (!gitObs?.dirty && gitObs?.head_sha ? sha256Prefixed(gitObs.head_sha) : null);
       const tr = extractTestRunObservation({
@@ -453,6 +458,18 @@ export function captureObservationsForEvent({
         testRuns.push(tr);
       }
     }
+  }
+
+  if (tsContext || elixirContext || fileChecks.length > 0) {
+    captureStackObservations({
+      cwd, eventType, finishStatus, tool, command: stackCheck || isEsmError ? command : null,
+      isError, exitCode, cancelled, timedOut, outputExcerpt, outputText,
+      outputTruncated: diffTruncated,
+      tsContext, elixirContext, elixirStartDigest, powerShellMix, gitTimeoutMs, gitObs, cmdAnalysis, isPendingEsmRerun,
+      captureTestRun: stackCheck,
+      fileChecks, fileStartDigests, shellCommand: command,
+      facts, missing, testRuns,
+    });
   }
 
   if (fileExcerpts.length > 0) observations.file_excerpts = fileExcerpts;

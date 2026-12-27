@@ -1,10 +1,13 @@
 // OpenCode Modulator v2 Adapter core.
 // Conforms to AdapterInterface (`getCapabilities`, `applyDecision`) and Guarantee 2 fail-closed:
-// declares only capabilities verified on the real host (`tell` and `refuse_call`, plus `change_output` on 2.x)
+// declares only capabilities verified on the real host (`tell` and `refuse_call`, plus `change_output` and
+// `refuse_finish` on 2.x)
 // and fails closed on the others. Never silently downgrades a refusal, transform, or review.
 // Pure Node >=22.19 ESM, zero external dependencies.
 
 import { join, resolve } from 'node:path';
+import { isMainThread } from 'node:worker_threads';
+import { loadModelProfiles } from '../../config/model-profiles.mjs';
 import {
   CONTRACT_ERROR_CODES,
   DEFAULT_BUDGETS,
@@ -18,6 +21,13 @@ import {
   validateAdapterCapabilities,
   validateEvent,
 } from '../../contracts/index.mjs';
+import { stackFileFacts } from '../stack-signals.mjs';
+import { frameworkFacts } from '../framework-context.mjs';
+import { withoutFindingDetails } from '../pi/isolated-review.mjs';
+import { reviewFinishFields } from '../pi/spawn-review.mjs';
+import { createStackSession, fileCheckRules, finishStackEvidence, stackDigestRoles } from '../stack-session.mjs';
+import { describeUnresolvedChecks } from '../unresolved-checks.mjs';
+import { formatModulatorNotes } from '../reminder-format.mjs';
 import { parseCommaList, parseStackChoice, pickEnv } from '../env.mjs';
 import { transformOutput } from '../dsh/adapter.mjs';
 import { createAdapterRecordStore } from '../records.mjs';
@@ -28,6 +38,7 @@ import {
   createTrustStore,
   defaultStateDir,
   discoverPacks,
+  formatUnsupportedRules,
   resolvePacks,
 } from '../../packs/index.mjs';
 import {
@@ -64,8 +75,10 @@ export const OPENCODE_BUILT_IN_RULES = Object.freeze({
   'limit-test-time': HAS_TIME_LIMIT,
 });
 
-/** What differs between the OpenCode generations. `plugin-v2.mjs` holds the 2.x values. */
+/** What differs between the hosts. `plugin-v2.mjs` holds the values of OpenCode 2.x, and `../kilo/` those of Kilo Code. */
 const OPENCODE_1_HOST = Object.freeze({
+  name: 'OpenCode',
+  envPrefix: 'OPENCODE_MODULATOR',
   adapter_id: 'opencode',
   display_name: 'OpenCode Adapter',
   capabilities: OPENCODE_VERIFIED_CAPABILITIES,
@@ -84,7 +97,7 @@ export function buildOpenCodeAdapterCapabilities(overrides = {}, host = OPENCODE
   for (const [flag, verified] of Object.entries(host.capabilities)) {
     if (!verified && requestedCaps[flag] === true) {
       throw new Error(
-        `OpenCode adapter does not support capability "${flag}"; refuse to advertise an unverified capability`,
+        `${host.name} adapter does not support capability "${flag}"; refuse to advertise an unverified capability`,
       );
     }
   }
@@ -113,7 +126,7 @@ export function buildOpenCodeAdapterCapabilities(overrides = {}, host = OPENCODE
       },
       retries: {
         ...DEFAULT_BUDGETS.retries,
-        max_finish_refusals_per_session: 0,
+        ...(host.capabilities.refuse_finish ? {} : { max_finish_refusals_per_session: 0 }),
         max_review_passes_per_session: 0,
         max_review_depth: 0,
         ...(overrides.budgets?.retries ?? {}),
@@ -131,7 +144,7 @@ export function buildOpenCodeAdapterCapabilities(overrides = {}, host = OPENCODE
 
   const check = validateAdapterCapabilities(caps);
   if (!check.ok) {
-    throw new Error(`Invalid OpenCode adapter capabilities:\n- ${check.errors.join('\n- ')}`);
+    throw new Error(`Invalid ${host.name} adapter capabilities:\n- ${check.errors.join('\n- ')}`);
   }
   return caps;
 }
@@ -318,6 +331,7 @@ export function createOpenCodeAdapter(options = {}, host = OPENCODE_1_HOST) {
       systemPrefix: '',
       deferStartDelivery: false,
       block: null,
+      finishRefusal: null,
       appendedToolNotes: [],
       turnTailMessages: [],
       nested: false,
@@ -404,12 +418,18 @@ export function createOpenCodeAdapter(options = {}, host = OPENCODE_1_HOST) {
         }
 
         if (event?.type === 'finish') {
-          outcomes.push({
-            ...id,
-            status: 'failed',
-            injected_bytes: 0,
-            failure_reason: 'Unsupported adapter capability: refuse_finish',
-          });
+          if (!caps.refuse_finish) {
+            outcomes.push({
+              ...id,
+              status: 'failed',
+              injected_bytes: 0,
+              failure_reason: 'Unsupported adapter capability: refuse_finish',
+            });
+            continue;
+          }
+          const reason = `[${action.rule_id}] ${action.message}`;
+          ctx.finishRefusal = [ctx.finishRefusal, reason].filter(Boolean).join('\n');
+          outcomes.push({ ...id, status: 'delivered', injected_bytes: Buffer.byteLength(reason, 'utf8') });
           continue;
         }
 
@@ -709,32 +729,33 @@ function normalizeUsage(usage) {
  * Parse and validate plugin configuration from OpenCode context, explicit options, and env vars.
  * Fails closed on invalid role or mode values.
  */
-export function resolveOpenCodePluginConfig(ctx = {}, options = {}, env = process.env) {
+export function resolveOpenCodePluginConfig(ctx = {}, options = {}, env = process.env, host = OPENCODE_1_HOST) {
+  const readEnv = (name) => pickEnv(env, `${host.envPrefix}_${name}`, `MODULATOR_${name}`);
   const cwd = resolve(options.cwd ?? ctx?.directory ?? ctx?.worktree ?? process.cwd());
 
-  const rawRole = options.role ?? pickEnv(env, 'OPENCODE_MODULATOR_ROLE', 'MODULATOR_ROLE') ?? 'chat';
+  const rawRole = options.role ?? readEnv('ROLE') ?? 'chat';
   if (!ROLE_SET.has(rawRole)) {
     throw new Error(
-      `Invalid OPENCODE_MODULATOR_ROLE "${rawRole}": expected chat, build, or review`,
+      `Invalid ${host.envPrefix}_ROLE "${rawRole}": expected chat, build, or review`,
     );
   }
 
-  const rawMode = options.mode ?? pickEnv(env, 'OPENCODE_MODULATOR_MODE', 'MODULATOR_MODE') ?? null;
+  const rawMode = options.mode ?? readEnv('MODE') ?? null;
   if (rawMode !== null && !RUN_MODE_SET.has(rawMode)) {
     throw new Error(
-      `Invalid OPENCODE_MODULATOR_MODE "${rawMode}": expected active, silent, or off`,
+      `Invalid ${host.envPrefix}_MODE "${rawMode}": expected active, silent, or off`,
     );
   }
 
-  const envStacks = parseStackChoice(pickEnv(env, 'OPENCODE_MODULATOR_STACK', 'MODULATOR_STACK'));
+  const envStacks = parseStackChoice(readEnv('STACK'));
   const optStacks = Array.isArray(options.stacks) ? options.stacks : null;
   const stacks = optStacks || envStacks ? [...new Set([...(optStacks ?? []), ...(envStacks ?? [])])] : null;
 
-  const envDisabled = parseCommaList(pickEnv(env, 'OPENCODE_MODULATOR_DISABLE_RULES', 'MODULATOR_DISABLE_RULES'));
+  const envDisabled = parseCommaList(readEnv('DISABLE_RULES'));
   const optDisabled = Array.isArray(options.disabledRules) ? options.disabledRules : [];
   const disabledRules = [...new Set([...optDisabled, ...envDisabled])];
 
-  const rawStateEnv = pickEnv(env, 'OPENCODE_MODULATOR_STATE_DIR', 'MODULATOR_STATE_DIR');
+  const rawStateEnv = readEnv('STATE_DIR');
   const stateDir = resolve(
     options.stateDir ??
       (typeof rawStateEnv === 'string' && rawStateEnv.trim()
@@ -771,6 +792,7 @@ export function createOpenCodeHookController({
   onEvent = null,
   onDelivery = null,
   captureEvents = false,
+  stackOptions = {},
 } = {}) {
   if (!adapter || typeof adapter.getCapabilities !== 'function' || typeof adapter.applyDecision !== 'function') {
     throw new TypeError('createOpenCodeHookController requires a valid OpenCode adapter');
@@ -792,6 +814,7 @@ export function createOpenCodeHookController({
   let role = initialRole;
 
   const sessionMap = new Map();
+  const verified = {}; // All sessions work on the same files, so a check that passes in one counts in all.
   const emittedEvents = [];
 
   function makeTimestamp() {
@@ -816,12 +839,16 @@ export function createOpenCodeHookController({
         turnCallIndex: 0,
         awaitingNextTurn: false,
         diffReads: new Map(),
+        stackSession: createStackSession(stackOptions, verified),
         pendingUsage: {},
         usageByMessage: new Map(),
         openCalls: new Map(),
         blockedCalls: new Set(),
         completedCalls: new Set(),
         deliveredErrorNotes: new Map(),
+        clearedCalls: new Set(),
+        // After a compaction, the calls whose results the model still sees. The next event reports the lost reminders.
+        keptCalls: null,
       };
       sessionMap.set(sid, st);
     } else if (modelHint) {
@@ -858,6 +885,41 @@ export function createOpenCodeHookController({
     if (messageId) st.usageByMessage.set(messageId, previous);
   }
 
+  /**
+   * List the events whose reminders left the context, so that the rules can send them again at their next trigger.
+   * The start text is in the system prompt, which survives a compaction. An open call has not shown its reminders yet.
+   */
+  function takeLostReminders(st) {
+    const { keptCalls } = st;
+    if (!keptCalls) return [];
+    st.keptCalls = null;
+    return [...new Set(engine.getRecords()
+      .filter(({ session_id, opportunity, delivery }) =>
+        session_id === st.sessionId && opportunity.action_type === 'tell' && opportunity.event_type !== 'start' &&
+        ['proposed', 'delivered'].includes(delivery.status) &&
+        !keptCalls.has(opportunity.call_id) && !st.openCalls.has(opportunity.call_id))
+      .map(({ opportunity }) => opportunity.seq))];
+  }
+
+  /** After a compaction or when OpenCode clears old outputs, note which results are in the next model request. */
+  function noteKeptCalls(messages) {
+    const st = sessionMap.get(sanitizeSessionId(messages[0]?.info?.sessionID));
+    if (!st) return;
+    const shown = new Set();
+    let cleared = false;
+    for (const part of messages.flatMap((msg) => msg?.parts ?? [])) {
+      if (part?.type !== 'tool') continue;
+      const callId = boundedCallId(part.callID);
+      if (!part.state?.time?.compacted) {
+        shown.add(callId);
+      } else if (!st.clearedCalls.has(callId)) {
+        st.clearedCalls.add(callId);
+        cleared = true;
+      }
+    }
+    if (cleared || st.keptCalls) st.keptCalls = shown;
+  }
+
   function recordAndValidateEvent(st, event) {
     addUsage(st, event.usage);
     if (Object.keys(st.pendingUsage).length > 0) {
@@ -866,6 +928,8 @@ export function createOpenCodeHookController({
       delete event.usage;
     }
     st.pendingUsage = {};
+    const lost = takeLostReminders(st);
+    if (lost.length > 0) event.compacted_reminders = lost;
 
     const check = validateEvent(event);
     if (!check.ok) {
@@ -904,6 +968,7 @@ export function createOpenCodeHookController({
     const observations = captureObservationsForEvent({
       cwd: st.cwd,
       eventType: 'start',
+      ...st.stackSession.contexts(),
       role: st.role,
       elapsedMs: elapsedMs(st),
       maxElapsedMs,
@@ -993,6 +1058,11 @@ export function createOpenCodeHookController({
     const observations = captureObservationsForEvent({
       cwd: st.cwd,
       eventType: 'tool_result',
+      extraFacts: {
+        ...frameworkFacts(engine, st.cwd, st.role, toolName, pathVal, st.model),
+        ...stackFileFacts(engine, st.cwd, st.role, toolName, pathVal, args, st.model),
+      },
+      ...st.stackSession.contexts(tracked?.startDigests, exitCode),
       role: st.role,
       tool: toolName,
       path: pathVal ?? null,
@@ -1042,6 +1112,17 @@ export function createOpenCodeHookController({
 
     const deliveryCtx = adapter.createDeliveryContext({ nested, toolResult: { text: rawText } });
     await evaluateAndDeliver(v2Event, deliveryCtx);
+
+    // A delegated check can resolve an existing finish obligation in another session on these files.
+    const { test_runs: runs, missing_observations: missing } = v2Event.observations;
+    if (caps.capabilities.refuse_finish && !missing && runs?.some((run) => run.passed)) {
+      for (const other of sessionMap.values()) {
+        if (other === st || !other.started || other.cwd !== st.cwd) continue;
+        engine.applySharedCheck({
+          ...v2Event, session_id: other.sessionId, turn: Math.max(1, other.turn), seq: other.seq++,
+        });
+      }
+    }
 
     if (adapter.getMode() !== 'active') {
       settleSessionTells(st.sessionId, callId, 'Adapter not in active mode');
@@ -1168,14 +1249,13 @@ export function createOpenCodeHookController({
     const deliveryCtx = adapter.createDeliveryContext();
     await evaluateAndDeliver(v2Event, deliveryCtx);
 
-    // Strict zero-mutation in silent mode: never throw or alter args.
-    if (currentMode !== 'active') return;
-
-    if (deliveryCtx.block?.block) {
+    // Silent mode observes the same file state but never blocks the call.
+    if (currentMode === 'active' && deliveryCtx.block?.block) {
       const reason = deliveryCtx.block.reason || 'Tool call refused by modulator.';
       closeBlockedCall(st, v2Event, reason);
       throw new Error(reason);
     }
+    st.openCalls.get(callId).startDigests = st.stackSession.beforeCall(st.cwd, toolName, commandVal);
   }
 
   async function onToolExecuteAfter(input = {}, output = {}) {
@@ -1217,7 +1297,15 @@ export function createOpenCodeHookController({
 
     if (currentMode !== 'active' || (notes.length === 0 && text === rawText)) return;
 
-    output.output = [text, ...notes].filter((part) => part.length > 0).join('\n\n');
+    if (input.separateNotes === true) {
+      output.output = text;
+      if (notes.length > 0) {
+        output.modulatorNotes = [...(Array.isArray(output.modulatorNotes) ? output.modulatorNotes : []), ...notes];
+      }
+    } else {
+      const formattedNotes = formatModulatorNotes(notes);
+      output.output = [text, formattedNotes].filter((part) => part.length > 0).join('\n\n');
+    }
     if (storedPath) output.storedPath = storedPath;
   }
 
@@ -1225,6 +1313,7 @@ export function createOpenCodeHookController({
     const currentMode = adapter.getMode();
     if (currentMode === 'off') return;
     if (!Array.isArray(output?.messages)) return;
+    noteKeptCalls(output.messages);
 
     for (const msg of output.messages) {
       const msgSessionId = msg?.info?.sessionID ?? null;
@@ -1276,12 +1365,73 @@ export function createOpenCodeHookController({
 
         if (currentMode !== 'active' || notes.length === 0) continue;
 
-        const combined = notes.join('\n\n');
+        const combined = formatModulatorNotes(notes);
         const suffix = rawErr.length > 0 ? `\n\n${combined}` : combined;
         st.deliveredErrorNotes.set(callId, suffix);
         part.state.error = `${rawErr}${suffix}`;
       }
     }
+  }
+
+  /**
+   * Check a session that is about to end its turn. Returns the text that must keep it working in `refusal`,
+   * or the warning for the user about checks that are still open in `unresolved`.
+   */
+  async function onFinish({ sessionID, parentID = null, finalMessage = null }) {
+    const st = sessionMap.get(sanitizeSessionId(sessionID));
+    if (!st?.started || adapter.getMode() === 'off') return {};
+    const parent = parentID ? sessionMap.get(sanitizeSessionId(parentID)) : null;
+    if (parent) {
+      // The parent decides when the work is complete, so it answers for the checks of its subagents.
+      engine.adoptOpenChecks(st.sessionId, { session_id: parent.sessionId, turn: Math.max(1, parent.turn), seq: parent.seq++ });
+      return {};
+    }
+    if (st.role === 'chat' && engine.getOpenObligations(st.sessionId).length === 0) return {};
+
+    const finish = async (status, observations, review = null) => {
+      const event = recordAndValidateEvent(st, {
+        schema_version: SCHEMA_VERSIONS.EVENT,
+        session_id: st.sessionId,
+        phase: st.phase,
+        role: st.role,
+        turn: Math.max(1, st.turn),
+        seq: st.seq++,
+        type: 'finish',
+        model: st.model,
+        call_id: null,
+        finish_status: status,
+        finish_kind: { chat: 'reply', build: 'stop', review: 'review_verdict' }[st.role],
+        ...review,
+        observations,
+        timestamp: makeTimestamp(),
+      });
+      const deliveryCtx = adapter.createDeliveryContext();
+      return { deliveryCtx, ...await evaluateAndDeliver(event, deliveryCtx) };
+    };
+    const observations = captureObservationsForEvent({
+      cwd: st.cwd,
+      eventType: 'finish',
+      finishStatus: 'attempt',
+      ...st.stackSession.contexts(),
+      role: st.role,
+      elapsedMs: elapsedMs(st),
+      maxElapsedMs,
+      diffReads: st.diffReads,
+    });
+    // Without a valid verdict the review checks do not run: prose is neither a pass nor a finding.
+    const review = st.role === 'review' && finalMessage ? reviewFinishFields(finalMessage, st.sessionId) : null;
+    const { decision, deliveryCtx } = await finish('attempt', observations,
+      review && { ...review, review_result: withoutFindingDetails(review.review_result) });
+    if (deliveryCtx.finishRefusal) {
+      st.awaitingNextTurn = true;
+      return { refusal: deliveryCtx.finishRefusal };
+    }
+    await finish('accepted', { elapsed_ms: elapsedMs(st), ...finishStackEvidence(observations) });
+    if (adapter.getMode() !== 'active') return {};
+    const unresolved = describeUnresolvedChecks(decision.remaining_gaps ?? [], observations.git?.diff_sha256);
+    if (!unresolved || unresolved.key === st.unresolvedTold) return {};
+    st.unresolvedTold = unresolved.key;
+    return { unresolved: unresolved.message };
   }
 
   async function onEventHook(input = {}) {
@@ -1305,6 +1455,13 @@ export function createOpenCodeHookController({
           }, info.id);
         }
       }
+      return;
+    }
+
+    if (ev.type === 'session.compacted') {
+      const st = sessionMap.get(sanitizeSessionId(ev.properties?.sessionID));
+      // Until the next model request shows which results remain, none count as kept.
+      if (st) st.keptCalls = new Set();
       return;
     }
 
@@ -1346,6 +1503,7 @@ export function createOpenCodeHookController({
 
   return {
     hooks,
+    finish: onFinish,
     adapter,
     engine,
     getRole() {
@@ -1372,7 +1530,7 @@ export function createOpenCodeHookController({
  * Fails closed on invalid config, unsupported capabilities (Guarantee 2), or broken packs.
  */
 export async function createOpenCodePluginRuntime(ctx = {}, options = {}, env = process.env, host = OPENCODE_1_HOST) {
-  const config = resolveOpenCodePluginConfig(ctx, options, env);
+  const config = resolveOpenCodePluginConfig(ctx, options, env, host);
 
   // Visible off switch: return no-op hooks without activating rules or mutating anything.
   if (config.mode === 'off') {
@@ -1381,7 +1539,7 @@ export async function createOpenCodePluginRuntime(ctx = {}, options = {}, env = 
       role: config.role,
       config,
       hooks: {},
-      adapter: createOpenCodeAdapter({ cwd: config.cwd, mode: 'off' }),
+      adapter: createOpenCodeAdapter({ cwd: config.cwd, mode: 'off' }, host),
       engine: null,
       resolution: null,
       recordSink: null,
@@ -1397,6 +1555,7 @@ export async function createOpenCodePluginRuntime(ctx = {}, options = {}, env = 
     packsDir: config.packsDir,
     repoPath,
     stacks: config.stacks,
+    opinions: parseCommaList(pickEnv(env, `${host.envPrefix}_OPINIONS`, 'MODULATOR_OPINIONS')),
     detectStacks: config.stacks === null,
     includeUniversal: config.includeUniversal,
     registry,
@@ -1408,7 +1567,7 @@ export async function createOpenCodePluginRuntime(ctx = {}, options = {}, env = 
   const nonTeamErrors = discovery.issues.filter((issue) => !reRepoTeamFile.test(String(issue.path ?? '')));
   if (nonTeamErrors.length > 0) {
     throw new Error(
-      `OpenCode modulator pack discovery failed:\n- ${nonTeamErrors.map((i) => i.message).join('\n- ')}`,
+      `${host.name} modulator pack discovery failed:\n- ${nonTeamErrors.map((i) => i.message).join('\n- ')}`,
     );
   }
 
@@ -1419,7 +1578,7 @@ export async function createOpenCodePluginRuntime(ctx = {}, options = {}, env = 
       role: config.role,
       config: { ...config, mode: 'off' },
       hooks: {},
-      adapter: createOpenCodeAdapter({ cwd: config.cwd, mode: 'off' }),
+      adapter: createOpenCodeAdapter({ cwd: config.cwd, mode: 'off' }, host),
       engine: null,
       resolution: null,
       recordSink: null,
@@ -1428,7 +1587,7 @@ export async function createOpenCodePluginRuntime(ctx = {}, options = {}, env = 
   }
 
   if (!isPathOutsideCheckout(config.stateDir, repoPath)) {
-    throw new Error('OpenCode state directory must be outside the repository checkout');
+    throw new Error(`${host.name} state directory must be outside the repository checkout`);
   }
   const trustStore = options.trustStore ?? createTrustStore({ stateDir: config.stateDir });
   const recordSink =
@@ -1470,10 +1629,10 @@ export async function createOpenCodePluginRuntime(ctx = {}, options = {}, env = 
       .map((i) => i.rule_id);
     // The variable replaces the current list, so the suggestion keeps the rules that are already in it.
     const hint = unsupported.length === 0 ? '' :
-      `\n\nTo run the other rules on OpenCode, disable or replace these rules:\n` +
-      `  OPENCODE_MODULATOR_DISABLE_RULES=${[...new Set([...config.disabledRules, ...unsupported])].sort().join(',')}`;
+      `\n\nTo run the other rules on ${host.name}, disable or replace these rules:\n` +
+      `  ${host.envPrefix}_DISABLE_RULES=${[...new Set([...config.disabledRules, ...unsupported])].sort().join(',')}`;
     throw new Error(
-      `OpenCode modulator activation failed closed:\n- ${resolution.errors.join('\n- ')}${hint}`,
+      `${host.name} modulator activation failed closed:\n- ${resolution.errors.join('\n- ')}${hint}`,
     );
   }
 
@@ -1488,6 +1647,7 @@ export async function createOpenCodePluginRuntime(ctx = {}, options = {}, env = 
   const selectedPacks = discovery.packs.filter((p) => loadedDigests.has(p.digest));
 
   const engine = createEngine({
+    modelProfiles: loadModelProfiles(effectiveCapabilities.adapter_id, repoPath, registry, env),
     packs: selectedPacks.map((p) => p.pack),
     approvedTeamDigests: selectedPacks.filter((p) => p.layer === 'team').map((p) => p.digest),
     disabledRules: [...mergedDisabledRules, ...resolution.builtInRules],
@@ -1505,7 +1665,14 @@ export async function createOpenCodePluginRuntime(ctx = {}, options = {}, env = 
     scratchDir: join(config.stateDir, 'scratch'),
   }, host);
 
+  // Only a finish check needs the state of the files, and reading it takes time after each edit and command.
+  const digestRoles = effectiveCapabilities.capabilities.refuse_finish ? stackDigestRoles(resolution.activeRules) : null;
   const controller = createOpenCodeHookController({
+    stackOptions: {
+      observeTypeScript: digestRoles?.typescript.has(config.role),
+      observeElixir: digestRoles?.elixir.has(config.role),
+      fileRules: digestRoles?.files.has(config.role) ? fileCheckRules(resolution.activeRules) : [],
+    },
     adapter,
     engine,
     cwd: config.cwd,
@@ -1552,3 +1719,43 @@ export function createOpenCodeFailClosedBarrierHooks(error) {
     'tool.execute.before': fail,
   };
 }
+
+/**
+ * A plugin function for a host with the plugin interface of OpenCode 1.x.
+ * Catches activation failures to write a stderr diagnostic and install fail-closed
+ * barrier hooks so the host cannot silently drop the plugin and continue unmodulated.
+ */
+export const createOpenCodePlugin = (host = OPENCODE_1_HOST) => async (ctx, options = {}) => {
+  try {
+    const runtime = await createOpenCodePluginRuntime(ctx, options, process.env, host);
+    const notice = runtime.resolution &&
+      formatUnsupportedRules(runtime.resolution, { host: host.name, adapter: host.adapter_id });
+    if (!notice) return runtime.hooks;
+    if (isMainThread) {
+      process.stderr.write(notice);
+      return runtime.hooks;
+    }
+    // The terminal UI runs plugins in a worker and draws on the same terminal, so stderr would damage its screen.
+    // It drops a toast sent before the screen is up, so the first message shows it.
+    let shown = false;
+    return {
+      ...runtime.hooks,
+      async 'chat.message'(...args) {
+        if (!shown) {
+          shown = true;
+          const body = { title: 'Modulator', message: notice.trim(), variant: 'info', duration: 15_000 };
+          ctx.client?.tui?.showToast({ body })?.catch(() => {});
+        }
+        return runtime.hooks['chat.message'](...args);
+      },
+    };
+  } catch (error) {
+    const err = error instanceof Error ? error : new Error(String(error));
+    const reportError =
+      typeof options?.onActivationError === 'function'
+        ? options.onActivationError
+        : (message) => process.stderr.write(`${message}\n`);
+    reportError(err.message);
+    return createOpenCodeFailClosedBarrierHooks(err);
+  }
+};

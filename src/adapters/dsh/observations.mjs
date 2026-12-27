@@ -19,9 +19,12 @@ import {
   extractTestRunObservation,
   isGitDiffCommand,
   isMixCheck,
+  projectPath,
+  realPathFact,
   startFacts,
 } from '../pi/observations.mjs';
 import { powerShellToPosix, readPowerShellResult } from '../../shell-command.mjs';
+import { patchPaths } from '../patch-paths.mjs';
 
 export { captureGitObservation, extractTestRunObservation, isGitDiffCommand };
 
@@ -106,19 +109,50 @@ const DSH_POWERSHELL_TOOL_NAMES = new Set([
 /**
  * Normalize DeepSeek Harness native tool names to Pi Modulator v2 canonical tool vocabulary.
  * `dsh` names its file-finder tool `glob` (mapped to `find`) and its Windows shell tool
- * `pwsh` / `powershell` (with or without `.exe`, case-insensitive; mapped to `bash`), so
+ * `pwsh` / `powershell` (with or without `.exe`, case-insensitive; mapped to `bash`), and its patch
+ * tool `apply_patch` (mapped to `edit`), so
  * universal rules, detectors, and test-run capture apply identically across platforms.
  */
 export function normalizeDshToolName(toolName) {
   const raw = typeof toolName === 'string' ? toolName.trim() : '';
   if (!raw) return 'unknown';
   if (raw === 'glob') return 'find';
+  if (raw === 'apply_patch') return 'edit';
   if (isPowerShellTool(raw)) return 'bash';
   return raw.slice(0, 128);
 }
 
 function isPowerShellTool(toolName) {
   return typeof toolName === 'string' && DSH_POWERSHELL_TOOL_NAMES.has(toolName.trim().toLowerCase());
+}
+
+/**
+ * List what a call does. A patch counts as one edit for each file it names, so that a rule about a path also
+ * applies to the second file of a patch.
+ */
+export function readDshCalls(nativeToolName, input, cwd) {
+  const paths = nativeToolName === 'apply_patch' ? patchPaths(input.input, { preserveUpdateContext: true }) : [];
+  const inputs = paths.length > 0 ? paths.map((path) => ({ path })) : [input];
+  return inputs.map((each) => ({ input: each, path: extractPathFromInput(each, cwd) }));
+}
+
+// A stopped DSH patch can return a normal tool result. A failed move may
+// still have written the destination before the source deletion failed.
+export function appliedPatchPaths(value, cwd) {
+  if (value?.phase !== 'commit' || !Array.isArray(value.operations)) return null;
+  const applied = new Set();
+  const add = path => {
+    const name = extractPathFromInput({ path }, cwd);
+    if (name) applied.add(name);
+  };
+  for (const operation of value.operations) {
+    if (operation.status === 'completed') {
+      add(operation.path);
+      add(operation.destination);
+    }
+    for (const change of operation.changes ?? []) add(change.path);
+  }
+  return applied;
 }
 
 /**
@@ -157,9 +191,8 @@ export function readDshFinalMessage(data) {
 
 /**
  * Extract the target path from a `dsh` tool argument object.
- * Absolute paths inside `cwd` are normalized to checkout-relative POSIX paths so
- * glob-based pack rules match consistently; escaping paths are preserved verbatim
- * so refusal rules (such as `block-root-traversal`) still see them.
+ * `projectPath` makes the path of a project file relative to `cwd`, so rules match it.
+ * `dsh` expands `~` but, unlike Pi, not `@` or a Git Bash drive such as `/c/`.
  */
 export function extractPathFromInput(input, cwd = null) {
   if (!input || typeof input !== 'object') return undefined;
@@ -172,13 +205,8 @@ export function extractPathFromInput(input, cwd = null) {
     input.target;
   if (typeof candidate !== 'string' || candidate.trim().length === 0) return undefined;
   const trimmed = candidate.trim();
-  if (cwd && isAbsolute(trimmed)) {
-    const inside = resolveInsideCheckout(cwd, trimmed);
-    if (inside.ok && inside.relPath) {
-      return inside.relPath.slice(0, 4096);
-    }
-  }
-  return trimmed.slice(0, 4096);
+  const expand = (path) => path.startsWith('~') ? expandToolPath(path) : path;
+  return (cwd ? projectPath(cwd, trimmed, expand) : trimmed).slice(0, 4096);
 }
 
 export function extractCommandFromInput(toolName, input) {
@@ -444,7 +472,7 @@ export function captureObservationsForEvent({
   }
 
   const missing = Array.isArray(extraMissing) ? [...extraMissing] : [];
-  const facts = extraFacts && typeof extraFacts === 'object' ? { ...extraFacts } : {};
+  const facts = { ...(extraFacts && typeof extraFacts === 'object' ? extraFacts : {}), ...(path && cwd ? realPathFact(cwd, path) : {}) };
   if (commandUnreadable) facts.command_unreadable = true;
   const fileExcerpts = [];
   const dirListings = [];
@@ -530,7 +558,8 @@ export function captureObservationsForEvent({
     } else if (tool === 'write' && !isError && path && path.endsWith('.json')) {
       const cap = captureFileExcerpt(cwd, path);
       if (cap.excerpt) {
-        fileExcerpts.push(cap.excerpt);
+        // Detectors match an excerpt by the event's path, which can go through a link.
+        fileExcerpts.push({ ...cap.excerpt, path });
       } else if (cap.missing) {
         missing.push(cap.missing);
       }

@@ -1,0 +1,116 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-terraform",
+  "layer": "stack",
+  "version": "1.2.0",
+  "owner": "pathguided",
+  "digest": "sha256:761540da0de42caddf44ce50e772d1ba4653e899eadbc68611e20cf2e4630cce",
+  "description": "Review the planning workflow and resource address changes.",
+  "rules": [
+    {
+      "id": "terraform-plan",
+      "pack": "stack",
+      "description": "Review infrastructure changes through the project’s approved planning process.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit",
+          "write"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "terraform-plan"
+        }
+      },
+      "do": {
+        "tell": "Use the project’s stated Terraform plan permissions. If a local preview is authorized, inspect the full plan in the owning root and workspace. If planning belongs to a review runner, submit the diff there. Applying or destroying resources needs separate authorization."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "terraform",
+        "guidance"
+      ]
+    },
+    {
+      "id": "terraform-address",
+      "pack": "stack",
+      "description": "Check a Terraform resource declaration that disappeared from a file.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "terraform-address"
+        }
+      },
+      "do": {
+        "tell": "A Terraform resource address disappeared from this file. Check for a move elsewhere in the module. For a rename, consider an approved moved block to preserve identity. Confirm any planned replacement or destruction is intended."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "terraform",
+        "guidance"
+      ]
+    },
+    {
+      "id": "terraform-stale-plan",
+      "pack": "stack",
+      "description": "Keep review and execution tied to the same Terraform plan.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "stack_diagnostic",
+        "params": {
+          "diagnostic": "terraform-stale-plan"
+        }
+      },
+      "do": {
+        "tell": "The saved Terraform plan is stale. Stop the apply. Confirm the workspace, backend and intervening state changes. Have the authorized planner create a replacement and review its full impact. Obtain approval for that plan before applying it."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "terraform",
+        "recovery"
+      ]
+    },
+    {
+      "id": "terraform-state-lock",
+      "pack": "stack",
+      "description": "Preserve the state lock and identify its owner before retrying.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "stack_diagnostic",
+        "params": {
+          "diagnostic": "terraform-state-lock"
+        }
+      },
+      "do": {
+        "tell": "Terraform could not acquire the state lock. Match the workspace and backend to the intended run and check for an active writer. Coordinate with the lock owner. Leave locking enabled and follow the project’s recovery procedure if the lock is abandoned."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "terraform",
+        "recovery"
+      ]
+    }
+  ]
+}

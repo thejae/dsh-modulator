@@ -2,9 +2,9 @@
   "schema_version": "pathguided-modulator-rule-pack/v2",
   "pack_id": "pathguided-stack-python-mypy",
   "layer": "stack",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "owner": "pathguided",
-  "digest": "sha256:df5dfdff3eee5079a19698e85043462f3d0ba76d5caa76850a3580dddcd750aa",
+  "digest": "sha256:9ad8863204205ef1b402ca627829e16870ed680f29808f0dbe257607389f8d0e",
   "description": "Conservative stack pack for Python projects that configure mypy.",
   "rules": [
     {
@@ -84,7 +84,7 @@
         "within_turns": 10
       },
       "if_ignored": {
-        "refuse": "The current Python code has no passing type check. Run `mypy` on the project, not on single files, with the project's own runner if it has one (for example `uv run mypy .`), without a pipe, and fix what your changes broke."
+        "refuse": "The current Python code has no passing type check. Run `mypy` on the project, not on single files, with the project's own runner if it has one (for example `uv run mypy .`), without a pipe or `; echo`, and fix what your changes broke."
       },
       "limit": {
         "per_session": 1
@@ -93,6 +93,32 @@
         "python",
         "mypy",
         "verification"
+      ]
+    },
+    {
+      "id": "mypy-untyped-import",
+      "pack": "stack",
+      "description": "Resolve an untyped dependency at its boundary.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "stack_diagnostic",
+        "params": {
+          "diagnostic": "mypy-untyped-import"
+        }
+      },
+      "do": {
+        "tell": "Mypy found an installed dependency without type information. Check the interpreter and the dependency’s typing support or matching stub package. If the project needs an exception, scope it to the affected import. Keep unrelated type checks enabled and rerun mypy."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "python-mypy",
+        "recovery"
       ]
     }
   ]

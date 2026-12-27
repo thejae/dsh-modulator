@@ -30,3 +30,13 @@ export function disabledRuleOptions(config, env, primary) {
     disabledRulesSource: (id) => configured.includes(id) ? '.modulator/config.json' : envName,
   };
 }
+
+/**
+ * Refuse variables that point Git at another repository. A Git hook can export absolute paths into the
+ * caller's repository, and they override the working directory of every Git command, also in isolated copies.
+ */
+export function checkGitEnvironment(env = process.env) {
+  const override = Object.keys(env).find(key =>
+    /^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|SHALLOW_FILE)$/i.test(key));
+  if (override) throw new Error(`Unset ${override} first, so that Git uses the intended checkout.`);
+}

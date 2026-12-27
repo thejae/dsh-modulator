@@ -1,0 +1,63 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-openapi",
+  "layer": "stack",
+  "version": "1.0.0",
+  "owner": "pathguided",
+  "digest": "sha256:901c58e9e318515259fd1da2a7ea03babde47fc4d5131dadeac6c1b2be00e2b7",
+  "description": "Check OpenAPI client generation direction and ownership.",
+  "rules": [
+    {
+      "id": "openapi-binding-edit",
+      "pack": "stack",
+      "description": "Review a direct edit to a listed generated TypeScript client.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "openapi-binding-edit"
+        }
+      },
+      "do": {
+        "tell": "Regeneration can overwrite this OpenAPI client edit. Trace the change to its owner, which may be server code, a maintained contract or a generator setting. Preserve unrelated work. Follow the approved generation workflow or hand off the pending change."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "openapi",
+        "guidance"
+      ]
+    },
+    {
+      "id": "openapi-input-edit",
+      "pack": "stack",
+      "description": "Check downstream effects after editing an OpenAPI generator input.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "openapi-input-edit"
+        }
+      },
+      "do": {
+        "tell": "This document is configured as a TypeScript client input and may itself be generated. Verify the authoritative source and review affected consumers. If local generation is authorized, check the scoped output diff. If another owner generates it, report what needs refreshing."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "openapi",
+        "guidance"
+      ]
+    }
+  ]
+}

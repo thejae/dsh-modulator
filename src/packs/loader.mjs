@@ -716,7 +716,7 @@ export function loadRepoModulatorDir(repoPath, options = {}) {
 /**
  * Discover and load all packs for a session:
  * bundled `universal`, requested/configured `stack` packs, repository `.modulator/` packs,
- * and optional explicit extra pack paths.
+ * optional opinion pack names, and explicit extra pack paths.
  *
  * With `detectStacks`, a project that names no stack gets the bundled packs that match its files.
  * `stacks` in the config (even an empty list) or a stack pack in `extraPackPaths` is a choice and
@@ -727,6 +727,8 @@ export function discoverPacks({
   repoPath = null,
   stacks = [],
   detectStacks = false,
+  currentEdit = undefined,
+  opinions = [],
   includeUniversal,
   requireUniversal = false,
   extraPackPaths = [],
@@ -770,6 +772,24 @@ export function discoverPacks({
   errors.push(...bundled.errors);
   issues.push(...bundled.issues);
 
+  // Style choices are explicit. They never suppress framework discovery, and a
+  // checkout cannot substitute its own file for a selected bundled opinion.
+  for (const name of new Set(opinions)) {
+    if (typeof name !== 'string' || !RE_STACK_NAME.test(name)) {
+      const message = `Invalid opinion name ${JSON.stringify(name)}`;
+      errors.push(message);
+      issues.push({ code: CONTRACT_ERROR_CODES.INVALID_FORMAT, path: 'opinions', message });
+      continue;
+    }
+    const file = join(DEFAULT_BUNDLED_PACKS_DIR, 'opinion', name, 'pack.json');
+    const res = loadPackFile(file, { expectedLayer: 'stack', sourceKind: 'bundled_stack', registry });
+    if (res.ok) allPacks.push(res.loaded);
+    else {
+      errors.push(...res.errors);
+      issues.push(...res.issues);
+    }
+  }
+
   const extraPacks = [];
   for (const extraPath of extraPackPaths) {
     const res = loadPackFile(extraPath, {
@@ -787,7 +807,7 @@ export function discoverPacks({
 
   if (detectStacks && mergedStacks.length === 0 && repoResult && !Object.hasOwn(repoResult.config ?? {}, 'stacks') &&
       !extraPacks.some((p) => p.layer === 'stack')) {
-    for (const { stack, file } of detectProjectStacks(repoResult.repo_path)) {
+    for (const { stack, file } of detectProjectStacks(repoResult.repo_path, currentEdit)) {
       const found = loadBundledPacks({ packsDir, stacks: [stack], includeUniversal: false, registry });
       // Nobody asked for this pack, so a custom packs folder can leave it out.
       if (found.issues.some((issue) => issue.code === 'PACK_NOT_FOUND')) continue;

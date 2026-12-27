@@ -4,6 +4,8 @@
 
 import { dirname, resolve } from 'node:path';
 import { formatUnsupportedRules } from '../../packs/index.mjs';
+import { patchPaths } from '../patch-paths.mjs';
+import { formatModulatorNotes } from '../reminder-format.mjs';
 import {
   OPENCODE_VERIFIED_CAPABILITIES,
   buildOpenCodeAdapterCapabilities,
@@ -19,11 +21,25 @@ export const OPENCODE_2_BUILT_IN_RULES = Object.freeze({
 });
 
 const OPENCODE_2_HOST = Object.freeze({
+  name: 'OpenCode',
+  envPrefix: 'OPENCODE_MODULATOR',
   adapter_id: 'opencode2',
   display_name: 'OpenCode 2 Adapter',
-  capabilities: Object.freeze({ ...OPENCODE_VERIFIED_CAPABILITIES, change_output: true }),
+  capabilities: Object.freeze({ ...OPENCODE_VERIFIED_CAPABILITIES, change_output: true, refuse_finish: true }),
   builtInRules: OPENCODE_2_BUILT_IN_RULES,
 });
+
+// OpenCode accepts a hook name that it does not know, so only the version shows that the finish hook exists.
+const FINISH_HOOK_SINCE = [2, 6, 7];
+
+function hasFinishHook(version) {
+  const parts = /^(\d+)\.(\d+)\.(\d+)$/.exec(version ?? '')?.slice(1).map(Number);
+  if (parts?.[0] !== FINISH_HOOK_SINCE[0]) return false;
+  return (parts[1] - FINISH_HOOK_SINCE[1] || parts[2] - FINISH_HOOK_SINCE[2]) >= 0;
+}
+
+const hostFor = (version) => hasFinishHook(version) ? OPENCODE_2_HOST
+  : { ...OPENCODE_2_HOST, capabilities: { ...OPENCODE_2_HOST.capabilities, refuse_finish: false } };
 
 export function buildOpenCode2AdapterCapabilities(overrides = {}) {
   return buildOpenCodeAdapterCapabilities(overrides, OPENCODE_2_HOST);
@@ -36,13 +52,10 @@ export function buildOpenCode2AdapterCapabilities(overrides = {}) {
 function readCalls(tool, input) {
   if (tool === 'shell') return [{ tool: 'bash', args: input }];
   if (tool !== 'patch') return [{ tool, args: input }];
-  const patch = typeof input === 'string' ? input : input?.patchText;
-  const paths = String(patch ?? '').split('\n')
-    .map((line) => /^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$/s.exec(line.trim())?.[1].trim())
-    .filter(Boolean);
+  const paths = patchPaths(typeof input === 'string' ? input : input?.patchText);
   return paths.length === 0
     ? [{ tool: 'edit', args: input }]
-    : [...new Set(paths)].map((path) => ({ tool: 'edit', args: { path } }));
+    : paths.map((path) => ({ tool: 'edit', args: { path } }));
 }
 
 function readContent(content) {
@@ -56,7 +69,6 @@ async function attach(ctx, runtime) {
   const sessions = new Set();
   const storedOutputs = new Set();
 
-  // Experimental hooks may change in any 2.x release, so no rule depends on one.
   await ctx.session.hook('context', async (event) => {
     sessions.add(event.sessionID);
     const output = { system: [] };
@@ -78,26 +90,32 @@ async function attach(ctx, runtime) {
     const original = failed
       ? String(event.error?.message ?? event.error)
       : content.filter((part) => part.type === 'text').map((part) => part.text).join('\n');
-    const output = { output: original, metadata: failed ? { error: true } : event.result.metadata };
+    const output = { output: original, metadata: failed ? { error: true } : event.result.metadata, modulatorNotes: [] };
     for (const [index, { tool, args }] of readCalls(event.tool, event.input).entries()) {
       await hooks['tool.execute.after'](
-        { sessionID: event.sessionID, callID: callId(event, index), tool, args, nested: event.codemode },
+        { sessionID: event.sessionID, callID: callId(event, index), tool, args, nested: event.codemode, separateNotes: true },
         output,
       );
     }
     if (output.storedPath) storedOutputs.add(dirname(output.storedPath));
-    if (output.output === original) return;
+    const formattedNotes = formatModulatorNotes(output.modulatorNotes);
+    const textChanged = output.output !== original;
+    if (!textChanged && !formattedNotes) return;
     // OpenCode shortens a long output before this hook runs and names the file with all of it.
     const fullOutput = event.result?.output?.fullOutputPath;
-    if (fullOutput && !output.output.includes(fullOutput)) {
+    if (textChanged && fullOutput && !output.output.includes(fullOutput)) {
       output.output += `\n\n[OpenCode shortened this output first. All of it is in ${fullOutput}]`;
     }
     if (failed) {
-      event.error = { message: output.output, error: event.error?.error, metadata: event.error?.metadata };
+      const message = [output.output, formattedNotes].filter((part) => part.length > 0).join('\n\n');
+      event.error = { message, error: event.error?.error, metadata: event.error?.metadata };
     } else {
+      const baseParts = textChanged
+        ? [{ type: 'text', text: output.output }, ...content.filter((part) => part.type !== 'text')]
+        : [...content];
       event.result = {
         ...event.result,
-        content: [{ type: 'text', text: output.output }, ...content.filter((part) => part.type !== 'text')],
+        content: formattedNotes ? [...baseParts, { type: 'text', text: formattedNotes }] : baseParts,
       };
     }
   });
@@ -114,6 +132,7 @@ async function attach(ctx, runtime) {
   const events = ctx.event.subscribe({
     types: [
       'session.step.ended',
+      'session.compaction.ended',
       'session.execution.succeeded',
       'session.execution.failed',
       'session.execution.interrupted',
@@ -137,30 +156,68 @@ async function attach(ctx, runtime) {
                 },
               },
             }
-          : { type: 'session.idle', properties: { sessionID: data.sessionID } },
+          : {
+              type: type === 'session.compaction.ended' ? 'session.compacted' : 'session.idle',
+              properties: { sessionID: data.sessionID },
+            },
       });
     }
   })().catch(() => {});
 
+  // What the user must read with the next step of a session. OpenCode 2.x runs plugins in a server, and shows its
+  // stderr to nobody, so the same text also goes to the server log.
+  const notices = new Map();
+  const parentOf = async (sessionID) =>
+    (await ctx.session.get({ sessionID }).catch(() => null))?.parentID ?? null;
+
+  const checksFinish = runtime.adapter.getCapabilities().capabilities.refuse_finish;
+  if (checksFinish) await ctx.session.hook('experimental.idle', async ({ sessionID }) => {
+    if (!sessions.has(sessionID)) return;
+    try {
+      const { refusal, unresolved } = await runtime.controller.finish({
+        sessionID,
+        parentID: await parentOf(sessionID),
+        finalMessage: runtime.role === 'review' ? await readFinalMessage(ctx, sessionID) : null,
+      });
+      if (refusal) {
+        await ctx.session.synthetic({ sessionID, text: refusal, description: 'Modulator: open checks before the end' });
+      } else if (unresolved) {
+        process.stderr.write(`modulator: ${unresolved}\n`);
+        notices.set(sessionID, unresolved);
+      }
+    } catch (error) {
+      process.stderr.write(`modulator: the finish checks failed: ${error?.message ?? error}\n`);
+    }
+  });
+
   const notice = formatUnsupportedRules(runtime.resolution, { host: 'OpenCode 2', adapter: 'opencode2' }).trim();
-  if (notice) {
-    // OpenCode 2.x runs plugins in a server, and shows its stderr to nobody. This text goes to the server log.
-    process.stderr.write(`${notice}\n`);
-    // Only the description of a step message is visible to the user. The model reads the text.
-    const told = new Set();
-    if (mode === 'active') await ctx.session.hook('experimental.step', async (event) => {
-      if (!event.first || told.has(event.sessionID)) return;
-      told.add(event.sessionID);
-      const session = await ctx.session.get({ sessionID: event.sessionID }).catch(() => null);
-      if (!session?.parentID) event.messages.push({ text: 'Modulator is active.', description: notice });
-    });
-  }
+  if (notice) process.stderr.write(`${notice}\n`);
+  // Only the description of a step message is visible to the user. The model reads the text.
+  const told = new Set();
+  if (mode === 'active' && (notice || checksFinish)) await ctx.session.hook('experimental.step', async (event) => {
+    const { sessionID } = event;
+    if (!event.first) return;
+    if (notices.has(sessionID)) {
+      event.messages.push({ text: 'The last turn ended with unresolved checks.', description: notices.get(sessionID) });
+      notices.delete(sessionID);
+    }
+    if (!notice || told.has(sessionID)) return;
+    told.add(sessionID);
+    if (!await parentOf(sessionID)) event.messages.push({ text: 'Modulator is active.', description: notice });
+  });
 
   return async () => {
     stop.abort();
     await reading;
     await hooks.dispose();
   };
+}
+
+/** The last answer, which holds the verdict of a review. */
+async function readFinalMessage(ctx, sessionID) {
+  const last = (await ctx.session.context({ sessionID })).findLast(({ type }) => type === 'assistant');
+  if (!last) return null;
+  return { role: 'assistant', stopReason: last.finish, content: last.content.filter(({ type }) => type === 'text') };
 }
 
 function callId(event, index) {
@@ -183,7 +240,7 @@ async function attachBarrier(ctx, error) {
 export async function setupOpenCode2(ctx) {
   let runtime;
   try {
-    runtime = await createOpenCodePluginRuntime(ctx.location, ctx.options, process.env, OPENCODE_2_HOST);
+    runtime = await createOpenCodePluginRuntime(ctx.location, ctx.options, process.env, hostFor(ctx.app?.version));
     if (runtime.mode === 'off') return undefined;
     return await attach(ctx, runtime);
   } catch (error) {

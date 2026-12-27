@@ -76,10 +76,11 @@ export function spawnPi(bin, args, options, platform = process.platform) {
 
 // A closing terminal or repeated Ctrl+C signals ps as well as its caller. Run it
 // again: an empty list would leave Pi's commands running. A timeout sets error.
+// On a busy Mac, ps can need more than five seconds to list every environment.
 function runPs(args) {
   let ps;
   do {
-    ps = spawnSync('ps', args, { encoding: 'utf8', timeout: 5000, maxBuffer: 64 * 1024 * 1024 });
+    ps = spawnSync('ps', args, { encoding: 'utf8', timeout: 30_000, maxBuffer: 64 * 1024 * 1024 });
   } while (!ps.error && ['SIGHUP', 'SIGINT', 'SIGTERM'].includes(ps.signal));
   return ps;
 }

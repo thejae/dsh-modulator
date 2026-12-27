@@ -1,0 +1,116 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-prisma",
+  "layer": "stack",
+  "version": "1.2.0",
+  "owner": "pathguided",
+  "digest": "sha256:d7b729030797d05bcfe9caefec7351095867abff2b45e76f5ade733b551ff430",
+  "description": "Check whether a schema edit requires refreshing the Prisma client.",
+  "rules": [
+    {
+      "id": "prisma-client",
+      "pack": "stack",
+      "description": "Check whether a schema edit requires refreshing the Prisma client.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit",
+          "write"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "prisma-client"
+        }
+      },
+      "do": {
+        "tell": "This Prisma schema generates a client. Check whether the changed fields affect callers and generated types. Use the owning package’s generation workflow if allowed. If CI owns generation, leave generated files alone and report the pending step. Check migration policy separately."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "prisma",
+        "guidance"
+      ]
+    },
+    {
+      "id": "prisma-failed-migration",
+      "pack": "stack",
+      "description": "Identify partially applied migrations before retrying a deployment.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "stack_diagnostic",
+        "params": {
+          "diagnostic": "prisma-failed-migration"
+        }
+      },
+      "do": {
+        "tell": "Prisma reports a failed migration. Pause retries. Confirm the target database, inspect the migration log and compare the intended SQL with the applied changes. Have the owner approve recovery before marking a migration resolved or changing database state."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "prisma",
+        "recovery"
+      ]
+    },
+    {
+      "id": "prisma-shadow-database",
+      "pack": "stack",
+      "description": "Separate a failed shadow replay from the target database.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "stack_diagnostic",
+        "params": {
+          "diagnostic": "prisma-shadow-database"
+        }
+      },
+      "do": {
+        "tell": "Prisma could not replay the migration history in the shadow database. Find the first failing migration and underlying database error. Check the replay prerequisites and the configured shadow target before considering any change to the development database."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "prisma",
+        "recovery"
+      ]
+    },
+    {
+      "id": "prisma-output-edit",
+      "pack": "stack",
+      "description": "Check a direct edit inside the Prisma client generator output.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "prisma-output-edit"
+        }
+      },
+      "do": {
+        "tell": "A later Prisma generation can overwrite this edit. Trace the affected type or query back to the owning schema or caller. Preserve unrelated changes, correct the source if appropriate and use the project’s generation workflow only if authorized. If CI owns generation, report what remains."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "prisma",
+        "guidance"
+      ]
+    }
+  ]
+}

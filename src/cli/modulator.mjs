@@ -1,6 +1,10 @@
 #!/usr/bin/env node
 // Pure-ESM CLI for PathGuided Modulator (`modulator`, alias `pi-modulator`).
 // Subcommands:
+//   init       — Detect stacks and harnesses, write `.modulator/config.json`, and print how to start.
+//   check-spec — Surface two-way spec ambiguities before a build and optionally prepend settled readings.
+//   witness    — Let another model test a change in any Git checkout with probes that Modulator runs again.
+//   summary    — Show what Modulator did in the latest session.
 //   detectors  — List all trusted detectors with events, params schema, expect support, and facts.
 //   transforms — List all built-in transforms with targets and params schema.
 //   facts      — List all built-in `{fact}` template placeholders and descriptions.
@@ -23,13 +27,24 @@ import {
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { explainStackFile, formatStackFile } from './stack-explain.mjs';
 import { canonicalizeRepoPath, checkStoreFile, isPathInsideDir, writeFileAtomic } from '../packs/local-files.mjs';
-import { disabledRuleOptions, parseStackChoice, pickEnv } from '../adapters/env.mjs';
+import { disabledRuleOptions, parseCommaList, parseStackChoice, pickEnv } from '../adapters/env.mjs';
 import { buildPiAdapterCapabilities } from '../adapters/pi/index.mjs';
+import { buildHermesAdapterCapabilities } from '../adapters/hermes/index.mjs';
+import { buildClaudeCodeAdapterCapabilities, resolveHookConfig } from '../adapters/claude-code/index.mjs';
+import { CLAUDE_CODE_HOST, prepareClaudeReviews } from '../adapters/claude-code/hook.mjs';
+import { buildCodexAdapterCapabilities, CODEX_BUILT_IN_RULES, CODEX_HOST } from '../adapters/codex/index.mjs';
+import { AGY_BUILT_IN_RULES, buildAgyAdapterCapabilities } from '../adapters/agy/index.mjs';
+import { STRIX_BUILT_IN_RULES, buildStrixAdapterCapabilities } from '../adapters/strix/index.mjs';
+import { CLINE_BUILT_IN_RULES, buildClineAdapterCapabilities } from '../adapters/cline/index.mjs';
+import { CURSOR_BUILT_IN_RULES, buildCursorAdapterCapabilities } from '../adapters/cursor/index.mjs';
+import { OMP_BUILT_IN_RULES, buildOmpAdapterCapabilities } from '../adapters/omp/index.mjs';
 import { DSH_BUILT_IN_RULES, buildDshAdapterCapabilities, checkoutRoot } from '../adapters/dsh/index.mjs';
 import {
   OPENCODE_2_BUILT_IN_RULES, OPENCODE_BUILT_IN_RULES, buildOpenCode2AdapterCapabilities, buildOpenCodeAdapterCapabilities,
 } from '../adapters/opencode/index.mjs';
+import { KILO_BUILT_IN_RULES, buildKiloAdapterCapabilities } from '../adapters/kilo/index.mjs';
 import {
   SCHEMA_VERSIONS,
   checkRuleCapabilities,
@@ -40,6 +55,9 @@ import {
   validateRulePack,
 } from '../contracts/index.mjs';
 import { createEngine } from '../core/index.mjs';
+import { loadModelProfiles } from '../config/model-profiles.mjs';
+import { resolveFamilyPolicy } from '../config/family-policy.mjs';
+import { profileRules } from '../core/model-profiles.mjs';
 import { createDefaultRegistry } from '../detectors/index.mjs';
 import {
   SILENT_TRIAL_VERDICTS,
@@ -70,6 +88,7 @@ import {
   defaultRecordsDir,
   defaultStateDir,
   discoverPacks,
+  loadRepoConfig,
   enginePackOptions,
   formatExplain,
   loadPackFile,
@@ -82,6 +101,10 @@ import {
   replayTrace,
   verifyReplayDeterminism,
 } from '../replay/index.mjs';
+import { checkInitFlags, cmdInit } from './init.mjs';
+import { cmdSummary } from './session-summary.mjs';
+import { cmdWitness } from './witness.mjs';
+import { cmdCheckSpec } from './check-spec.mjs';
 
 const HELP_TEXT = `modulator — PathGuided Modulator CLI (alias: pi-modulator)
 
@@ -89,6 +112,73 @@ Usage:
   modulator <command> [subcommand] [options]
 
 Commands:
+  init [options]
+      Set up a project: detect its stacks, write .modulator/config.json, and print the commands
+      that start each harness found on PATH. Starts nothing and never shows credentials.
+      Options:
+        --cwd <dir>            Project directory (default: cwd; --repo also works)
+        --mode <active|silent|off> Mode to store in the config (default: active)
+        --review-model <provider/model> Add this review model to the printed commands
+        --second-look <provider/model>  Add a second look by this model to the printed Pi, dsh, Claude Code
+                               and modulator-harness build commands
+        --witness <provider/model[,provider/model]> Let one or two other models test a finished build with
+                               probes that Modulator runs again. Adds them to the printed Pi, dsh, Claude Code
+                               and modulator-harness build commands, and prints the setting for
+                               ~/.config/modulator/config.json. Keeps an existing project config as it is.
+                               "self" is the build's own model. "auto" chooses a model of another family from
+                               the providers you have credentials for, or "self" if there is none
+        --write-user-config    Save the chosen models in that file. Pi reads all of them, dsh and Claude Code
+                               only the witness models, and modulator-harness none. Keeps its other settings
+                               and a .bak copy, and refuses a file inside the project
+        --dry-run              Show the changes without writing any file
+        --force                Replace an existing project config that differs
+        --json                 Emit structured JSON output
+
+  check-spec (<spec-path> | --spec <path>) [options]
+      List up to 12 sentences in a specification that two careful developers would implement differently,
+      with concrete A/B situations and the model's default assumption, so the author can settle them
+      before starting a build. Never auto-votes silently.
+      Options:
+        --spec <path>          Specification file to inspect (or pass as positional argument)
+        --model <provider/model[:thinking]|auto> Model to inspect the spec (recommended: the build model;
+                               default: auto)
+        --max-items <1..12>    Maximum ambiguities to list (default: 12)
+        --timeout-ms <ms>      Time limit for the model call (default: 180000)
+        --items <path>         Reuse saved --json output from an earlier check-spec run (offline)
+        --answers <path>       JSON map of item number to "A", "B", "skip", or custom text (requires --items)
+        --out <path>           Write spec copy with ## Settled readings prepended (requires --answers)
+        --force                Allow overwriting an existing --out file
+        --json                 Emit structured JSON output
+
+  witness (--spec <path> | --prompt <text>) [options]
+      Check a finished change against its task, in any Git checkout and with any coding agent. Another
+      model writes probes in a disposable copy, and Modulator reports only those that fail again in a
+      fresh copy. Needs Pi on PATH to run the model, which its provider bills. The checkout and its
+      index stay as they are. Exit code 0: no violation found, or no change. 1: a probe failed.
+      2: wrong options, or a model did not finish its check.
+      Options:
+        --spec <path>          File with the task or specification
+        --prompt <text>        Task as text. With --spec, it comes before the file
+        --model <provider/model[:thinking][,model2]|auto> One or two models (default: MODULATOR_WITNESS, then
+                               witness_models in ~/.config/modulator/config.json, then auto). "auto" takes
+                               a model from a provider that you have credentials for
+        --base <git-ref>       Check everything that differs from this commit (default: HEAD, so only
+                               uncommitted changes)
+        --cwd <dir>            Directory in the checkout (default: cwd; --repo also works)
+        --timeout-ms <ms>      Time limit for the whole check (default: 10 minutes for each model's search)
+        --save-probes <dir>    Keep the failing probes in this directory, which must be outside the checkout
+        --json                 Emit structured JSON output
+
+  summary [options]
+      Show what Modulator did in the latest recorded session on this machine: held finishes,
+      reviews, witness checks, repaired writes, stored outputs, skipped rules and spend.
+      Options:
+        --session <id>         Show this session instead of the latest
+        --file <path>          Read records from a JSONL or JSON file instead of the local store
+        --records-dir <path>   Override the local records directory
+        --state-dir <path>     Override out-of-repo state directory
+        --json                 Emit structured JSON output
+
   detectors [options]
       List every trusted detector in the default registry with supported events, params schema,
       expectation support, and provided facts.
@@ -115,7 +205,7 @@ Commands:
                                canonical SHA-256 digest
         digest <path>          Compute canonical SHA-256 digest (use --write to stamp into file)
       Options:
-        --adapter <pi|dsh|opencode|opencode2> Target adapter capability profile for rule validate (default: pi)
+        --adapter <pi|dsh|opencode|opencode2|hermes|claude-code|codex|agy|kilo|omp|cursor|cline|strix> Target adapter capability profile for rule validate (default: pi)
         --repo <path>          Repository path (default: cwd for init; optional context for validate)
         --id <pack-id>         Pack ID slug for rule init
         --force                Allow rule init to overwrite existing .modulator/pack.json
@@ -164,11 +254,16 @@ Commands:
       Show resolved active, overridden, disabled, and rejected rules with pack origins.
       Reads the stack, disabled-rule and storage variables of the chosen adapter. Flags override them.
       Options:
-        --adapter <pi|dsh|opencode|opencode2> Target adapter capability profile (default: pi)
+        --adapter <pi|dsh|opencode|opencode2|hermes|claude-code|codex|agy|kilo|omp|cursor|cline|strix> Target adapter capability profile (default: pi)
         --repo <path>          Repository path (default: cwd for Pi, Git root for headless adapters)
         --model <id>           Filter by model after headless adapter activation checks
+        --file <path>          Show build rule evidence for one existing file under --repo
+        --operation <name>     Inspect read (default), edit or write without changing the file
         --stack <a,b|none>     Comma-separated stack packs, or none (default: detected from project files)
         --pack <path>          Explicit extra rule pack JSON path (repeatable)
+        MODULATOR_OPINIONS     Load comma-separated style packs (see packs/opinion)
+        MODULATOR_MODEL_PROFILES  Optional absolute path to an exported v2 reminder bundle
+        MODULATOR_PROFILE_CONTEXT  Exact provider/revision/reasoning context for that bundle
         --no-universal         Exclude bundled universal pack
         --packs-dir <path>     Override bundled packs directory
         --full-digest          Show full SHA-256 digests
@@ -252,7 +347,7 @@ Commands:
 const BOOLEAN_FLAGS = new Set([
   'help', 'json', 'no-universal', 'full-digest', 'include-revoked', 'all', 'verify-determinism',
   'scorecard', 'markdown', 'show-zero-suppressions', 'local-only', 'opt-in', 'no-redact', 'keep-file-excerpts',
-  'force', 'write',
+  'force', 'write', 'dry-run', 'write-user-config',
 ]);
 
 const ADAPTER_CAPABILITY_BUILDERS = Object.freeze({
@@ -260,16 +355,38 @@ const ADAPTER_CAPABILITY_BUILDERS = Object.freeze({
   dsh: buildDshAdapterCapabilities,
   opencode: buildOpenCodeAdapterCapabilities,
   opencode2: buildOpenCode2AdapterCapabilities,
+  hermes: buildHermesAdapterCapabilities,
+  'claude-code': buildClaudeCodeAdapterCapabilities,
+  codex: buildCodexAdapterCapabilities,
+  agy: buildAgyAdapterCapabilities,
+  kilo: buildKiloAdapterCapabilities,
+  omp: buildOmpAdapterCapabilities,
+  cursor: buildCursorAdapterCapabilities,
+  cline: buildClineAdapterCapabilities,
+  strix: buildStrixAdapterCapabilities,
 });
 const BUILT_IN_RULES = Object.freeze({
-  dsh: DSH_BUILT_IN_RULES, opencode: OPENCODE_BUILT_IN_RULES, opencode2: OPENCODE_2_BUILT_IN_RULES,
+  dsh: DSH_BUILT_IN_RULES, opencode: OPENCODE_BUILT_IN_RULES, opencode2: OPENCODE_2_BUILT_IN_RULES, kilo: KILO_BUILT_IN_RULES,
 });
 const SUPPORTED_ADAPTERS = Object.freeze(Object.keys(ADAPTER_CAPABILITY_BUILDERS));
 
-function resolveAdapterCapabilities(adapterName = 'pi') {
-  const capabilities = ADAPTER_CAPABILITY_BUILDERS[adapterName]();
+function resolveAdapterCapabilities(adapterName = 'pi', repoPath, discovered) {
+  let limits;
+  let adapterRules = {};
+  const host = { 'claude-code': CLAUDE_CODE_HOST, codex: CODEX_HOST }[adapterName];
+  if (host) {
+    const root = checkoutRoot(repoPath ?? process.cwd());
+    const config = discovered ? discovered.config : loadRepoConfig(root).config;
+    const cfg = resolveHookConfig(process.env, host);
+    const prepared = prepareClaudeReviews(cfg, process.env, root, config, discovered?.packs, host);
+    if (discovered) discovered.packs = prepared.packs;
+    limits = prepared.limits;
+    adapterRules = host.disabledRules?.(cfg) ?? {};
+  }
+  const capabilities = ADAPTER_CAPABILITY_BUILDERS[adapterName](limits);
   return {
     id: adapterName,
+    adapterRules,
     adapter_id: capabilities.adapter_id,
     display_name: capabilities.display_name,
     capabilities,
@@ -290,10 +407,14 @@ function formatAdapterSummaryLines(adapter) {
 const packFlags = ['stack', 'pack', 'no-universal', 'packs-dir', 'trust-store'];
 const recordFlags = ['records-dir', 'local-only', 'provider', 'model', 'mode'];
 const commands = {
+  init: [1, 'cwd', 'mode', 'review-model', 'second-look', 'witness', 'write-user-config', 'dry-run', 'force'],
+  'check-spec': [2, 'spec', 'model', 'max-items', 'timeout-ms', 'items', 'answers', 'out', 'force'],
+  witness: [1, 'spec', 'prompt', 'model', 'base', 'cwd', 'timeout-ms', 'save-probes'],
+  summary: [1, 'session', 'file', 'records-dir'],
   detectors: [1],
   transforms: [1],
   facts: [1],
-  explain: [1, ...packFlags, 'full-digest', 'model', 'adapter'],
+  explain: [1, ...packFlags, 'full-digest', 'model', 'adapter', 'file', 'operation'],
   replay: [2, ...packFlags, 'run', 'verify-determinism', 'scorecard', 'out'],
   scorecard: [2, 'records-dir', 'markdown', 'show-zero-suppressions'],
   'trust approve': [3, 'trust-store', 'pack', 'pack-id', 'approved-by'],
@@ -337,11 +458,19 @@ function parseCliArgs(argv) {
     seenFlags.add(name);
   }
 
+  if (command === 'init') checkInitFlags(flags);
+  if (command === 'summary' && flags.file && (flags['records-dir'] || flags['state-dir'])) {
+    throw new Error('Use either --file or a records location');
+  }
   if (command === 'trust' && [target, flags.pack, flags['pack-id'], flags.all].filter(Boolean).length > 1) {
     throw new Error('Choose one trust target by ID, path or --all');
   }
   if (command === 'trust' && target !== undefined && !target.trim()) throw new Error('Empty trust target');
   if (flags.format && !['json', 'jsonl'].includes(flags.format)) throw new Error('Expected --format json or jsonl');
+  if (flags.operation && !flags.file) throw new Error('--operation requires --file');
+  if (flags.operation && !['read', 'edit', 'write'].includes(flags.operation)) {
+    throw new Error('Expected --operation read, edit or write');
+  }
   if (flags.mode && !['active', 'silent', 'off'].includes(flags.mode)) throw new Error('Invalid --mode');
   if (flags.adapter !== undefined && !Object.hasOwn(ADAPTER_CAPABILITY_BUILDERS, flags.adapter)) {
     throw new Error(
@@ -366,7 +495,8 @@ function parseStacks(rawStacks) {
 // `explain` reads the variables of its adapter. Other commands have no adapter and use Pi's.
 // Both OpenCode generations load the same plugin folder, which reads the same variables.
 function adapterEnvName(name, adapterId) {
-  return `${adapterId === 'opencode2' ? 'OPENCODE' : adapterId.toUpperCase()}_MODULATOR_${name}`;
+  const prefix = { opencode2: 'OPENCODE', 'claude-code': 'CLAUDE' }[adapterId] ?? adapterId.toUpperCase();
+  return `${prefix}_MODULATOR_${name}`;
 }
 
 function readAdapterEnv(name, adapterId = 'pi') {
@@ -407,43 +537,57 @@ function makeRecordStore(flags, repoPath) {
 }
 
 function cmdExplain(flags, io) {
-  const adapter = resolveAdapterCapabilities(flags.adapter);
-  const headless = adapter.id !== 'pi';
+  const adapterId = flags.adapter ?? 'pi';
+  const headless = adapterId !== 'pi';
   const repoPath = flags.repo ? resolve(flags.repo) : headless ? checkoutRoot(process.cwd()) : process.cwd();
-  const stacks = parseStackChoice([flags.stack ?? readAdapterEnv('STACK', adapter.id)].flat().join(','));
+  const stacks = parseStackChoice([flags.stack ?? readAdapterEnv('STACK', adapterId)].flat().join(','));
   const extraPackPaths = (flags.pack ?? []).map((p) => resolve(p));
   const includeUniversal = flags['no-universal'] ? false : undefined;
   const packsDir = flags['packs-dir'] ? resolve(flags['packs-dir']) : DEFAULT_BUNDLED_PACKS_DIR;
   const model = typeof flags.model === 'string' && flags.model.trim() ? flags.model.trim() : null;
 
   const registry = createDefaultRegistry();
-  const trustStore = makeTrustStore(flags, adapter.id);
-  const capabilities = adapter.capabilities;
+  const trustStore = makeTrustStore(flags, adapterId);
 
   const discovered = discoverPacks({
     packsDir,
     repoPath,
     stacks,
     detectStacks: stacks === null,
+    opinions: parseCommaList(readAdapterEnv('OPINIONS', adapterId)),
     includeUniversal,
     extraPackPaths,
     registry,
     includeFailedTeamPacks: true,
   });
 
+  const chosen = disabledRuleOptions(discovered.config, process.env, adapterEnvName('DISABLE_RULES', adapterId));
+  const adapter = resolveAdapterCapabilities(adapterId, repoPath, discovered);
+  const { capabilities, adapterRules } = adapter;
   const resolution = resolvePacks(discovered.packs, {
     registry,
     capabilities,
     trustStore,
     repoPath,
     interactive: false,
-    ...disabledRuleOptions(discovered.config, process.env, adapterEnvName('DISABLE_RULES', adapter.id)),
-    builtInRules: BUILT_IN_RULES[adapter.id],
+    disabledRules: [...chosen.disabledRules, ...Object.keys(adapterRules)],
+    disabledRulesSource: (id) => Object.hasOwn(adapterRules, id) ? 'adapter' : chosen.disabledRulesSource(id),
+    builtInRules: BUILT_IN_RULES[adapter.id] ?? adapterRules,
+    disabledAutomaticRules: { codex: CODEX_BUILT_IN_RULES, agy: AGY_BUILT_IN_RULES, omp: OMP_BUILT_IN_RULES, cursor: CURSOR_BUILT_IN_RULES, cline: CLINE_BUILT_IN_RULES, strix: STRIX_BUILT_IN_RULES }[adapter.id],
     model,
     // Both headless plugins check enabled rules at startup before the model is known.
     checkCapabilitiesBeforeModel: headless,
     repoBudgets: discovered.config?.budgets ?? null,
   });
+
+  if (flags.file) {
+    const report = explainStackFile({
+      root: repoPath, file: flags.file, operation: flags.operation, adapter: adapter.id,
+      discovered, resolution, registry,
+    });
+    io.stdout(flags.json ? `${JSON.stringify(report, null, 2)}\n` : formatStackFile(report));
+    return report.ok ? 0 : 1;
+  }
 
   const combinedErrors = [...discovered.errors, ...resolution.errors.filter((e) => !discovered.errors.includes(e))];
   const seenIssueKeys = new Set();
@@ -455,7 +599,15 @@ function cmdExplain(flags, io) {
     combinedIssues.push(iss);
   }
   const ok = discovered.ok && resolution.ok;
+  const profiles = process.env.MODULATOR_MODEL_PROFILES && ok
+    ? loadModelProfiles(adapter.adapter_id, checkoutRoot(repoPath), registry, process.env, message => io.stderr(message + '\n'))
+    : [];
+  const reminders = profileRules(profiles.filter(p => !model || model === p.target.model), {
+    registry, capabilities, blocked: new Set(resolution.explain.map(r => r.rule_id)),
+  }).map(({ rule, pack_id, pack_digest, profileModel }) =>
+    ({ model: profileModel, role: rule.when.role, rule_id: rule.id, pack_id, pack_digest }));
 
+  const familyPolicy = flags.model ? resolveFamilyPolicy(flags.model, { env: process.env }) : null;
   if (flags.json) {
     io.stdout(
       `${JSON.stringify(
@@ -470,6 +622,8 @@ function cmdExplain(flags, io) {
           repo_path: discovered.repo_path,
           config_path: discovered.config_path,
           explain: resolution.explainReport,
+          ...(familyPolicy ? { family_policy: familyPolicy } : {}),
+          ...(process.env.MODULATOR_MODEL_PROFILES ? { profile_reminders: reminders } : {}),
           warnings: resolution.structuredWarnings,
           errors: combinedErrors,
           issues: combinedIssues,
@@ -485,6 +639,15 @@ function cmdExplain(flags, io) {
       ...report, errors: report.errors.filter(error => !reasons.has(error)),
     }, { fullDigest: Boolean(flags['full-digest']) });
     const adapterLines = formatAdapterSummaryLines(adapter);
+    if (familyPolicy) {
+      const featureNames = familyPolicy.active.map((p) => `${p.id} (${p.source})`);
+      const reasoningNames = (familyPolicy.workload_thinking ?? []).map((p) => `${p.workload}:${p.rule} (${p.source})`);
+      const names = [...featureNames, ...reasoningNames].join(', ') || 'none';
+      adapterLines.push(`Model family policy (${familyPolicy.family ?? 'unknown'}${familyPolicy.enabled ? '' : ', off'}): ${names}`);
+    }
+    if (process.env.MODULATOR_MODEL_PROFILES) {
+      adapterLines.push('Applicable model reminders: ' + (reminders.map(r => r.model + ' (' + r.role + ') ' + r.rule_id).join(', ') || 'none'));
+    }
     const capIssues = combinedIssues.filter(i => i.code === 'UNSUPPORTED_CAPABILITY');
     if (capIssues.length) {
       adapterLines.push(`Capability Rejections (UNSUPPORTED_CAPABILITY, ${capIssues.length}): see Rejected Rules`);
@@ -1041,6 +1204,18 @@ function cmdScorecard(positionals, flags, io) {
   return 0;
 }
 
+function cmdSessionSummary(flags, io) {
+  if (flags.file) return cmdSummary(flags, io, { records: readRecordsFromPath(flags.file), source: resolve(flags.file) });
+  const repoPath = resolve(flags.repo ?? process.cwd());
+  const store = makeRecordStore(flags, repoPath);
+  return cmdSummary(flags, io, {
+    records: store.readAll({ sessionId: flags.session }),
+    source: store.recordsDir,
+    eventsDir: resolve(readAdapterEnv('EVENTS_DIR') || join(store.stateDir, 'events')),
+    repoPath,
+  });
+}
+
 function cmdRecords(positionals, flags, io) {
   const sub = positionals[0];
   if (!sub || !['data-flow', 'prune', 'export'].includes(sub)) {
@@ -1484,12 +1659,12 @@ function cmdRuleInit(flags, io) {
 function cmdRuleValidate(positionals, flags, seenFlags, io) {
   const targetPath = positionals[0];
   if (!targetPath) {
-    io.stderr('Usage: modulator rule validate <path> [--adapter <pi|dsh|opencode|opencode2>] [--repo <path>] [--json]\n');
+    io.stderr('Usage: modulator rule validate <path> [--adapter <pi|dsh|opencode|opencode2|hermes|claude-code|codex|agy|kilo|omp|cursor|cline|strix>] [--repo <path>] [--json]\n');
     return 2;
   }
 
-  const adapter = resolveAdapterCapabilities(flags.adapter);
   const repoPath = seenFlags.has('repo') ? resolve(flags.repo) : null;
+  const adapter = resolveAdapterCapabilities(flags.adapter, repoPath);
   const packPath = repoPath ? resolve(repoPath, targetPath) : resolve(targetPath);
 
   const { value: pack } = readJsonFileStrict(packPath, 'Rule pack file');
@@ -2399,6 +2574,10 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
   }
 
   try {
+    if (command === 'init') return await cmdInit(flags, out);
+    if (command === 'check-spec') return await cmdCheckSpec(rest, flags, out);
+    if (command === 'witness') return await cmdWitness(flags, out);
+    if (command === 'summary') return cmdSessionSummary(flags, out);
     if (command === 'detectors') return cmdDetectors(flags, out);
     if (command === 'transforms') return cmdTransforms(flags, out);
     if (command === 'facts') return cmdFacts(flags, out);

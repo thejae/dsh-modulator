@@ -1,0 +1,30 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-opinion-test-first",
+  "layer": "stack",
+  "version": "1.0.0",
+  "owner": "pathguided",
+  "digest": "sha256:e63e747f3188f11f2893a0d0fa5a86935b9d28185087e5b60c7984270f67db70",
+  "description": "Favor regression tests before production edits.",
+  "rules": [
+    {
+      "id": "prefer-test-first",
+      "pack": "stack",
+      "description": "Favor regression tests before production edits.",
+      "when": {
+        "event": "start",
+        "role": "build",
+        "detector": "always"
+      },
+      "do": {
+        "tell": "Workflow preference: for a behavior change, start with a focused failing test when permitted and feasible. Confirm it fails for the intended reason, implement the change, and rerun it."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "opinion"
+      ]
+    }
+  ]
+}

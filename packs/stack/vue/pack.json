@@ -1,0 +1,63 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-vue",
+  "layer": "stack",
+  "version": "1.1.0",
+  "owner": "pathguided",
+  "digest": "sha256:ea9d31a0ebb97b9abe3b25be8bd2d210f28c2ea222c551c46499420d390f1fa1",
+  "description": "Preserve the component’s Vue API and the parent’s prop values.",
+  "rules": [
+    {
+      "id": "vue-api",
+      "pack": "stack",
+      "description": "Preserve the component’s Vue API and the parent’s prop values.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "read"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "vue-api"
+        }
+      },
+      "do": {
+        "tell": "Vue ({framework_version}). Follow the existing script setup pattern. Use computed for derived views. Keep props and nested values read-only and request parent changes through events."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "vue",
+        "guidance"
+      ]
+    },
+    {
+      "id": "vue-prop-mutation",
+      "pack": "stack",
+      "description": "Identify a new direct write or array mutation through defineProps.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "vue-prop-mutation"
+        }
+      },
+      "do": {
+        "tell": "This edit appears to mutate a value received through defineProps. A nested array may be shared with its parent. Derive a local copy for presentation or emit a requested change. Check that the parent’s value still has the intended contents and order."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "vue",
+        "guidance"
+      ]
+    }
+  ]
+}

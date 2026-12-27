@@ -1,0 +1,142 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-rails",
+  "layer": "stack",
+  "version": "1.2.0",
+  "owner": "pathguided",
+  "digest": "sha256:468b5f481fdb49c4386009c0ce679ca8e3bbd037117a52aadb13648177cc8765",
+  "description": "Check migration history and local policy before changing a Rails database schema.",
+  "rules": [
+    {
+      "id": "rails-migration",
+      "pack": "stack",
+      "description": "Check migration history and local policy before changing a Rails database schema.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "read",
+          "edit"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "rails-migration"
+        }
+      },
+      "do": {
+        "tell": "Check the Rails migration history and local policy. For a schema change, add a new migration if authorized. Preserve applied migrations and let Rails regenerate db/schema.rb. If someone else owns the migration, describe the pending change. Apply it only with permission."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "rails",
+        "guidance"
+      ]
+    },
+    {
+      "id": "rails-removal",
+      "pack": "stack",
+      "description": "Check dependencies and data recovery before applying a Rails column or table removal.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "rails-removal"
+        }
+      },
+      "do": {
+        "tell": "Check whether older app versions or queued jobs still use this Rails column or table. Recreating it on rollback cannot restore its data. Confirm the rollout and data recovery plan with the migration owner before any authorized application."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "rails",
+        "guidance"
+      ]
+    },
+    {
+      "id": "rails-snapshot-edit",
+      "pack": "stack",
+      "description": "Check direct edits to the generated Rails schema against the intended migration.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "rails-snapshot-edit"
+        }
+      },
+      "do": {
+        "tell": "Editing db/schema.rb alone leaves existing databases unchanged. Compare the snapshot diff with its migration. For a merge repair, verify the regenerated result. Otherwise preserve unrelated edits and use the authorized migration workflow or hand off the pending change."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "rails",
+        "guidance"
+      ]
+    },
+    {
+      "id": "rails-pending-migration",
+      "pack": "stack",
+      "description": "Confirm the test database before addressing pending migrations.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "stack_diagnostic",
+        "params": {
+          "diagnostic": "rails-pending-migration"
+        }
+      },
+      "do": {
+        "tell": "Rails stopped on pending migrations. Confirm the test environment, database and migration status. Check how the project prepares its test schema and who may update it. Repeat the original test after authorized preparation. Keep shared databases outside the repair."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "rails",
+        "recovery"
+      ]
+    },
+    {
+      "id": "rails-irreversible",
+      "pack": "stack",
+      "description": "Preserve application data when a Rails rollback is irreversible.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "stack_diagnostic",
+        "params": {
+          "diagnostic": "rails-irreversible"
+        }
+      },
+      "do": {
+        "tell": "Active Record reports an irreversible rollback. Stop retries. Check the affected versions, data and actual database state. Coordinate a forward fix or restoration with the database owner. Recreating a column cannot recover its prior values."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "rails",
+        "recovery"
+      ]
+    }
+  ]
+}

@@ -21,6 +21,7 @@ export {
   captureOutputSummary,
   checkoutRoot,
   extractTestRunObservation,
+  isChangedInGit,
   isGitDiffCommand,
   isPathOutsideCheckout,
   resolveInsideCheckout,

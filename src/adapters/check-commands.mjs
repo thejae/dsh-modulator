@@ -3,6 +3,7 @@
 // The text is part of the system prompt: the same files must always give the same text.
 import { existsSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { pythonProject } from './python-project.mjs';
 
 const TIME_LIMIT_MS = 400;
 const MAX_FILE_BYTES = 256 * 1024;
@@ -66,12 +67,7 @@ function makeTargets(text) {
 
 /** Tools that the file configures or lists as a dependency. */
 export function pythonTools(source) {
-  const text = source.replace(/^[ \t]*#.*$/gm, '');
-  return ['pytest', 'ruff', 'mypy', 'pyright'].filter(tool => [
-    `^[ \\t]*\\[+tool\\.${tool}[.\\]]`, // [tool.pytest.ini_options]
-    `["']${tool}(?:\\[[^\\]"'\\n]*\\])?[ \\t]*(?:[<>=~!;@][^"'\\n]*)?["']`, // "pytest>=8"
-    `^[ \\t]*${tool}[ \\t]*=`, // Poetry: pytest = "^8"
-  ].some(pattern => new RegExp(pattern, 'm').test(text))).join(', ');
+  return pythonProject(source).checks;
 }
 
 const FILES = [

@@ -1,0 +1,90 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-flutter",
+  "layer": "stack",
+  "version": "1.2.0",
+  "owner": "pathguided",
+  "digest": "sha256:bd263a1fa1cd2d0653f4b404bbfa75ab22703d001c153c6e73ffd757ed874ced",
+  "description": "Check the Flutter SDK workflow and protect generated bindings.",
+  "rules": [
+    {
+      "id": "flutter-check",
+      "pack": "stack",
+      "description": "Choose checks that use the owning Flutter package’s SDK.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit",
+          "write"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "flutter-check"
+        }
+      },
+      "do": {
+        "tell": "Check whether this Flutter package pins an SDK or uses a wrapper. From the owning package, use the permitted Flutter analysis or focused test workflow for the changed Dart code."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "flutter",
+        "guidance"
+      ]
+    },
+    {
+      "id": "flutter-generated",
+      "pack": "stack",
+      "description": "Review direct edits to generated Flutter bindings.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "flutter-generated"
+        }
+      },
+      "do": {
+        "tell": "This Flutter binding carries a generator warning. Check the source model or schema and the project’s generation policy. Preserve existing work and move your change to the input if appropriate. Regenerate only when authorized, or report the pending generation step."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "flutter",
+        "guidance"
+      ]
+    },
+    {
+      "id": "flutter-async-context",
+      "pack": "stack",
+      "description": "Keep widget context checks tied to the object used after an asynchronous gap.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "stack_diagnostic",
+        "params": {
+          "diagnostic": "flutter-async-context"
+        }
+      },
+      "do": {
+        "tell": "The analyzer flagged a BuildContext use after an async gap. Avoid retaining the context across the wait where possible. Otherwise check that the specific context is still mounted before using it, with the SDK’s supported API. Test navigation away during the wait."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "flutter",
+        "recovery"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,91 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-uv",
+  "layer": "stack",
+  "version": "1.2.0",
+  "owner": "pathguided",
+  "digest": "sha256:ee8a0ffe8918924d7a4f6eb607eed0d50f3a730540a87a3529f27898b5143c07",
+  "description": "Use the owning uv environment and check direct lockfile edits.",
+  "rules": [
+    {
+      "id": "python-env",
+      "pack": "stack",
+      "description": "Use the owning Python project’s uv environment for local checks.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "read",
+          "edit",
+          "write"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "python-env"
+        }
+      },
+      "do": {
+        "tell": "This Python project uses uv. Follow local and CI policy. For permitted checks use the project’s uv environment and runner, with uv run --locked if the project uses a lockfile. Avoid global installs and unintended lock changes."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "uv",
+        "guidance"
+      ]
+    },
+    {
+      "id": "uv-lock-edit",
+      "pack": "stack",
+      "description": "Review direct edits to the resolved uv dependency graph.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "uv-lock-edit"
+        }
+      },
+      "do": {
+        "tell": "This edit touches uv.lock directly. Check whether the dependency change belongs in the manifest. Use the approved lock workflow or hand it off to its owner. Review the resulting diff for unintended upgrades and preserve unrelated pins."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "uv",
+        "guidance"
+      ]
+    },
+    {
+      "id": "uv-lock-stale",
+      "pack": "stack",
+      "description": "Separate a stale uv lock from an environment failure.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "stack_diagnostic",
+        "params": {
+          "diagnostic": "uv-lock-stale"
+        }
+      },
+      "do": {
+        "tell": "uv reports stale lock data. Check the owning workspace, Python constraints and dependency edits. Keep the freshness check in place. If authorized, regenerate with the project’s uv version, review the diff and repeat the original check. Otherwise report the mismatch."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "uv",
+        "recovery"
+      ]
+    }
+  ]
+}

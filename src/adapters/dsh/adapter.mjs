@@ -29,7 +29,8 @@ export const DSH_MESSAGE_SOURCE_KIND = 'modulator';
 
 /**
  * Empirically verified headless capability flags for `@deepseek-ai/dsh@0.3.0-rc.4`.
- * `change_input`, `isolated_review`, and `cancel_observation` are strictly `false`.
+ * `change_input` and `cancel_observation` are strictly `false`. The host has no review of its own: the
+ * plugin runs `isolated_review` in a separate headless process (see `spawn-review.mjs`).
  */
 export const DSH_VERIFIED_HEADLESS_CAPABILITIES = Object.freeze({
   tell: true,
@@ -37,25 +38,22 @@ export const DSH_VERIFIED_HEADLESS_CAPABILITIES = Object.freeze({
   change_output: true,
   refuse_call: true,
   refuse_finish: true,
-  isolated_review: false,
+  isolated_review: true,
   cancel_observation: false,
 });
 
 const UNSUPPORTED_DSH_CAPABILITIES = Object.freeze([
   'change_input',
-  'isolated_review',
   'cancel_observation',
 ]);
 
 /**
  * Bundled universal rule IDs that require capabilities absent on `dsh` headless
- * (`fresh-self-review` requires `isolated_review`, the three time-limit rules
- * require `change_input`).
+ * (the three time-limit rules require `change_input`).
  * The plugin leaves these rules of the shipped pack out itself. Disable them explicitly only when loading
  * the pack from another folder.
  */
 export const DSH_COMPATIBLE_DISABLED_RULES = Object.freeze([
-  'fresh-self-review',
   'limit-command-time',
   'limit-root-search-time',
   'limit-test-time',
@@ -237,7 +235,7 @@ export function transformOutput({ action, transformDef, cwd, scratchDir, event, 
 /**
  * Build a validated `AdapterCapabilities` manifest for DeepSeek Harness (`dsh` 0.3.0-rc.4).
  * Enforces Guarantee 2: refuses to advertise unsupported `dsh` capabilities
- * (`change_input`, `isolated_review`, `cancel_observation`).
+ * (`change_input`, `cancel_observation`).
  */
 export function buildDshAdapterCapabilities(overrides = {}) {
   const requestedCaps = overrides.capabilities ?? {};
@@ -258,7 +256,6 @@ export function buildDshAdapterCapabilities(overrides = {}) {
       ...DSH_VERIFIED_HEADLESS_CAPABILITIES,
       ...requestedCaps,
       change_input: false,
-      isolated_review: false,
       cancel_observation: false,
     },
     storage: {
@@ -288,8 +285,8 @@ export function buildDshAdapterCapabilities(overrides = {}) {
         max_tool_refusals_per_session: 5,
         max_finish_refusals_per_session: 3,
         max_refusals_per_unresolved_state: 1,
-        max_review_passes_per_session: 0,
-        max_review_depth: 0,
+        max_review_passes_per_session: 1,
+        max_review_depth: 1,
         ...(overrides.budgets?.retries ?? {}),
       },
       parent_task_limits: {
@@ -395,6 +392,7 @@ export function createDshAdapter(options = {}) {
       toolResult: overrides.toolResult ?? null,
       additionalContexts: [],
       finishRefusal: null,
+      review: null,
       ...overrides,
     };
   }
@@ -719,12 +717,18 @@ export function createDshAdapter(options = {}) {
 
       // ---------------- REVIEW ----------------
       if (action.action_type === 'review') {
-        outcomes.push({
-          ...id,
-          status: 'failed',
-          injected_bytes: 0,
-          failure_reason: 'Unsupported adapter capability: isolated_review',
-        });
+        const problem = !caps.isolated_review ? 'Unsupported adapter capability: isolated_review'
+          : event?.type !== 'finish' || event.finish_status !== 'attempt' || event.role !== 'build'
+            ? 'A review needs a finish attempt of a build'
+            : hasFinishRefusal ? 'The finish was refused, so the change is not ready for review'
+              : ctx.review ? 'Another rule already asked for a review of this change' : null;
+        if (problem) {
+          outcomes.push({ ...id, status: 'failed', injected_bytes: 0, failure_reason: problem });
+          continue;
+        }
+        // The plugin runs the review and reports its delivery, because this method is synchronous.
+        ctx.review = action;
+        outcomes.push({ ...id, status: 'proposed', injected_bytes: 0 });
         continue;
       }
 

@@ -1,0 +1,78 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-flutter-strict",
+  "layer": "stack",
+  "version": "1.0.0",
+  "owner": "pathguided",
+  "digest": "sha256:dccb36136616e6ec4c277472c74074aaa8e95dd3de470c8b4210d8a1cdc30382",
+  "description": "Explicitly require a passing full Flutter analysis or test run per edited production package.",
+  "rules": [
+    {
+      "id": "flutter-check-before-finish",
+      "pack": "stack",
+      "description": "Check each edited Flutter library with the owning package's SDK before finishing.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "detector": "files_edited",
+        "params": {
+          "globs": [
+            "**/lib/**/*.dart"
+          ],
+          "exclude_globs": [
+            "**/test/**",
+            "**/tests/**",
+            "**/integration_test/**",
+            "**/example/**",
+            "**/examples/**",
+            "**/generated/**",
+            "**/vendor/**",
+            "**/build/**",
+            "**/.dart_tool/**",
+            "**/*_test.dart",
+            "**/*.g.dart",
+            "**/*.gen.dart",
+            "**/*.freezed.dart",
+            "**/*.mocks.dart",
+            "**/*.pb.dart",
+            "**/*.pbenum.dart",
+            "**/*.pbjson.dart",
+            "**/*.pbserver.dart"
+          ]
+        }
+      },
+      "do": {
+        "tell": "Check each changed Flutter package from its pubspec folder. If permitted, run `flutter analyze` or the full `flutter test`, using `fvm flutter` where pinned. Respect local approval and network restrictions."
+      },
+      "expect": {
+        "detector": "command_passed_for_head",
+        "params": {
+          "command_patterns": [
+            "flutter analyze",
+            "flutter analyze --no-pub",
+            "flutter test",
+            "flutter test --no-pub",
+            "fvm flutter analyze",
+            "fvm flutter analyze --no-pub",
+            "fvm flutter test",
+            "fvm flutter test --no-pub"
+          ],
+          "project_files": [
+            "pubspec.yaml"
+          ]
+        },
+        "within_turns": 10
+      },
+      "if_ignored": {
+        "refuse": "A changed Flutter package still needs a current passing analysis or full test run. From each owning pubspec folder use the permitted SDK, with FVM where pinned. Preserve the final summary and rerun any failing suite. If blocked, report the missing verification."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "flutter",
+        "verification"
+      ]
+    }
+  ]
+}
