@@ -6,7 +6,7 @@ Read this file before changing the repository. For any DSH-specific work, also l
 
 ## Current state
 
-- Upstream sync point: `PathGuided/pi-modulator` @ `6a59773670d3901a69f09f3bcd2a1a19782f4bd9` (2026-12-27). **Update this line after every sync.**
+- Upstream sync point: `PathGuided/pi-modulator` @ `e15a9f05c49e798cc3ed7e4713c35dce3fe59009` (2026-12-27). **Update this line after every sync.**
 - The vendored snapshot includes upstream's v2 engine, rule packs, CLI/harness, and reference adapters (`src/core/`, `src/packs/`, `src/cli/`, `src/harness/`, `src/adapters/`). `plugin/` remains the fork-owned DSH adapter and does not use them.
 - DSH plugin: implemented as a host-only bundle under `plugin/` (entry `plugin/index.js`, adapter `plugin/lib/`, Config, `/modulator` command, skills registration, locale/icon, docs, tests; `engines.dsh: >=0.3.0-rc.4`). Verify with:
   `node --test test/engine-ambient.test.mjs test/engine-build-review.test.mjs test/profile-loader.test.mjs test/spec-parser.test.mjs test/hygiene-syntax.test.mjs test/contracts.test.mjs test/core-engine.test.mjs test/detectors-transforms.test.mjs test/packs.test.mjs test/replay-eval.test.mjs test/transforms.test.mjs test/edit-target.test.mjs test/source-end.test.mjs test/opinions.test.mjs test/language-diagnostics.test.mjs test/remedy-scenarios.test.mjs test/retry-scenarios.test.mjs test/session-scenarios.test.mjs` and `node --test plugin/test/*.test.mjs`.

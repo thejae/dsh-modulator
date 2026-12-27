@@ -14,12 +14,13 @@ continues to describe the upstream Pi package.
 ### Upstream
 - Synced the vendored upstream paths (`src/`, `profiles/`, `schema/`,
   `skills/`, and `packs/`) from `PathGuided/pi-modulator` `450cfe3` to
-  `6a5977` (306 commits). The snapshot adds reference adapters (Claude Code,
+  `e15a9f05` (307 commits). The snapshot adds reference adapters (Claude Code,
   Codex, Cursor, Cline, Kilo, Agy, OMP, Strix, Hermes), opinion packs,
   framework/stack diagnostics, witness and second-look review flows, harness
   improvements, model-family/workload policies, and paired-run statistics via
-  `@pathguided/agent-eval`. The fork's `plugin/` behavior is unchanged; it
-  still uses the v1 engine and required no adapter changes.
+  `@pathguided/agent-eval`, plus reference research trials. The fork's
+  `plugin/` behavior is unchanged; it still uses the v1 engine and required
+  no adapter changes.
 - Engine tests extended with `test/opinions.test.mjs`,
   `test/language-diagnostics.test.mjs`, `test/remedy-scenarios.test.mjs`,
   `test/retry-scenarios.test.mjs`, and `test/session-scenarios.test.mjs`
