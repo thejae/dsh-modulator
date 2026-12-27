@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The fork version is `plugin/package.json`'s `version`; the root `package.json`
 continues to describe the upstream Pi package.
 
+## [Unreleased]
+
+### Upstream
+- Synced the vendored upstream paths (`src/`, `profiles/`, `schema/`,
+  `skills/`, and `packs/`) from `PathGuided/pi-modulator` `450cfe3` to
+  `6a5977` (306 commits). The snapshot adds reference adapters (Claude Code,
+  Codex, Cursor, Cline, Kilo, Agy, OMP, Strix, Hermes), opinion packs,
+  framework/stack diagnostics, witness and second-look review flows, harness
+  improvements, model-family/workload policies, and paired-run statistics via
+  `@pathguided/agent-eval`. The fork's `plugin/` behavior is unchanged; it
+  still uses the v1 engine and required no adapter changes.
+- Engine tests extended with `test/opinions.test.mjs`,
+  `test/language-diagnostics.test.mjs`, `test/remedy-scenarios.test.mjs`,
+  `test/retry-scenarios.test.mjs`, and `test/session-scenarios.test.mjs`
+  (276 engine tests pass). Upstream adapter, CLI/harness, script-bound, and
+  scenario tests remain upstream-only reference coverage.
+
+### Changed
+- Added the upstream `@pathguided/agent-eval` GitHub tarball dependency to the
+  root reference manifest so the synced v2 paired-run engine tests can run.
+  This is test-only and does not affect the DSH plugin.
+
 ## [0.3.2] - 2026-12-25
 
 ### Fixed

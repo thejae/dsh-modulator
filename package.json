@@ -41,6 +41,9 @@
       "./skills"
     ]
   },
+  "dependencies": {
+    "@pathguided/agent-eval": "https://github.com/PathGuided/agent-eval/archive/7cf2a7778c6c19443a619c934d5ddbc3ba7403c9.tar.gz"
+  },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-ai": "*",
