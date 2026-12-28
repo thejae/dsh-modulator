@@ -6,10 +6,10 @@ Read this file before changing the repository. For any DSH-specific work, also l
 
 ## Current state
 
-- Upstream sync point: `PathGuided/pi-modulator` @ `e15a9f05c49e798cc3ed7e4713c35dce3fe59009` (2026-12-27). **Update this line after every sync.**
+- Upstream sync point: `PathGuided/pi-modulator` @ `2218a512fce55eacfc298d67f7c7f5fd101f38f3` (2026-12-28). **Update this line after every sync.**
 - The vendored snapshot includes upstream's v2 engine, rule packs, CLI/harness, and reference adapters (`src/core/`, `src/packs/`, `src/cli/`, `src/harness/`, `src/adapters/`). `plugin/` remains the fork-owned DSH adapter and does not use them.
 - DSH plugin: implemented as a host-only bundle under `plugin/` (entry `plugin/index.js`, adapter `plugin/lib/`, Config, `/modulator` command, skills registration, locale/icon, docs, tests; `engines.dsh: >=0.3.0-rc.4`). Verify with:
-  `node --test test/engine-ambient.test.mjs test/engine-build-review.test.mjs test/profile-loader.test.mjs test/spec-parser.test.mjs test/hygiene-syntax.test.mjs test/contracts.test.mjs test/core-engine.test.mjs test/detectors-transforms.test.mjs test/packs.test.mjs test/replay-eval.test.mjs test/transforms.test.mjs test/edit-target.test.mjs test/source-end.test.mjs test/opinions.test.mjs test/language-diagnostics.test.mjs test/remedy-scenarios.test.mjs test/retry-scenarios.test.mjs test/session-scenarios.test.mjs` and `node --test plugin/test/*.test.mjs`.
+  `node --test test/engine-ambient.test.mjs test/engine-build-review.test.mjs test/profile-loader.test.mjs test/spec-parser.test.mjs test/hygiene-syntax.test.mjs test/contracts.test.mjs test/core-engine.test.mjs test/detectors-transforms.test.mjs test/packs.test.mjs test/replay-eval.test.mjs test/transforms.test.mjs test/edit-target.test.mjs test/source-end.test.mjs test/opinions.test.mjs test/language-diagnostics.test.mjs test/remedy-scenarios.test.mjs test/retry-scenarios.test.mjs test/session-scenarios.test.mjs test/shannon-syndrome-compact.test.mjs` and `node --test plugin/test/*.test.mjs`.
 - Locked decisions (2026-12-23, user-approved):
   1. Maintain as a layered fork: vendored upstream engine/data + a fork-owned DSH adapter. Do not evolve a Pi compatibility shim.
   2. DSH-native first; port a rule only when no DSH-native mechanism covers it.
@@ -108,7 +108,8 @@ git checkout upstream/main -- test/engine-ambient.test.mjs test/engine-build-rev
   test/packs.test.mjs test/replay-eval.test.mjs test/transforms.test.mjs \
   test/edit-target.test.mjs test/source-end.test.mjs test/opinions.test.mjs \
   test/language-diagnostics.test.mjs test/remedy-scenarios.test.mjs \
-  test/retry-scenarios.test.mjs test/session-scenarios.test.mjs test/fixtures
+  test/retry-scenarios.test.mjs test/session-scenarios.test.mjs \
+  test/shannon-syndrome-compact.test.mjs test/fixtures
 git show upstream/main:LICENSE > LICENSE-APACHE
 git show upstream/main:NOTICE > NOTICE
 ```
@@ -125,7 +126,8 @@ Then:
      test/packs.test.mjs test/replay-eval.test.mjs test/transforms.test.mjs \
      test/edit-target.test.mjs test/source-end.test.mjs test/opinions.test.mjs \
      test/language-diagnostics.test.mjs test/remedy-scenarios.test.mjs \
-     test/retry-scenarios.test.mjs test/session-scenarios.test.mjs
+     test/retry-scenarios.test.mjs test/session-scenarios.test.mjs \
+     test/shannon-syndrome-compact.test.mjs
    ```
 
 3. Commit the vendored update alone, e.g. `vendor: sync upstream <short-sha>`. Keep adapter changes in separate commits.
@@ -139,9 +141,9 @@ Notes:
 
 - Pi-only tests (`test/pi-integration.test.mjs`, `test/ab.test.mjs`, `test/visualize-ab.test.mjs`) exercise the Pi adapter/scripts. Do not treat their failure as a DSH regression; `pi-integration` needs a global Pi install.
 - `test/pack-catalog.test.mjs`, `test/cli-adapters.test.mjs`, and `test/cli-distill.test.mjs` are not synced: they assert the upstream root package manifest/exports (renamed to `@pathguided/modulator`), which the fork intentionally leaves as the old Pi reference manifest. `test/coverage-screen.test.mjs` is also upstream-only: it shells out to upstream's `scripts/coverage-screen.mjs`, which the fork does not vendor.
-- Pure suites `test/transforms.test.mjs`, `test/edit-target.test.mjs`, `test/source-end.test.mjs`, `test/opinions.test.mjs`, `test/language-diagnostics.test.mjs`, `test/remedy-scenarios.test.mjs`, `test/retry-scenarios.test.mjs`, and `test/session-scenarios.test.mjs` are synced. Other upstream tests that exercise reference adapters, CLI/harness, distill, upstream scripts, or root manifests (for example `test/check-commands.test.mjs`, `test/file-checks.test.mjs`, `test/review-brief.test.mjs`, `test/session-habits.test.mjs`, `test/checkpoint-runner.test.mjs`, `test/skill-rule-author.test.mjs`, `test/v2-e2e.test.mjs`, `test/pg17-replay.test.mjs`, plus the newer adapter/CLI/scenario suites) stay upstream-only.
+- Pure suites `test/transforms.test.mjs`, `test/edit-target.test.mjs`, `test/source-end.test.mjs`, `test/opinions.test.mjs`, `test/language-diagnostics.test.mjs`, `test/remedy-scenarios.test.mjs`, `test/retry-scenarios.test.mjs`, `test/session-scenarios.test.mjs`, and `test/shannon-syndrome-compact.test.mjs` are synced. Other upstream tests that exercise reference adapters, CLI/harness, distill, upstream scripts, or root manifests (for example `test/check-commands.test.mjs`, `test/file-checks.test.mjs`, `test/review-brief.test.mjs`, `test/session-habits.test.mjs`, `test/checkpoint-runner.test.mjs`, `test/skill-rule-author.test.mjs`, `test/v2-e2e.test.mjs`, `test/pg17-replay.test.mjs`, `test/resolve-config.test.mjs`, `test/spec-workflow.test.mjs`, `test/missing-path-resolver.test.mjs`, plus the newer adapter/CLI/workflow/scenario suites) stay upstream-only.
 - The root `package.json` is the old Pi reference manifest and is not synced wholesale. Its one fork-only addition is the upstream `@pathguided/agent-eval` GitHub tarball dependency, needed by the synced v2 paired-run tests; install it with `npm install --omit=peer --no-package-lock` before running engine tests on a clean checkout. It does not affect the DSH plugin.
-- Upstream's `src/adapters/` (Pi, DSH, OpenCode), `src/cli/`, and `src/harness/` are vendored reference only. The fork's active DSH implementation is `plugin/`.
+- Upstream's host-specific `src/adapters/` code (Pi, DSH, OpenCode), `src/cli/`, and `src/harness/` are vendored reference only. Shared helper modules under `src/adapters/` are imported by the synced engine. The fork's active DSH implementation is `plugin/`.
 - Rollback a bad sync with `git checkout <previous-sha> -- src profiles schema skills packs` (and the copied tests/fixtures); remove `packs/` if the previous snapshot predates it.
 - Local patches to vendored paths: **none**. If one becomes unavoidable, keep it minimal, in its own commit, list it here, and re-apply after every sync. Prefer fixing it upstream.
 - Upstream profiles name Pi tools and Pi model selectors. Do not rewrite the JSON for DSH. Normalize tool names/arguments, map model selectors (provider/model aliases), reword model-facing templates, and skip unsupported rules inside `plugin/`.

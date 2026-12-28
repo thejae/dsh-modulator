@@ -11,7 +11,7 @@ The DSH port keeps the upstream engine and data vendored and replaces the Pi ada
 | Path | Owner | Role |
 | --- | --- | --- |
 | `src/`, `profiles/`, `schema/`, `skills/`, `packs/` | Upstream (vendored) | v1 and v2 rule engine, rule packs, profiles, schemas, and skills. Synced from upstream; never edited for DSH behavior. |
-| `test/engine-*.test.mjs`, `test/profile-loader.test.mjs`, `test/spec-parser.test.mjs`, `test/hygiene-syntax.test.mjs`, and the v2 engine suites (`contracts`, `core-engine`, `detectors-transforms`, `packs`, `replay-eval`, `transforms`, `edit-target`, `source-end`, `opinions`, `language-diagnostics`, `remedy-scenarios`, `retry-scenarios`, `session-scenarios`) plus `test/fixtures/` | Upstream (vendored tests) | Engine-level tests for the vendored code. `test/pack-catalog.test.mjs` stays upstream-only because it asserts the upstream root package manifest. |
+| `test/engine-*.test.mjs`, `test/profile-loader.test.mjs`, `test/spec-parser.test.mjs`, `test/hygiene-syntax.test.mjs`, and the v2 engine suites (`contracts`, `core-engine`, `detectors-transforms`, `packs`, `replay-eval`, `transforms`, `edit-target`, `source-end`, `opinions`, `language-diagnostics`, `remedy-scenarios`, `retry-scenarios`, `session-scenarios`, `shannon-syndrome-compact`) plus `test/fixtures/` | Upstream (vendored tests) | Engine-level tests for the vendored code. `test/pack-catalog.test.mjs` stays upstream-only because it asserts the upstream root package manifest. |
 | `plugin/` | Fork (DSH) | The DSH host-only bundle: manifest, Cordis patch, adapter, contract tools, skill loader, locale files, detail document, and tests. |
 | `extensions/`, `demo/`, `scripts/`, `examples/`, root `package.json`, and Pi-only tests under `test/` | Upstream Pi package | Reference only. The DSH plugin does not import or use these files. |
 | `docs/` | Mixed | Upstream Pi site pages plus the fork-owned `docs/workhorses-*.md` benchmark notes; the fork notes are not synced from upstream. |
@@ -34,7 +34,7 @@ The bundled skills (`modulator-spec`, `modulator-build`, `modulator-review`) are
 
 ## Upstream feature parity
 
-This table tracks the capability set from the author's initial `v0.1.0` release (the `d31263d` snapshot this fork started from) against the DSH integration after the `450cfe3` sync.
+This table tracks the capability set from the author's initial `v0.1.0` release (the `d31263d` snapshot this fork started from) against the DSH integration after the `2218a512` sync.
 
 **17 of 21** initial capability areas are available for DSH today: 14 ported into `plugin/`, 1 adapted to DSH limits, 1 provided natively by DSH, and 1 rebuilt as the DSH benchmark harness. Four are not converted.
 
@@ -62,7 +62,7 @@ This table tracks the capability set from the author's initial `v0.1.0` release 
 | 20 | PostgreSQL 17 demonstration and replay tools | Not converted | `examples/pg17-sysver/` and its grader remain upstream Pi reference artifacts. |
 | 21 | Quick Pi demo and smoke test | Not converted | `demo/`, `scripts/`, and root `npm run` scripts are Pi-only references; DSH adapter and rule behavior is tested with `plugin/test/`. |
 
-Counts treat related sub-features as one capability area. The v2 engine, rule packs, CLI/harness, and reference adapters added in the `e3829ac` sync and extended through `1c3a497`, `450cfe3`, and `e15a9f05` (including the `modulator-rule` skill) are vendored reference material, not part of this initial-feature count.
+Counts treat related sub-features as one capability area. The v2 engine, rule packs, CLI/harness, and reference adapters added in the `e3829ac` sync and extended through `1c3a497`, `450cfe3`, `e15a9f05`, and `2218a512` (including the `modulator-rule` skill) are vendored reference material, not part of this initial-feature count.
 
 ## Install
 
@@ -251,7 +251,7 @@ npm install --omit=peer --no-package-lock
 # Adapter, config, and per-rule tests (32 tests)
 node --test plugin/test/*.test.mjs
 
-# Vendored engine tests (276 tests)
+# Vendored engine tests (299 tests)
 node --test test/engine-ambient.test.mjs test/engine-build-review.test.mjs \
   test/profile-loader.test.mjs test/spec-parser.test.mjs \
   test/hygiene-syntax.test.mjs test/contracts.test.mjs \
@@ -259,13 +259,14 @@ node --test test/engine-ambient.test.mjs test/engine-build-review.test.mjs \
   test/packs.test.mjs test/replay-eval.test.mjs test/transforms.test.mjs \
   test/edit-target.test.mjs test/source-end.test.mjs test/opinions.test.mjs \
   test/language-diagnostics.test.mjs test/remedy-scenarios.test.mjs \
-  test/retry-scenarios.test.mjs test/session-scenarios.test.mjs
+  test/retry-scenarios.test.mjs test/session-scenarios.test.mjs \
+  test/shannon-syndrome-compact.test.mjs
 
 # DSH benchmark harness tests (10 tests)
 node --test bench/test/*.test.mjs
 ```
 
-At the time of writing, all 32 adapter/config/rule tests, 276 engine tests, and 10 benchmark tests pass. The plugin tests use a fake DSH context in [`plugin/test/fake-dsh.mjs`](plugin/test/fake-dsh.mjs) and cover model-route mapping, per-agent isolation, attach-to-existing-agent lifecycle, command behavior, config validation, shadow mode, plugin unload cleanup, skill registration, DSH tool normalization, DSH error-wording adaptation, and each adapted runtime rule.
+At the time of writing, all 32 adapter/config/rule tests, 299 engine tests, and 10 benchmark tests pass. The plugin tests use a fake DSH context in [`plugin/test/fake-dsh.mjs`](plugin/test/fake-dsh.mjs) and cover model-route mapping, per-agent isolation, attach-to-existing-agent lifecycle, command behavior, config validation, shadow mode, plugin unload cleanup, skill registration, DSH tool normalization, DSH error-wording adaptation, and each adapted runtime rule.
 
 Do not use the root `npm test` as a DSH check: it also runs `test/pi-integration.test.mjs`, `test/ab.test.mjs`, and `test/visualize-ab.test.mjs`, which exercise the upstream Pi package and scripts. `pi-integration` needs a global Pi install and can fail without one; that is not a DSH regression.
 
@@ -283,8 +284,8 @@ runs paired baseline/profiled arms and `bench/report.mjs` aggregates results.
 
 This fork keeps upstream file content read-only and syncs only the vendored paths. Never take upstream's tree, use its default merge, or rebase `upstream/main` into this fork's `main`. After the vendor commit, record upstream ancestry with a tree-preserving `git merge -s ours upstream/main`. Never push to upstream.
 
-- **Upstream sync point:** `PathGuided/pi-modulator` @ `e15a9f05c49e798cc3ed7e4713c35dce3fe59009` (2026-12-27). Update this line after every sync.
-- **Vendored paths:** `src/`, `profiles/`, `schema/`, `skills/`, and `packs/`, plus the engine-level tests (`test/engine-ambient.test.mjs`, `test/engine-build-review.test.mjs`, `test/profile-loader.test.mjs`, `test/spec-parser.test.mjs`, `test/hygiene-syntax.test.mjs`, `test/contracts.test.mjs`, `test/core-engine.test.mjs`, `test/detectors-transforms.test.mjs`, `test/packs.test.mjs`, `test/replay-eval.test.mjs`, `test/transforms.test.mjs`, `test/edit-target.test.mjs`, `test/source-end.test.mjs`, `test/opinions.test.mjs`, `test/language-diagnostics.test.mjs`, `test/remedy-scenarios.test.mjs`, `test/retry-scenarios.test.mjs`, `test/session-scenarios.test.mjs`) and `test/fixtures/`. `test/pack-catalog.test.mjs`, `test/cli-adapters.test.mjs`, and `test/cli-distill.test.mjs` assert the upstream root manifest and stay upstream-only; `test/coverage-screen.test.mjs` needs upstream's `scripts/coverage-screen.mjs`; adapter/CLI-harness tests (`test/test-runs.test.mjs`, `test/session-commits.test.mjs`, `test/hangup.test.mjs`, `test/harness.test.mjs`) are also upstream-only. Newer reference-adapter/CLI/distill/scenario suites (`check-commands`, `file-checks`, `review-brief`, `session-habits`, `checkpoint-runner`, `skill-rule-author`, `v2-e2e`, `pg17-replay`, and the adapter/scenario suites) stay upstream-only too.
+- **Upstream sync point:** `PathGuided/pi-modulator` @ `2218a512fce55eacfc298d67f7c7f5fd101f38f3` (2026-12-28). Update this line after every sync.
+- **Vendored paths:** `src/`, `profiles/`, `schema/`, `skills/`, and `packs/`, plus the engine-level tests (`test/engine-ambient.test.mjs`, `test/engine-build-review.test.mjs`, `test/profile-loader.test.mjs`, `test/spec-parser.test.mjs`, `test/hygiene-syntax.test.mjs`, `test/contracts.test.mjs`, `test/core-engine.test.mjs`, `test/detectors-transforms.test.mjs`, `test/packs.test.mjs`, `test/replay-eval.test.mjs`, `test/transforms.test.mjs`, `test/edit-target.test.mjs`, `test/source-end.test.mjs`, `test/opinions.test.mjs`, `test/language-diagnostics.test.mjs`, `test/remedy-scenarios.test.mjs`, `test/retry-scenarios.test.mjs`, `test/session-scenarios.test.mjs`, `test/shannon-syndrome-compact.test.mjs`) and `test/fixtures/`. `test/pack-catalog.test.mjs`, `test/cli-adapters.test.mjs`, and `test/cli-distill.test.mjs` assert the upstream root manifest and stay upstream-only; `test/coverage-screen.test.mjs` needs upstream's `scripts/coverage-screen.mjs`; adapter/CLI-harness tests (`test/test-runs.test.mjs`, `test/session-commits.test.mjs`, `test/hangup.test.mjs`, `test/harness.test.mjs`) are also upstream-only. Newer reference-adapter/CLI/distill/workflow/config/scenario suites (`check-commands`, `file-checks`, `review-brief`, `session-habits`, `checkpoint-runner`, `skill-rule-author`, `v2-e2e`, `pg17-replay`, `resolve-config`, `spec-workflow`, `missing-path-resolver`, and the adapter/scenario suites) stay upstream-only too.
 - **Root manifest exception:** the root `package.json` is the old Pi reference manifest and is not synced wholesale. Its one fork-only addition is the upstream `@pathguided/agent-eval` GitHub tarball dependency, required by the synced v2 paired-run tests.
 - **Local patches to vendored paths:** none. DSH differences belong in `plugin/`: tool-name and argument normalization, DSH wording of templates and errors, model-selector mapping, and the capability filter.
 - **After a sync:** update the sync point above, run the engine tests, and commit the vendored update on its own. Then record upstream ancestry with `git merge -s ours upstream/main` as a separate commit. Check `plugin/` compatibility whenever the engine API or profile schema changes.

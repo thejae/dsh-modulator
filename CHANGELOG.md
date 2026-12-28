@@ -13,6 +13,19 @@ continues to describe the upstream Pi package.
 
 ### Upstream
 - Synced the vendored upstream paths (`src/`, `profiles/`, `schema/`,
+  `skills/`, and `packs/`) from `PathGuided/pi-modulator` `e15a9f05` to
+  `2218a512` (300 commits). The snapshot adds shared config/user-settings
+  resolution, cross-host workflow/spec commands, installable host plugins,
+  more reference adapters (Claude Code, Codex, Cursor, agy, Cline, Hermes,
+  OMP, OpenCode v2, Strix), built-in guard and detector coverage, wider
+  second-look/witness and compaction behavior, and harness/CLI features.
+  The fork's `plugin/` still uses the v1 engine and required no adapter
+  changes; v1 core fixes included in this snapshot affect DSH behavior and
+  are listed under Fixed below.
+- Engine tests extended with `test/shannon-syndrome-compact.test.mjs`
+  (299 engine tests pass). Upstream adapter, CLI/harness, workflow/config,
+  script-bound, and scenario tests remain upstream-only reference coverage.
+- Synced the vendored upstream paths (`src/`, `profiles/`, `schema/`,
   `skills/`, and `packs/`) from `PathGuided/pi-modulator` `450cfe3` to
   `e15a9f05` (307 commits). The snapshot adds reference adapters (Claude Code,
   Codex, Cursor, Cline, Kilo, Agy, OMP, Strix, Hermes), opinion packs,
@@ -31,6 +44,16 @@ continues to describe the upstream Pi package.
 - Added the upstream `@pathguided/agent-eval` GitHub tarball dependency to the
   root reference manifest so the synced v2 paired-run engine tests can run.
   This is test-only and does not affect the DSH plugin.
+
+### Fixed
+- Vendored v1 `edit-target` now falls back to token/4-gram shingle matching and
+  disambiguates repeated matches with enclosing-scope windows. Vendored v1
+  `habit-guards` recognizes case-sensitive test directory/file conventions,
+  uses the shared missing-path candidate resolver, and passes the repository
+  git environment when listing files. Vendored v1 `spec-parser` treats
+  duplicate requirement IDs inside acceptance sections as references. These
+  changes affect the DSH plugin's edit-target notes, ambient test-path guards,
+  and spec parsing.
 
 ## [0.3.2] - 2026-12-25
 
