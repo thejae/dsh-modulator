@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The fork version is `plugin/package.json`'s `version`; the root `package.json`
 continues to describe the upstream Pi package.
 
-## [Unreleased]
+## [0.3.3] - 2026-12-28
 
 ### Upstream
 - Synced the vendored upstream paths (`src/`, `profiles/`, `schema/`,
