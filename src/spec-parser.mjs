@@ -255,6 +255,8 @@ export function parseSpecMarkdown(markdown, filePath = null) {
   fenceChar = '';
   fenceLen = 0;
 
+  // Failure hypotheses and other notes there name the requirement that they are about.
+  let inAcceptance = false;
   let activeReq = null;
   let activeReqKind = null; // 'heading' | 'bullet'
   let activeReqHeadingLevel = 0;
@@ -307,6 +309,7 @@ export function parseSpecMarkdown(markdown, filePath = null) {
       }
 
       const headingMatch = line.match(RE_HEADING);
+      if (headingMatch?.[1].length === 2) inAcceptance = RE_ACCEPTANCE_SECTION.test(stripMarkdownFormatting(headingMatch[2]));
       if (headingMatch && activeReq) {
         const level = headingMatch[1].length;
         if (activeReqKind === 'bullet' || level <= activeReqHeadingLevel) {
@@ -319,6 +322,7 @@ export function parseSpecMarkdown(markdown, filePath = null) {
         flushReq();
         const id = reqBulletMatch[1].toUpperCase();
         if (seenReqIds.has(id)) {
+          if (inAcceptance) continue;
           warnings.push(`Duplicate requirement ID: ${id}`);
           continue;
         }

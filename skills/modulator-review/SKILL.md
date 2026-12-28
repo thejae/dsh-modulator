@@ -56,6 +56,7 @@ Whenever executable in this environment without modifying tracked files:
   - `HIGH`: data loss, security vulnerability, crash, wrong results in normal/edge flows, or broken required contract.
   - `MED`: degraded behavior under specific conditions, contract drift, missing required test coverage for an explicit requirement, or confirmed code duplication.
   - `LOW`: minor advisory improvement (does not trigger `needs-fix`).
+  - A defect that breaks required behavior is `HIGH` when input or configuration the spec allows can reach it. Whether a test exercises it does not change its severity.
 - **Actionability:**
   - `actionable: true` for `HIGH` or `MED` in `correctness`, `security`, `guardrail`, or `evidence` (only when an explicit requirement/hypothesis lacks exercising coverage or relies on a vacuous assertion), plus `MED` `simplification` for confirmed duplication or stale copy.
   - `actionable: false` for `LOW` findings and optional extra edge-case suggestions.

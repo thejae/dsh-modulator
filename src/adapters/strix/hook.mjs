@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Hook program of Modulator for Strix. The launcher starts it once for each event, with the event as JSON on
-// stdin, and reads the answer as JSON from stdout.
+// stdin, and reads the answer as JSON from stdout. A scan builds unless a setting chooses chat: nobody starts the
+// launcher for another reason.
 // Pure Node >=22.19 ESM, zero external dependencies.
 
 import { handleHook } from '../claude-code/hook.mjs';

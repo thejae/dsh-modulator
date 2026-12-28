@@ -47,6 +47,7 @@ export const LINT_ERROR_CODES = Object.freeze({
   LITERAL_FILE_PATH: 'LITERAL_FILE_PATH',
   OVERLY_LONG_MESSAGE: 'OVERLY_LONG_MESSAGE',
   OVERLY_BROAD_TRIGGER: 'OVERLY_BROAD_TRIGGER',
+  UNRELATED_EXPECTATION: 'UNRELATED_EXPECTATION',
   UNPORTABLE_COMMAND_LITERAL: 'UNPORTABLE_COMMAND_LITERAL',
 });
 
@@ -91,6 +92,7 @@ function* collectRuleStrings(value, field = '') {
  *   taskIds?: string[],
  *   maxMessageChars?: number,
  *   warnMessageChars?: number,
+ *   expectedDetector?: string,
  * }} [options]
  */
 export function lintRuleGeneralizability(rule, options = {}) {
@@ -276,6 +278,16 @@ export function lintRuleGeneralizability(rule, options = {}) {
         `${field}: guidance is ${text.length} chars; consider tightening below ${warnMessageChars} chars to save mid-session budget`,
       );
     }
+  }
+
+  // A generic test pass cannot stand in for a specific response such as reading the diff.
+  if (options.expectedDetector && rule.expect?.detector !== options.expectedDetector) {
+    add(
+      LINT_ERROR_CODES.UNRELATED_EXPECTATION,
+      'error',
+      'expect.detector',
+      'No matching template for the mined response. Draft a rule that checks the intended action.',
+    );
   }
 
   // Flag overly broad `always` triggers on tool events with no narrowing predicates.
@@ -713,6 +725,7 @@ export function validateDraftPack({
   capabilities = DEFAULT_CAPABILITIES,
   antiContamination = {},
   cluster = null,
+  expectedDetector,
 }) {
   const security = assertPackNoPrivilegeExpansion(pack);
   const validation = validateRulePack(pack, {
@@ -725,6 +738,7 @@ export function validateDraftPack({
   const candidate = Array.isArray(pack?.rules) ? pack.rules.find((r) => r?.id === rule?.id) : null;
   const lint = lintRuleGeneralizability(candidate, {
     ...antiContamination,
+    expectedDetector,
     sessionIds: [
       ...(Array.isArray(antiContamination.sessionIds) ? antiContamination.sessionIds : []),
       ...(Array.isArray(cluster?.session_ids) ? cluster.session_ids : []),
@@ -908,6 +922,7 @@ export async function draftRule({
     registry,
     capabilities,
     antiContamination,
+    expectedDetector: cluster.kind === 'detector_failure' ? cluster.recommended_expect_detector : undefined,
     cluster,
   });
 

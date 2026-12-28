@@ -1,8 +1,8 @@
 # Git guidance
 
-Enable the Git pack when an agent shares a checkout or publishes changes. From the checkout root, inspect the selected rules with `modulator explain --stack git`. For an actual build, set `MODULATOR_STACK=git` before starting the host. Include any other desired stacks in that list, such as `MODULATOR_STACK=go,git`. Explicit selection replaces automatic discovery. A Git checkout alone leaves this pack off.
+Enable the Git pack when an agent shares a checkout or publishes changes. From the checkout root, inspect the selected rules with `modulator explain --stack git`. For an actual build, add `"extra_stacks": ["git"]` to `.modulator/config.json`. It adds the pack to the detected ones. A Git checkout alone leaves this pack off.
 
-Each rule can append **one reminder per build session** to a shell result. Normal delivery limits apply. The pack runs no commands, rewrites no input, and never blocks a command or completion. It adds no paths or shell output to the reminder. Disable an individual rule by ID with `MODULATOR_DISABLE_RULES`, for example `MODULATOR_DISABLE_RULES=git-history,git-stage-review`.
+Each rule can append **one reminder per build session** to a shell result. Normal delivery limits apply. The pack runs no commands, rewrites no input, and never blocks a command or completion. It adds no paths or shell output to the reminder. Disable an individual rule by ID with `disabled_rules`, for example `"disabled_rules": ["git-history", "git-stage-review"]` in `.modulator/config.json`.
 
 ## Decisions after status
 

@@ -1,0 +1,4 @@
+{
+  "description": "Ends the search of Cline for the root of this plugin. Without this file Cline also offers the skills in skills/, which are written for Pi.",
+  "type": "module"
+}

@@ -1,9 +1,11 @@
 """Start Strix with the rules of Modulator: `python launch.py --target ./app`, with the options of `strix`.
+The build rules apply. `--modulator-role chat` turns them off.
 
 Strix has no plugins. This program replaces the two functions of Strix that start a scan and build an agent,
 and then runs Strix. It needs the Python that Strix is installed in. hook.mjs owns all state and policy.
 """
 
+import argparse
 import asyncio
 from contextvars import ContextVar
 from copy import copy
@@ -43,9 +45,8 @@ class Scan:
         self.failed = False
 
     def _run_hook(self, payload):
-        node = os.environ.get("STRIX_MODULATOR_NODE", "").strip() or "node"
         run = subprocess.run(  # noqa: S603
-            [node, str(_HOOK)], input=json.dumps(payload).encode(), capture_output=True, timeout=_HOOK_TIMEOUT_S, check=False,
+            ["node", str(_HOOK)], input=json.dumps(payload).encode(), capture_output=True, timeout=_HOOK_TIMEOUT_S, check=False,
         )
         if run.returncode:
             lines = run.stderr.decode(errors="replace").splitlines()
@@ -64,7 +65,7 @@ class Scan:
                 return {}
             self.failed = True
             return {"failed": True, "text": f"modulator: a check did not run, so its rules are not in force ({error}). Tell the user. "
-                    "Modulator needs Node.js 22.19 or newer. STRIX_MODULATOR_NODE can hold its path if `node` is another version."}
+                    "Modulator needs Node.js 22.19 or later on PATH."}
 
     def observe(self, tool):
         """Check each call of a tool before it runs, and add the reminders to its result."""
@@ -200,13 +201,18 @@ def install():
 
 
 def main():
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--modulator-role", choices=("chat", "build"))
+    own, rest = parser.parse_known_args()
+    if own.modulator_role:
+        os.environ["MODULATOR_ROLE"] = own.modulator_role  # For the hooks, which this process starts.
     try:
         install()
     except (ImportError, AttributeError) as error:
         sys.exit(f"modulator: this Python has no supported Strix ({error}). Run launch.py with a Python that has strix-agent 1.8.")
     from strix.interface.main import main as strix_main
 
-    sys.argv[0] = "strix"
+    sys.argv = ["strix", *rest]
     strix_main()
 
 

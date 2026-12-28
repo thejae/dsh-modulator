@@ -133,7 +133,7 @@ modulator distill trial --rule "$WORK/.modulator/pack.json" --rule-id "$RULE_ID"
   --events "$EVENTS" --repo "$REPO" --out "$WORK/trial.json"
 ```
 
-Check `non_interference.ok`, zero injected bytes from the candidate, unchanged active decisions, opportunity frequency and responses (`within_window`, `late_pass`, `miss`, `incomplete`, `unknown`, `unmeasured`). Live `--modulator-mode silent`, `/modulator silent` and `MODULATOR_MODE=silent` (or `PI_MODULATOR_MODE=silent`) silence the whole active pack. Inspect those records with `modulator scorecard`. Silent observation cannot prove causal benefit or cost savings.
+Check `non_interference.ok`, zero injected bytes from the candidate, unchanged active decisions, opportunity frequency and responses (`within_window`, `late_pass`, `miss`, `incomplete`, `unknown`, `unmeasured`). Live `--modulator-mode silent`, `/modulator silent` and `MODULATOR_MODE=silent` silence the whole active pack. Inspect those records with `modulator scorecard`. Silent observation cannot prove causal benefit or cost savings.
 
 **Stop on `audit_required`.** Review the `observer_records` for every `audit_sample_ids` entry against its event. Label each record ID `true` for a false positive or `false` for a genuine opportunity. Never default missing labels. Save the JSON map in `$WORK/labels.json`. Rerun with the same rule, events, order and baseline. Record IDs can repeat in other trials, so never reuse labels from different inputs.
 

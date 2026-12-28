@@ -8,6 +8,7 @@ import { accessSync, constants, existsSync, lstatSync, readdirSync, readFileSync
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isGuardEnabled } from '../../config/builtin-guards.mjs';
 import { describeEditTarget, noEditTarget } from '../../edit-target.mjs';
 import { canonicalJson, globMatch } from '../../contracts/patterns.mjs';
 import {
@@ -16,12 +17,14 @@ import {
   mixCheckCommand,
   RE_ELIXIR_NON_CHECK_CMD,
   RE_MIX_NO_RESULT,
+  RE_PI_DUPLICATE_EDIT,
   isNonCheckTsCommand,
+  nodeCompilerIndex,
   RE_TS_BUILD_FLAG,
   RE_TS_NON_CHECK_FLAG,
   RE_TS_VALUE_FLAG,
 } from '../../detectors/helpers.mjs';
-import { commandAndArgs, isTestFilePath, splitCommands, tokenizeShell } from '../../habit-guards.mjs';
+import { collectCheckoutInventory, commandAndArgs, isTestFilePath, splitCommands, tokenizeShell } from '../../habit-guards.mjs';
 import {
   filtersKeepAll, filtersKeepEnd, hasExUnitFailures, listsPassedCases, normalizeToolNames, npmOptionWidth, npmPrefixOption,
   npxCommandIndex, parseNpmArgs, parseShellCommand, pnpmLocalOptionWidth, readTestSummary,
@@ -32,6 +35,9 @@ import { checkSourceEnd, sourceLanguage } from '../../source-end.mjs';
 import { applyFlutterResult, flutterCommand, flutterEmptySuite, flutterLauncherMissing, flutterProof } from '../flutter-check.mjs';
 import { observeProjects, projectScope, projectSnapshot } from '../project-coverage.mjs';
 import { describeChecks } from '../check-commands.mjs';
+import { gitEnv } from '../env.mjs';
+import { buildHubTopologySummary } from '../hub-topology.mjs';
+import { findNearestExistingAncestor, rankMissingPathCandidates } from '../missing-path-resolver.mjs';
 
 const DEFAULT_MAX_FILE_EXCERPT_CHARS = 8192;
 const MAX_SCHEMA_FILE_EXCERPT_CHARS = 32768;
@@ -330,7 +336,7 @@ export function captureEditTarget(cwd, targetPath, input, error) {
     const current = missing === 'file_excerpt_too_large' ? noEditTarget('the file is larger than 1 MiB') : null;
     return { excerpt: null, current, missing };
   }
-  const { current, start, end, content, whole } = describeEditTarget(text, input, error);
+  const { current, start, end, content, whole } = describeEditTarget(text, input, error, relPath);
   const excerpt = {
     path: relPath.slice(0, 4096),
     ...(start && { start_line: start, end_line: end }),
@@ -402,20 +408,24 @@ export function captureDirectoryListing(cwd, targetPath, options = {}) {
   }
 }
 
-export function runGit(cwd, args, timeoutMs = DEFAULT_GIT_TIMEOUT_MS, env = {}) {
+function gitOutput(cwd, args, timeoutMs, env) {
   return execFileSync('git', args, {
     cwd,
     encoding: 'utf8',
     timeout: timeoutMs,
-    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', ...env },
+    env,
     maxBuffer: DEFAULT_GIT_MAX_BUFFER,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 }
 
-export function checkoutRoot(cwd) {
+export function runGit(cwd, args, timeoutMs = DEFAULT_GIT_TIMEOUT_MS, env = {}) {
+  return gitOutput(cwd, args, timeoutMs, { ...gitEnv(cwd), GIT_OPTIONAL_LOCKS: '0', ...env });
+}
+
+export function checkoutRoot(cwd, env = gitEnv(cwd)) {
   try {
-    return runGit(cwd, ['rev-parse', '--show-toplevel']).replace(/\n$/, '');
+    return gitOutput(cwd, ['rev-parse', '--show-toplevel'], DEFAULT_GIT_TIMEOUT_MS, { ...env, GIT_OPTIONAL_LOCKS: '0' }).replace(/\n$/, '');
   } catch {
     return resolve(cwd);
   }
@@ -706,12 +716,15 @@ export function projectNodeVersion(cwd, { execPath = process.execPath, version =
   }
 }
 
-/** The `facts` of a start event: the runtime, the Git state and the project's checks. */
-export function startFacts(cwd, git) {
+/** The `facts` of a start event: the runtime, the Git state, the project's checks, and hub topology. */
+export function startFacts(cwd, git, disabledRules = []) {
   const node = projectNodeVersion(cwd);
   const state = [...(node ? [`node ${node}`] : []), ...(git?.branch ? [`git ${git.dirty ? 'dirty' : 'clean'} on ${git.branch}`] : [])].join('; ');
   const checks = describeChecks(cwd, readSmallFileInsideCheckout, { maxBytes: MAX_START_FACTS_BYTES - Buffer.byteLength(state) - 1 });
-  return [state, checks].filter(Boolean).join('\n');
+  const topology = isGuardEnabled('hub-topology', { disabledRules })
+    ? buildHubTopologySummary(cwd, { maxBytes: 420 })
+    : '';
+  return [state, checks, topology].filter(Boolean).join('\n');
 }
 
 /**
@@ -1782,6 +1795,8 @@ function classifyDirectCommandTokens(tokens, segCwd, repoRoot, rawText, depth = 
   if (TS_COMPILER_BINS.has(headBase)) {
     return parseTscInvocation(rest.slice(1), segCwd, rawText);
   }
+  const compiler = nodeCompilerIndex(rest);
+  if (compiler > 0) return parseTscInvocation(rest.slice(compiler + 1), segCwd, rawText);
 
   // `npx` / `bunx`
   if (headBase === 'npx' || headBase === 'bunx') {
@@ -2484,6 +2499,12 @@ function* compilerInvocations(segments) {
   }
 }
 
+/** Up to three paths for one line of a message, such as "a.ts, b.ts, c.ts and 2 more". */
+function listFiles(paths) {
+  const shown = paths.slice(0, 3).map((path) => path.replace(/\p{Cc}/gu, '?').slice(0, 200)).join(', ');
+  return paths.length > 3 ? `${shown} and ${paths.length - 3} more` : shown;
+}
+
 function evaluateTsTypecheckCoverage(root, typecheckSegments, changedFiles) {
   const checkedConfigs = [];
   const explicitFileSet = new Set();
@@ -2529,20 +2550,13 @@ function evaluateTsTypecheckCoverage(root, typecheckSegments, changedFiles) {
       return RE_TS_SOURCE_FILE.test(base) || RE_TSCONFIG_BASENAME.test(base) || base === 'package.json';
     });
 
-  let covers = true;
-  for (const fileRel of changedTsInputs) {
-    // Deleted files do not have to exist on disk; check by path against configs.
-    const coveredByExplicit = explicitFileSet.has(fileRel);
-    const coveredByConfig = checkedConfigs.some((cfg) => tsconfigCoversFile(cfg, fileRel));
-    if (!coveredByExplicit && !coveredByConfig) {
-      covers = false;
-      break;
-    }
-  }
+  // Deleted files do not have to exist on disk; check by path against configs.
+  const uncovered = changedTsInputs.filter((fileRel) => !explicitFileSet.has(fileRel) &&
+    !checkedConfigs.some((cfg) => tsconfigCoversFile(cfg, fileRel)));
 
   const primaryRel = checkedConfigs[0]?.relPath ?? 'explicit';
   const targetLabel = `ts:typecheck:${primaryRel}`.slice(0, 4096);
-  return { covers, targetLabel };
+  return { covers: uncovered.length === 0, targetLabel, uncovered };
 }
 
 // Whether the shell's exit code describes the checks. A failing `grep` can cause a non-zero
@@ -3069,6 +3083,7 @@ export function isGitDiffCommand(command) {
  */
 export function captureObservationsForEvent({
   cwd,
+  disabledRules = [], // Read at the start, for the built-in guard of the start facts.
   eventType,
   role,
   tool = null,
@@ -3166,11 +3181,12 @@ export function captureObservationsForEvent({
   }
 
   if (eventType === 'start' && cwd) {
-    if (!Object.hasOwn(facts, 'facts')) facts.facts = startFacts(cwd, gitObs);
+    if (!Object.hasOwn(facts, 'facts')) facts.facts = startFacts(cwd, gitObs, disabledRules);
   }
 
   if (eventType === 'tool_result' && cwd) {
-    if (tool === 'edit' && isError && path && RE_EDIT_MISMATCH.test(outputExcerpt)) {
+    if (tool === 'edit' && isError && path &&
+        (RE_EDIT_MISMATCH.test(outputExcerpt) || RE_PI_DUPLICATE_EDIT.test(outputExcerpt))) {
       const cap = captureEditTarget(cwd, path, toolInput, outputExcerpt);
       if (cap.current) facts.current = cap.current;
       if (cap.excerpt) {
@@ -3193,10 +3209,34 @@ export function captureObservationsForEvent({
     }
 
     if (isError && path && RE_PATH_NOT_FOUND.test(outputExcerpt)) {
-      const cap = captureDirectoryListing(cwd, dirname(path));
+      const targetDir = dirname(path);
+      const normTargetDir = targetDir.replace(/\\/g, '/').replace(/^\.\//, '') || '.';
+      const cap = captureDirectoryListing(cwd, targetDir);
+      const normListingPath = cap.listing ? String(cap.listing.path ?? '.').replace(/\\/g, '/').replace(/^\.\//, '') || '.' : null;
+      const exactDirHit = Boolean(cap.listing && normListingPath === normTargetDir);
+      const inv = collectCheckoutInventory(cwd);
+      const candidates = rankMissingPathCandidates(inv.allFiles, path, { cwd, maxResults: 6 });
+      const resolved = candidates
+        .filter((c) => c.aliasReason || c.score >= 30)
+        .map((c) => c.file);
+
       if (cap.listing) {
         dirListings.push(cap.listing);
-        facts.nearby = cap.listing.entries.slice(0, 40);
+        if (!exactDirHit && resolved.length > 0) {
+          const fallbackEntries = cap.listing.entries.filter((e) => !resolved.includes(e));
+          facts.nearby = [...resolved, ...fallbackEntries].slice(0, 40);
+        } else if (exactDirHit && resolved.length > 0) {
+          const extra = resolved.filter((r) => !cap.listing.entries.includes(r));
+          facts.nearby = [...cap.listing.entries, ...extra].slice(0, 40);
+        } else {
+          facts.nearby = cap.listing.entries.slice(0, 40);
+        }
+      } else if (resolved.length > 0) {
+        const nearest = findNearestExistingAncestor(cwd, path);
+        const ancCap = nearest ? captureDirectoryListing(cwd, nearest) : null;
+        if (ancCap?.listing) dirListings.push(ancCap.listing);
+        const fallbackEntries = ancCap?.listing ? ancCap.listing.entries.filter((e) => !resolved.includes(e)) : [];
+        facts.nearby = [...resolved, ...fallbackEntries].slice(0, 40);
       } else if (cap.missing) {
         missing.push(cap.missing);
       }
@@ -3426,6 +3466,9 @@ export function captureStackObservations({
         if (startDigest) facts.ts_typecheck_start_digest = startDigest;
         facts.ts_typecheck_end_digest = endDigest;
         facts.ts_typecheck_covers_changed_projects = coverage.covers;
+        if (passed && startDigest === endDigest && coverage.uncovered?.length) {
+          facts.ts_typecheck_uncovered_files = listFiles(coverage.uncovered);
+        }
         facts.ts_typecheck_command = cleanTypecheckCmd.slice(0, 4096);
         runCommandForObs = cleanTypecheckCmd;
 

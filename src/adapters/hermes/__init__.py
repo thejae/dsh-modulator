@@ -1,104 +1,103 @@
-"""Hermes hook transport. The adjacent Node bridge owns all Modulator state and policy."""
+"""Hermes hook transport. The Node bridge owns all Modulator state and policy."""
 
 import atexit
-from contextvars import ContextVar, copy_context
 import json
 import logging
 import os
 from pathlib import Path
 import subprocess
-import sys
 import threading
-import time
-from types import ModuleType
+from typing import Annotated
+
+from hermes_sdk import CommandContext, HookContext, Plugin, SetupContext, ToolCall, ToolParams
+from hermes_sdk import session, subagent, tool, turn
+from hermes_sdk.hooks import (
+    AddContext, ChildFinished, ChildRequested, Compacted, ContinueTurn, ReplaceResult, SessionClosing, SessionReset,
+    ToolBlock, ToolProposed, ToolResultReady, TurnInput, VerifyStop,
+)
+from pydantic import Field
+
+from . import review as reviews
 
 
 _LOG = logging.getLogger(__name__)
-_BRIDGE = Path(__file__).resolve().with_name("bridge.mjs")
+_HERE = Path(__file__).resolve().parent
+# An installed plugin is a folder of its own that holds `src`. In the repository this file is in `src` itself.
+_PACKAGED = _HERE / "src" / "adapters" / "hermes" / "bridge.mjs"
+_BRIDGE = _PACKAGED if _PACKAGED.is_file() else _HERE / "bridge.mjs"
 _CHILD_ENV = {
-    "MODULATOR_MODEL_PROFILES", "MODULATOR_PROFILE_CONTEXT",
-    "PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR",
+    "MODULATOR_USER_CONFIG", "PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR",
     "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "LOCALAPPDATA", "APPDATA",
 }
-_SETTINGS = ("MODE", "ROLE", "STACK", "OPINIONS", "DISABLE_RULES", "STATE_DIR")
+_SESSION_SETTINGS = ("mode", "role", "state_dir")  # A `MODULATOR_*` variable replaces each of these.
+_BRIDGE_SETTINGS = {"stack": "stacks", "opinions": "opinions", "disable_rules": "disabledRules"}  # The others.
 _FINISH_CALLBACKS = 8
-# Hermes reloads the plugin module while children may still be stopping. Keep
-# their access restrictions in memory for the lifetime of the gateway.
-_runtime = sys.modules.setdefault("_modulator_hermes_runtime", ModuleType("_modulator_hermes_runtime"))
-_reviewers = vars(_runtime).setdefault("reviewers", {})
-_launching = vars(_runtime).setdefault("launching", ContextVar("modulator_review", default=None))
 _UNOPENED = ("end", "compact", "review_task", "review_result")  # These never open a session.
-_REVIEW_SCHEMA = {
-    "name": "modulator_review",
-    "description": "Run the independent review that Modulator asked for, and wait for its result. "
-                   "It takes minutes. Call it only when Modulator asks, and without other tool calls.",
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "rejected_findings": {
-                "type": "array",
-                "description": "After a review: the findings that are wrong, each with a requirement or evidence.",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "finding": {"type": "integer", "description": "Number of the finding"},
-                        "requirement": {"type": "string", "description": "Exact words of the user that the finding contradicts"},
-                        "evidence": {"type": "string", "description": "<path>:<line>: <exact source text, 8+ characters>"},
-                    },
-                    "required": ["finding"],
-                },
-            },
-        },
-    },
-}
+_NODE_IS_TOO_OLD = 3  # An exit code of the bridge.
+_MAX_FAILURES = 3
+_NEEDS_NODE = ("Modulator · checks are off: Node.js 22.19 or later is not on PATH. Install it, then stop the Hermes "
+               "gateway and start Hermes again")
+_STOPPED = "Modulator · checks are off: its process stopped. Run `modulator explain --adapter hermes` in the project"
+_BUILD = '[IMPORTANT: The user has invoked the "modulator:build" skill,'
+
+plugin = Plugin()
+_state = None  # Set while the plugin is active and its mode is not off.
 
 
-def _child_env(ctx):
+class _NodeMissing(OSError):
+    pass
+
+
+class _Failed(OSError):
+    pass
+
+
+def _text(value):
+    if value is False:  # YAML reads a bare `off` as false.
+        return "off"
+    if isinstance(value, list):
+        return ",".join(map(str, value))
+    return "" if value is None else str(value)
+
+
+def _child_env(settings):
     """A running gateway keeps the environment it started with, so the profile's own settings work too."""
     env = {key: os.environ[key] for key in _CHILD_ENV if key in os.environ}
-    for key in _SETTINGS:
-        names = ("HERMES_MODULATOR_" + key, "MODULATOR_" + key)
-        env.update({name: os.environ[name] for name in names if name in os.environ})
-        if hasattr(ctx, "get_config") and not any(name in env for name in names):
-            value = ctx.get_config(key.lower())
-            if value is False:  # YAML reads a bare `off` as false.
-                value = "off"
-            if isinstance(value, list):
-                value = ",".join(map(str, value))
-            if value not in (None, ""):
-                env[names[0]] = str(value)
+    for key in _SESSION_SETTINGS:
+        name = "MODULATOR_" + key.upper()
+        if value := os.environ.get(name, _text(settings.get(key))):
+            env[name] = value
     return env
 
 
-def _outside_copy(folder, tool_name, args):
-    """Why a reviewer cannot make this call. It shares the session's tools, but may only read the copy."""
-    path = (args or {}).get("path")
-    if tool_name in ("read_file", "search_files") and isinstance(path, str) and os.path.isabs(path):
-        if Path(path).resolve().is_relative_to(Path(folder).resolve()):
-            return None
-    return f"A review can only use read_file and search_files, with an absolute path inside {folder}."
-
-
-def _forget_reviewer(guard):
-    # A compaction can give the same child several session IDs.
-    for session, active in _reviewers.copy().items():
-        if active is guard:
-            _reviewers.pop(session, None)
+def _bridge_argument(settings):
+    """The settings of the plugin that the bridge takes as its argument."""
+    options = {name: _text(settings.get(key)) for key, name in _BRIDGE_SETTINGS.items()}
+    if settings.get("notices") is False:
+        options["notices"] = "off"
+    return json.dumps({name: value for name, value in options.items() if value})
 
 
 class _Bridge:
     """One Node process. It serializes request/reply pairs across Hermes' concurrent tool callbacks."""
 
-    def __init__(self, env):
+    def __init__(self, env, argument):
         self.env = env
+        self.argument = argument
         self.lock = threading.Lock()
         self.process = None
+        self.failures = 0
+        self.has_node = True
 
     def _stop(self):
         proc, self.process = self.process, None
         if proc is not None:
-            with proc:
-                proc.kill()
+            proc.kill()
+            try:
+                with proc:
+                    pass
+            except OSError:
+                pass  # Closing its input failed, because the last request never reached it.
 
     def close(self):
         with self.lock:
@@ -115,39 +114,65 @@ class _Bridge:
         # Encode first: a value that JSON cannot hold must not end the other sessions' process.
         line = json.dumps(payload, allow_nan=False).encode() + b"\n"
         with self.lock:
-            if self.process is None:
-                if payload["event"] in _UNOPENED:
-                    return {}
+            # A process that keeps failing must not slow down every call.
+            if self.failures >= _MAX_FAILURES:
+                raise _Failed if self.has_node else _NodeMissing
+            try:
+                reply = self._exchange(line, payload["event"])
+            except _NodeMissing:
+                self.failures = _MAX_FAILURES
+                self.has_node = False
+                raise
+            except (OSError, ValueError, TypeError):
+                self.failures += 1
+                raise
+            self.failures = 0
+            return reply
+
+    def _exchange(self, line, event):
+        if self.process is None:
+            if event in _UNOPENED:
+                return {}
+            try:
                 self.process = subprocess.Popen(
-                    ["node", str(_BRIDGE)],
+                    ["node", str(_BRIDGE), self.argument],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                     env=self.env,
                 )
-            proc = self.process
-            # Bound writes as well as reads. Hermes abandons timed-out hook workers.
-            # A finish can copy the project for a review, and Hermes waits up to 30 seconds for it.
-            timeout = threading.Timer(25 if payload["event"] == "finish" else 10, proc.kill)
-            timeout.daemon = True
-            timeout.start()
+            except FileNotFoundError as error:
+                raise _NodeMissing from error
+        proc = self.process
+        # Bound writes as well as reads. Hermes abandons timed-out hook workers.
+        # A finish can copy the project for a review, and Hermes waits up to 30 seconds for it.
+        timeout = threading.Timer(25 if event == "finish" else 10, proc.kill)
+        timeout.daemon = True
+        timeout.start()
+        try:
             try:
                 proc.stdin.write(line)
                 proc.stdin.flush()
-                reply = json.loads(proc.stdout.readline())
-                if not isinstance(reply, dict):
-                    raise ValueError("Invalid Modulator reply")
-                return reply
-            except (OSError, ValueError, TypeError):
-                self._stop()
-                raise
-            finally:
-                timeout.cancel()
+            except OSError:
+                pass  # The process ended. Its exit code tells why.
+            answer = proc.stdout.readline()
+            if not answer and proc.wait() == _NODE_IS_TOO_OLD:
+                raise _NodeMissing
+            reply = json.loads(answer)
+            if not isinstance(reply, dict):
+                raise ValueError("Invalid Modulator reply")
+            return reply
+        except (OSError, ValueError, TypeError):
+            self._stop()
+            raise
+        finally:
+            timeout.cancel()
 
 
 class _Bridges:
     """One process for each project, so that slow work in one does not hold up sessions in another."""
 
-    def __init__(self, env):
+    def __init__(self, env, argument):
         self.env = env
+        self.argument = argument
         self.lock = threading.Lock()
         self.bridges = {}  # Project folder -> its bridge.
         self.folders = {}  # Session ID -> project folder.
@@ -162,21 +187,21 @@ class _Bridges:
         atexit.unregister(self.close)
 
     def request(self, payload):
-        event, session, folder = payload["event"], payload["session_id"], payload.get("cwd")
+        event, session_id, folder = payload["event"], payload["session_id"], payload.get("cwd")
         with self.lock:
-            known = self.folders.get(payload.get("old_session_id") or session)
+            known = self.folders.get(payload.get("old_session_id") or session_id)
         if folder and known and folder != known:
-            self.request({"event": "end", "session_id": session})
+            self.request({"event": "end", "session_id": session_id})
         folder = folder or known
         if not folder:
             return {}
         unused = None
         with self.lock:
-            bridge = self.bridges.setdefault(folder, _Bridge(self.env))
+            bridge = self.bridges.setdefault(folder, _Bridge(self.env, self.argument))
             if event in ("end", "compact"):
-                self.folders.pop(payload.get("old_session_id") or session, None)
+                self.folders.pop(payload.get("old_session_id") or session_id, None)
             if event != "end":
-                self.folders[session] = folder
+                self.folders[session_id] = folder
             elif folder not in self.folders.values():
                 unused = self.bridges.pop(folder)
         try:
@@ -186,50 +211,56 @@ class _Bridges:
                 unused.close()
 
 
-def _interrupted():
-    try:
-        from tools.context import is_interrupted
-    except ImportError:
-        return False
-    return is_interrupted()
-
-
 def _workspace(ctx):
-    # A gateway can run several sessions, none based in its process cwd.
+    # A gateway can run several sessions, none based in its process cwd. The files of a remote terminal are not here.
     try:
-        from terminal_backends.terminal_scope import terminal_env
+        from terminal_backends.terminal_scope import TerminalPolicyUnavailable, terminal_env
     except ImportError:
-        terminal_env = os.environ.get
-    if terminal_env("TERMINAL_ENV", "local") != "local":
+        backends = (os.environ.get("TERMINAL_ENV"), ctx.services.host_settings.get("terminal.backend"))
+    else:
+        # The SDK setting only reads YAML. The in-process policy also sees the routed profile's environment.
+        try:
+            backends = (terminal_env("TERMINAL_ENV", "local"),)
+        except TerminalPolicyUnavailable:
+            return None
+    if any(backend not in (None, "", "local") for backend in backends):
         return None
-    raw = ctx.session_cwd() if hasattr(ctx, "session_cwd") else terminal_env("TERMINAL_CWD")
-    if raw:
-        path = Path(raw).expanduser()
-        if path.is_absolute() and path.is_dir():
-            return str(path)
-    return None
+    path = Path(ctx.session.cwd or "").expanduser()
+    return str(path) if path.is_absolute() and path.is_dir() else None
 
 
-def register(ctx):
-    env = _child_env(ctx)
+def _show(ctx, line):
+    """Show one line to the user. The model can read a messaging chat back, so nothing goes there."""
+    if line and ctx.session.origin is None:
+        ctx.session.post(line)
 
-    def setting(key, default):
-        return env.get("HERMES_MODULATOR_" + key, env.get("MODULATOR_" + key, default)).strip().lower()
 
-    mode = setting("MODE", "active")
-    if mode == "off":
-        return
-    can_review = hasattr(ctx, "register_tool") and hasattr(ctx, "subagent_lifecycle")
-    finished = {}  # Session ID -> the finish attempt of this turn that was already answered.
-    unloading = threading.Event()
-    cancellations = {}
-    bridges = _Bridges(env)
-    atexit.register(bridges.close)
+class _State:
+    def __init__(self, ctx, env, argument):
+        self.env = env
+        self.finished = {}  # Session ID -> the finish attempt of this turn that was already answered.
+        self.builds = set()  # Sessions where the user ran the build command.
+        self.off = set()  # Sessions where the user turned Modulator off.
+        self.told = set()  # Sessions whose user knows that the checks do not run.
+        self.bridges = _Bridges(env, argument)
+        self.reviewers = reviews.Reviewers(ctx.on_cleanup)
 
-    def send(event, session_id, **fields):
-        if not session_id:
+    def setting(self, key, default):
+        return self.env.get("MODULATOR_" + key, default).strip().lower()
+
+    def close(self):
+        self.reviewers.stop()
+        self.bridges.close()
+
+    def forget(self, session_id):
+        self.finished.pop(session_id, None)
+        for sessions in (self.builds, self.off, self.told):
+            sessions.discard(session_id)
+
+    def send(self, ctx, event, session_id, **fields):
+        if not session_id or session_id in self.off:
             return {}
-        if unloading.is_set() or session_id in _reviewers:
+        if self.reviewers.stopping.is_set() or self.reviewers.guard(session_id):
             return {}
         if event not in _UNOPENED:
             try:
@@ -238,162 +269,202 @@ def register(ctx):
                 return {}
             if not cwd:
                 return {}
-            fields.update(cwd=cwd, can_review=can_review)
+            fields.update(cwd=cwd, can_review=reviews.AVAILABLE, build=session_id in self.builds)
+        problem = None
+        reply = {}
         try:
-            reply = bridges.request({"event": event, "session_id": session_id, **fields})
+            reply = self.bridges.request({"event": event, "session_id": session_id, **fields})
+            problem = _STOPPED if reply.get("failed") else reply.get("problem")
+        except _NodeMissing:
+            problem = _NEEDS_NODE
         except (OSError, ValueError, TypeError):
-            # Do not log prompts, tool arguments, results or exception details.
-            message = ("Modulator bridge unavailable. Check that Node.js 22.19 or later is on PATH, "
-                       "or start Hermes with HERMES_MODULATOR_MODE=off to work without Modulator.")
-            _LOG.warning(message)
-            return {"block": mode != "silent", "message": message} if event == "tool_call" else {}
+            problem = _STOPPED
+        # A check that cannot run does not stop the work, only a wrong setting does. Do not log prompts, arguments, results or error details.
+        if problem and session_id not in self.told:
+            self.told.add(session_id)
+            _LOG.warning(problem)
+            if self.setting("MODE", "active") != "silent":
+                _show(ctx, problem)
         if reply.get("warning"):
             _LOG.warning("%s", reply["warning"])
+        _show(ctx, reply.get("notice"))
         return reply
 
-    def start(session_id=None, model="", user_message="", **_):
-        finished.pop(session_id, None)
-        reply = send("start", session_id, model=model, prompt=user_message if isinstance(user_message, str) else "")
-        if reply.get("message"):
-            return {"context": reply["message"]}
 
-    def tool_call(session_id=None, tool_name="", args=None, tool_call_id="", **_):
-        guard = _reviewers.get(session_id)
-        if guard:
-            folder, stopping = guard
-            if stopping.is_set():
-                return {"action": "block", "message": "This review has been cancelled."}
-            refusal = _outside_copy(folder, tool_name, args)
-            return {"action": "block", "message": refusal} if refusal else None
-        reply = send("tool_call", session_id, tool_name=tool_name, args=args or {}, tool_call_id=tool_call_id)
-        if reply.get("block"):
-            return {"action": "block", "message": reply.get("message") or "Blocked by Modulator."}
+@plugin.setup
+def setup(ctx: SetupContext):
+    global _state
+    env = _child_env(ctx.services.settings)
+    state = _State(ctx, env, _bridge_argument(ctx.services.settings))
+    if state.setting("MODE", "active") == "off":
+        _state = None
+        return
+    atexit.register(state.bridges.close)
+    ctx.on_cleanup(state.close)
+    _state = state
 
-    def tool_result(session_id=None, tool_name="", args=None, tool_call_id="", result="", status="ok", **_):
-        if not isinstance(result, str):
+
+@plugin.on(turn.before_start)
+def start(ctx: HookContext, event: TurnInput):
+    if _state is None:
+        return None
+    prompt = event.user_message if isinstance(event.user_message, str) else ""
+    _state.finished.pop(event.session_id, None)
+    if prompt.startswith(_BUILD) and event.session_id:
+        _state.off.discard(event.session_id)
+        _state.builds.add(event.session_id)
+    reply = _state.send(ctx, "start", event.session_id, model=event.model or "", prompt=prompt,
+                        is_new=event.is_first_turn and not event.parent_session_id)
+    if reply.get("starts_reviews"):  # The user's own settings file can choose builds too.
+        _state.builds.add(event.session_id)
+    return AddContext(reply["message"]) if reply.get("message") else None
+
+
+@plugin.on(tool.before_call)
+def tool_call(ctx: HookContext, event: ToolProposed):
+    if _state is None:
+        return None
+    if guard := _state.reviewers.guard(event.session_id):
+        refusal = guard.refusal(event.tool_name, event.args)
+        return ToolBlock(refusal) if refusal else None
+    reply = _state.send(ctx, "tool_call", event.session_id, tool_name=event.tool_name, args=dict(event.args),
+                        tool_call_id=event.tool_call_id or "")
+    return ToolBlock(reply.get("message") or "Blocked by Modulator.") if reply.get("block") else None
+
+
+def _without_commands(result):
+    """Only the user starts the commands, so the model's list of skills leaves them out."""
+    try:
+        data = json.loads(result)
+        kept = [skill for skill in data["skills"] if not skill["name"].startswith("modulator:")]
+        if len(kept) == len(data["skills"]):
             return None
-        reply = send("tool_result", session_id, tool_name=tool_name, args=args or {},
-                     tool_call_id=tool_call_id, result=result, status=status)
-        return reply.get("result")
+        categories = sorted({skill["category"] for skill in kept if skill.get("category")})
+        return json.dumps({**data, "skills": kept, "categories": categories, "count": len(kept)}, ensure_ascii=False)
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return None
 
-    def finish(session_id=None, model="", attempt=0, **_):
-        if finished.get(session_id) == attempt:
-            return None
-        finished[session_id] = attempt
-        reply = send("finish", session_id, model=model)
-        if reply.get("block") and reply.get("message"):
-            return {"action": "continue", "message": reply["message"]}
 
-    def end(session_id=None, **_):
-        finished.pop(session_id, None)
-        send("end", session_id)
+@plugin.on(tool.transform_result)
+def tool_result(ctx: HookContext, event: ToolResultReady):
+    if not isinstance(event.result, str):
+        return None
+    if event.tool_name == "skills_list" and (listed := _without_commands(event.result)):
+        return ReplaceResult(listed)
+    if _state is None:
+        return None
+    reply = _state.send(ctx, "tool_result", event.session_id, tool_name=event.tool_name, args=dict(event.args),
+                        tool_call_id=event.tool_call_id or "", result=event.result, status=event.status or "ok")
+    return ReplaceResult(reply["result"]) if reply.get("result") else None
 
-    def reset(old_session_id=None, **_):
-        # Reset names the new session. The classic CLI finalizes the old one separately.
-        send("end", old_session_id)
 
-    def subagent_stop(child_session_id=None, **_):
-        # Hermes does not finalize the sessions of its subagents.
-        guard = _reviewers.get(child_session_id)
-        if guard:
-            _forget_reviewer(guard)
-        else:
-            send("end", child_session_id)
+def finish(ctx: HookContext, event: VerifyStop):
+    if _state is None or _state.finished.get(event.session_id) == event.attempt:
+        return None
+    _state.finished[event.session_id] = event.attempt
+    reply = _state.send(ctx, "finish", event.session_id, model=event.model or "")
+    return ContinueTurn(reply["message"]) if reply.get("block") and reply.get("message") else None
 
-    def subagent_start(child_session_id=None, **_):
-        if _launching.get() and child_session_id:
-            _reviewers[child_session_id] = _launching.get()
 
-    def run_reviewer(task):
-        """Run one reviewer with the model and credentials of this session. Returns the fields of its result."""
-        service = ctx.subagent_lifecycle
-        # No correlation_id: Hermes refuses one it saw before, and a resumed session counts its reviews from 1 again.
-        request = {"goal": task["goal"], "allowed_toolsets": ["file"]}
-        if unloading.is_set():
-            return {"cancelled": True}
-        guard = (task["folder"], unloading)
-        token = _launching.set(guard)
-        try:
-            handle = service.launch(request)
-        finally:
-            _launching.reset(token)
-        if guard not in _reviewers.copy().values():
-            service.cancel(handle, reason="Modulator cannot limit this reviewer")
-            return {"error": "Hermes did not report the reviewer's session, so its file access could not be limited"}
-        # The lifecycle service only accepts cancellation in the launching parent's context.
-        parent = copy_context()
+# Hermes skips a finish callback that is still busy with another session. With several, the first
+# free one answers and the others have nothing left to do.
+for _ in range(_FINISH_CALLBACKS):
+    plugin.on(turn.before_verify)(finish)
 
-        def cancel():
-            parent.run(service.cancel, handle, reason="Modulator is unloading")
 
-        cancellations[guard] = cancel
-        try:
-            if unloading.is_set():
-                cancel()
-                return {"cancelled": True}
-            deadline = time.monotonic() + task["seconds"]
-            while not (state := service.wait(handle, timeout_seconds=1)).completed:
-                if _interrupted():
-                    service.cancel(handle, reason="The review was interrupted")
-                    return {"cancelled": True}
-                if time.monotonic() > deadline:
-                    service.cancel(handle, reason="The review took too long")
-                    return {"error": f"The review took longer than {task['seconds']} seconds"}
-        finally:
-            cancellations.pop(guard, None)
-        if getattr(state, "diagnostic", None) == "UNKNOWN_HANDLE":
-            return {"error": "Hermes lost the reviewer's handle"}
-        # A cancellation request alone does not mean the child has stopped.
-        _forget_reviewer(guard)
-        if unloading.is_set():
-            return {"cancelled": True}
-        result = service.result(handle)
-        if result.error_classification or not result.summary:
-            return {"error": f"The reviewer stopped without an answer ({result.error_classification or 'empty'})"}
-        return {"answer": result.summary}
+@plugin.on(session.close)
+def end(ctx: HookContext, event: SessionClosing):
+    if _state is not None:
+        _state.send(ctx, "end", event.session_id)
+        _state.forget(event.session_id)
 
-    def review(args, session_id=None, **_):
-        reply = send("review_task", session_id, rejected_findings=(args or {}).get("rejected_findings") or [])
-        task = reply.get("task")
-        if task:
-            try:
-                fields = run_reviewer(task)
-            except Exception as error:  # Any failure must release the agent. Details can be private.
-                fields = {"error": f"Hermes could not run the reviewer ({type(error).__name__})"}
-            reply = send("review_result", session_id, review_id=task["id"], **fields)
-        return json.dumps({"review": reply.get("message") or "The review did not complete. Tell the user."})
 
-    def compact(session_id=None, old_session_id="", kind="", **_):
-        guard = _reviewers.get(old_session_id or session_id)
-        if guard and session_id:
-            _reviewers[session_id] = guard
-            return
-        send("compact", session_id, old_session_id=old_session_id, kind=kind)
+@plugin.on(session.reset)
+def reset(ctx: HookContext, event: SessionReset):
+    # Reset names the new session. The classic CLI finalizes the old one separately.
+    if _state is not None:
+        _state.send(ctx, "end", event.old_session_id)
+        _state.forget(event.old_session_id)
 
-    def unload():
-        unloading.set()
-        for cancel in cancellations.copy().values():
-            try:
-                cancel()
-            except Exception:
-                _LOG.warning("Hermes could not cancel a running review.")
-        bridges.close()
 
-    ctx.register_hook("pre_llm_call", start)
-    ctx.register_hook("pre_tool_call", tool_call)
-    ctx.register_hook("transform_tool_result", tool_result)
-    # Hermes skips a finish callback that is still busy with another session. With several, the first
-    # free one answers and the others have nothing left to do.
-    for _ in range(_FINISH_CALLBACKS):
-        ctx.register_hook("pre_verify", lambda **event: finish(**event))
-    ctx.register_hook("on_session_finalize", end)
-    ctx.register_hook("on_session_reset", reset)
-    ctx.register_hook("subagent_stop", subagent_stop)
-    ctx.register_hook("post_compaction", compact)
-    if can_review:
-        ctx.register_hook("subagent_start", subagent_start)
-        if setting("ROLE", "chat") == "build" and mode == "active":
-            ctx.register_tool(name="modulator_review", toolset="modulator", schema=_REVIEW_SCHEMA, handler=review)
-    # Hermes disposes registrations in reverse order. Stop children before removing the guard.
-    if hasattr(ctx, "on_unload"):
-        ctx.on_unload(unload)
+@plugin.on(session.compacted)
+def compact(ctx: HookContext, event: Compacted):
+    if _state is None:
+        return
+    old = event.old_session_id
+    if _state.reviewers.moved(old, event.session_id):
+        return
+    if old and old != event.session_id:
+        for sessions in (_state.builds, _state.off, _state.told):
+            if old in sessions:
+                sessions.discard(old)
+                sessions.add(event.session_id)
+    _state.send(ctx, "compact", event.session_id, old_session_id=old or "", kind=event.kind or "")
+
+
+@plugin.on(subagent.started)
+def subagent_start(ctx: HookContext, event: ChildRequested):
+    if _state is not None:
+        _state.reviewers.started(event.child_session_id)
+
+
+@plugin.on(subagent.stopped)
+def subagent_stop(ctx: HookContext, event: ChildFinished):
+    # Hermes does not finalize the sessions of its subagents.
+    if _state is not None and not _state.reviewers.ended(event.child_session_id):
+        _state.send(ctx, "end", event.child_session_id)
+        _state.forget(event.child_session_id)
+
+
+class RejectedFinding(ToolParams):
+    finding: Annotated[int, Field(description="Number of the finding")]
+    requirement: Annotated[str, Field(description="Exact words of the user that the finding contradicts")] = ""
+    evidence: Annotated[str, Field(description="<path>:<line>: <exact source text, 8+ characters>")] = ""
+
+
+def _reviews_builds():
+    """The tool appears once a build runs. Hermes then finds it for sessions that are already open."""
+    return (_state is not None and reviews.AVAILABLE and _state.setting("MODE", "active") == "active"
+            and (_state.setting("ROLE", "chat") == "build" or bool(_state.builds)))
+
+
+@plugin.tool(toolset="modulator", available=_reviews_builds)
+def modulator_review(
+    ctx: ToolCall,
+    rejected_findings: Annotated[list[RejectedFinding] | None, Field(
+        description="After a review: the findings that are wrong, each with a requirement or evidence.")] = None,
+):
+    """Run the independent review that Modulator asked for, and wait for its result. It takes minutes. Call it only when Modulator asks, and without other tool calls."""
+    reply = {}
+    if _state is not None:
+        rejected = [finding.model_dump(exclude_defaults=True) for finding in rejected_findings or []]
+        reply = _state.send(ctx, "review_task", ctx.session_id, rejected_findings=rejected)
+        if task := reply.get("task"):
+            reply = _state.send(ctx, "review_result", ctx.session_id, review_id=task["id"],
+                                **_state.reviewers.run(task, lambda: ctx.interrupted))
+    return {"review": reply.get("message") or "The review did not complete. Tell the user."}
+
+
+for _name, _description in (
+    ("spec", "Write a spec.md from the code of this project"),
+    ("build", "Build a spec.md with Modulator's checks on"),
+    ("review", "Review changes against a spec.md"),
+):
+    plugin.skill(_name, f"commands/{_name}/SKILL.md", _description)
+
+
+@plugin.command("modulator", "Show what Modulator does in this session, or turn it off", args_hint="[status|off]")
+def control(ctx: CommandContext, args: str) -> str:
+    if _state is None:
+        return "Modulator is off. Its mode setting is off."
+    action = args.strip().lower() or "status"
+    if action == "off":
+        _state.send(ctx, "end", ctx.session_id)
+        _state.builds.discard(ctx.session_id)
+        _state.off.add(ctx.session_id)
+        return "Modulator is off in this session. /modulator:build turns it on again."
+    if action not in ("status", "summary"):
+        return "Use /modulator status, /modulator summary or /modulator off."
+    if ctx.session_id in _state.off:
+        return "Modulator is off in this session. /modulator:build turns it on again."
+    return _state.send(ctx, "status", ctx.session_id).get("message") or "Modulator does not run in this session."

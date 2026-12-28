@@ -3,22 +3,10 @@
 // controls automatically for the model families where they cleared paired validation,
 // without forcing them onto families where they do not help or regress, and with zero
 // user configuration.
-// Opt out via `MODULATOR_FAMILY_POLICY=off` (or `PI_MODULATOR_FAMILY_POLICY=off`).
 import { modelFamily } from './model-family.mjs';
-
-const OFF_VALUES = new Set(['0', 'false', 'no', 'off', 'disable', 'disabled']);
-const ON_VALUES = new Set(['1', 'true', 'yes', 'on', 'enable', 'enabled']);
 
 export const THINKING_LEVELS = Object.freeze(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 export const WORKLOADS = Object.freeze(['build', 'review', 'witness', 'second_look', 'repair']);
-
-const WORKLOAD_ENV_VARS = Object.freeze({
-  build: ['PI_MODULATOR_BUILD_THINKING', 'MODULATOR_BUILD_THINKING'],
-  review: ['PI_MODULATOR_REVIEW_THINKING', 'MODULATOR_REVIEW_THINKING'],
-  witness: ['PI_MODULATOR_WITNESS_THINKING', 'MODULATOR_WITNESS_THINKING'],
-  second_look: ['PI_MODULATOR_SECOND_LOOK_THINKING', 'MODULATOR_SECOND_LOOK_THINKING'],
-  repair: ['PI_MODULATOR_REPAIR_THINKING', 'MODULATOR_REPAIR_THINKING'],
-});
 
 export const META_UV_EXPLICIT_POLICY_TELL =
   'Read the local check policy before using uv run. Use --locked to reject a stale lock before execution. Use --frozen only when a reproduction must run against the archived lock. Omit both switches when a refresh is explicitly required. Keep other tracked files unchanged.';
@@ -32,7 +20,6 @@ export const META_UV_EXPLICIT_POLICY_TELL =
  *     families: string[],          // modelFamily() names, e.g. ['Hy', 'DeepSeek']
  *     setting: string,             // runtime capability key, e.g. 'review_diff_walkthrough'
  *     value: unknown,              // value applied when active
- *     envOverride?: string[],      // explicit env var names that override family defaults
  *     summary: string,
  *     evidence: string,            // PR / trial reference
  *   }
@@ -43,9 +30,32 @@ export const DEFAULT_FAMILY_POLICIES = Object.freeze([
     families: ['Meta'],
     setting: 'uv_explicit_policy',
     value: true,
-    envOverride: ['PI_MODULATOR_UV_EXPLICIT_POLICY', 'MODULATOR_UV_EXPLICIT_POLICY'],
     summary: 'Use explicit --locked / --frozen / refresh exception wording for the bundled uv python-env reminder.',
     evidence: 'stack-replications.md (Ember 14/24 -> 24/24, +41.7 pp, -51% cost/pass) & uv-environment/host/README.md (Pi 23/32 -> 32/32, -31% cost/pass; Flash held at shipped)',
+  },
+  {
+    id: 'stuck-repair-tabu-ledger',
+    families: ['Mistral', 'DeepSeek'],
+    setting: 'stuck_repair_tabu_ledger',
+    value: true,
+    summary: 'Inject a compact $0-LLM Tabu attempt ledger via user_steer on test-regression oscillation or >=3 failed edit-verify cycles.',
+    evidence: 'M45v2 28-job live Pi build sweep (Mistral 4/5 vs 2/5, -66.1% $/pass, -32.1% spend, 0 TO; DeepSeek 3/5 vs 2/5, -33.5% $/pass; 5/6 vs 2/6 on triggered pairs)',
+  },
+  {
+    id: 'hoare-shared-mutable-export-guard',
+    families: ['Mistral', 'DeepSeek'],
+    setting: 'hoare_shared_mutable_guard',
+    value: true,
+    summary: 'Inject a $0-LLM post-edit representation-exposure slice when an edit mutates an imported shared default object/array literal or shallow copy across calls.',
+    evidence: 'PR #637 Study 2 (DeepSeek 8/10 -> 10/10, -16.6% $/pass; Mistral 4/10 -> 10/10, +6/0, -49.0% $/pass; 20/20 = 100% combined with 0 shared-state leaks)',
+  },
+  {
+    id: 'gray-async-toctou-guard',
+    families: ['Mistral', 'DeepSeek'],
+    setting: 'gray_async_toctou_guard',
+    value: true,
+    summary: 'Inject a $0-LLM post-edit async TOCTOU / lost-update slice with untouched workspace atomic CAS and per-key lock signatures when an edit introduces unlocked Read/Check -> await -> Stale-Write.',
+    evidence: 'PR #740 Study 2 (Mistral 4/10 -> 10/10, +6/0, -42.3% $/pass; DeepSeek 9/10 -> 10/10, -9.3% $/pass; 20/20 = 100% combined with 0 Promise.all TOCTOU races and 0 false positives on CAS/lock patches)',
   },
 ]);
 
@@ -99,35 +109,10 @@ export const DEFAULT_WORKLOAD_THINKING_POLICIES = Object.freeze([
   },
 ]);
 
-export function isFamilyPolicyEnabled(env = process.env) {
-  const raw = (env?.PI_MODULATOR_FAMILY_POLICY ?? env?.MODULATOR_FAMILY_POLICY ?? '').trim().toLowerCase();
-  return !OFF_VALUES.has(raw);
-}
-
 function normalizeThinkingLevel(raw) {
   if (typeof raw !== 'string') return null;
   const normalized = raw.trim().toLowerCase();
   return THINKING_LEVELS.includes(normalized) ? normalized : null;
-}
-
-function readExplicitEnv(names, env) {
-  for (const name of names ?? []) {
-    const raw = env?.[name];
-    if (raw === undefined || String(raw).trim() === '') continue;
-    const lower = String(raw).trim().toLowerCase();
-    if (ON_VALUES.has(lower)) return { set: true, value: true, source: name };
-    if (OFF_VALUES.has(lower)) return { set: true, value: false, source: name };
-    return { set: true, value: String(raw).trim(), source: name };
-  }
-  return { set: false };
-}
-
-function readThinkingEnv(workload, env) {
-  for (const name of WORKLOAD_ENV_VARS[workload] ?? []) {
-    const level = normalizeThinkingLevel(env?.[name]);
-    if (level) return { set: true, value: level, source: name };
-  }
-  return { set: false };
 }
 
 function applyThinkingBounds(current, policy) {
@@ -147,15 +132,13 @@ function applyThinkingBounds(current, policy) {
  * Resolve the effective thinking level for a `(model, workload)` pair.
  * Precedence:
  *   1. `explicitThinking` (e.g. `:low` suffix on `--modulator-review-model`)
- *   2. Per-workload env override (`PI_MODULATOR_<WORKLOAD>_THINKING` / `MODULATOR_<WORKLOAD>_THINKING`)
- *   3. Global opt-out (`MODULATOR_FAMILY_POLICY=off`) -> keep `currentThinking`
- *   4. Automatic family workload policy (`min`, `max`, or `target`)
+ *   2. Automatic family workload policy (`min`, `max`, or `target`)
  */
 export function resolveWorkloadThinking(
   model,
   workload,
   currentThinking = null,
-  { env = process.env, explicitThinking = null, registry = DEFAULT_WORKLOAD_THINKING_POLICIES } = {},
+  { explicitThinking = null, registry = DEFAULT_WORKLOAD_THINKING_POLICIES } = {},
 ) {
   const family = modelFamily(model);
   const normalizedCurrent = normalizeThinkingLevel(currentThinking);
@@ -187,25 +170,11 @@ export function resolveWorkloadThinking(
     };
   }
 
-  const envOverride = readThinkingEnv(workload, env);
-  if (envOverride.set) {
-    return {
-      thinking: envOverride.value,
-      changed: envOverride.value !== normalizedCurrent,
-      source: `env:${envOverride.source}`,
-      workload,
-      family,
-      policyId: null,
-      summary: `Explicit ${workload} thinking override (${envOverride.value}).`,
-      evidence: null,
-    };
-  }
-
-  if (!isFamilyPolicyEnabled(env) || !family) {
+  if (!family) {
     return {
       thinking: normalizedCurrent ?? currentThinking ?? null,
       changed: false,
-      source: isFamilyPolicyEnabled(env) ? 'inherited' : 'disabled',
+      source: 'inherited',
       workload,
       family,
       policyId: null,
@@ -239,22 +208,10 @@ export function resolveWorkloadThinking(
   };
 }
 
-function describeWorkloadPolicies(family, enabled, env, thinkingRegistry) {
+function describeWorkloadPolicies(family, thinkingRegistry) {
   const entries = [];
+  if (!family) return entries;
   for (const workload of WORKLOADS) {
-    const envOverride = readThinkingEnv(workload, env);
-    if (envOverride.set) {
-      entries.push({
-        id: `${workload}-env-override`,
-        workload,
-        rule: `target=${envOverride.value}`,
-        source: `env:${envOverride.source}`,
-        summary: `Explicit ${workload} thinking override (${envOverride.value}).`,
-        evidence: null,
-      });
-      continue;
-    }
-    if (!enabled || !family) continue;
     for (const policy of thinkingRegistry ?? []) {
       if (!policy || !Array.isArray(policy.families) || !policy.families.includes(family)) continue;
       if (!Array.isArray(policy.workloads) || !policy.workloads.includes(workload)) continue;
@@ -276,58 +233,34 @@ function describeWorkloadPolicies(family, enabled, env, thinkingRegistry) {
   return entries;
 }
 
-/**
- * Resolve automatic model-family runtime policies for `model`.
- * Explicit per-policy env overrides always take precedence over family defaults.
- */
+/** Resolve automatic model-family runtime policies for `model`. */
 export function resolveFamilyPolicy(
   model,
-  { env = process.env, registry = DEFAULT_FAMILY_POLICIES, thinkingRegistry = DEFAULT_WORKLOAD_THINKING_POLICIES } = {},
+  { registry = DEFAULT_FAMILY_POLICIES, thinkingRegistry = DEFAULT_WORKLOAD_THINKING_POLICIES } = {},
 ) {
   const family = modelFamily(model);
-  const enabled = isFamilyPolicyEnabled(env);
   const settings = {};
   const active = [];
 
   for (const policy of registry) {
-    if (!policy || typeof policy.setting !== 'string') continue;
-    const explicit = readExplicitEnv(policy.envOverride, env);
-    if (explicit.set) {
-      settings[policy.setting] = explicit.value;
-      if (explicit.value !== false) {
-        active.push({
-          id: policy.id,
-          setting: policy.setting,
-          value: explicit.value,
-          source: `env:${explicit.source}`,
-          summary: policy.summary,
-          evidence: policy.evidence,
-        });
-      }
-      continue;
-    }
-    if (!enabled || !family) continue;
-    if (Array.isArray(policy.families) && policy.families.includes(family)) {
-      settings[policy.setting] = policy.value;
-      active.push({
-        id: policy.id,
-        setting: policy.setting,
-        value: policy.value,
-        source: `family:${family}`,
-        summary: policy.summary,
-        evidence: policy.evidence,
-      });
-    }
+    if (!policy || typeof policy.setting !== 'string' || !family) continue;
+    if (!Array.isArray(policy.families) || !policy.families.includes(family)) continue;
+    settings[policy.setting] = policy.value;
+    active.push({
+      id: policy.id,
+      setting: policy.setting,
+      value: policy.value,
+      source: `family:${family}`,
+      summary: policy.summary,
+      evidence: policy.evidence,
+    });
   }
-
-  const workloadThinking = describeWorkloadPolicies(family, enabled, env, thinkingRegistry);
 
   return {
     model: typeof model === 'string' && model.trim() ? model.trim() : null,
     family,
-    enabled,
     settings,
     active,
-    workload_thinking: workloadThinking,
+    workload_thinking: describeWorkloadPolicies(family, thinkingRegistry),
   };
 }

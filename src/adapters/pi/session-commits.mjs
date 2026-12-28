@@ -1,7 +1,7 @@
 // Finds the commits a build made, so a self-review can cover them together
 // with the uncommitted changes. The HEAD reflog is the only record that tells a
 // commit made here from one that a pull, merge or checkout brought in.
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { isNestedCheckout, runGit, sha256Prefixed } from './observations.mjs';
@@ -72,8 +72,8 @@ function commitsSince(cwd, mark, head) {
     ? 'HEAD also moved to other history, for example by a merge, rebase or checkout' : null };
 }
 
-/** The tree Git would commit now, without nested checkouts. Objects and index changes go to a temporary directory. */
-function worktreeTree(cwd) {
+/** The tree Git would commit now, without nested checkouts or changes to its index. */
+function worktreeTree(cwd, objects = null) {
   const temp = mkdtempSync(join(tmpdir(), 'pi-modulator-tree-'));
   try {
     const root = runGit(cwd, ['rev-parse', '--show-toplevel']).replace(/\n$/, '');
@@ -81,10 +81,10 @@ function worktreeTree(cwd) {
     const index = gitPath('index');
     const env = {
       GIT_INDEX_FILE: join(temp, 'index'),
-      GIT_OBJECT_DIRECTORY: join(temp, 'objects'),
+      GIT_OBJECT_DIRECTORY: objects ?? join(temp, 'objects'),
       GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(gitPath('objects')),
     };
-    mkdirSync(env.GIT_OBJECT_DIRECTORY);
+    if (!objects) mkdirSync(env.GIT_OBJECT_DIRECTORY);
     copyFileSync(index, env.GIT_INDEX_FILE);
     // Git rechecks files as new as the index. A newer copy would hide recent edits.
     const mtime = Math.floor(statSync(index).mtimeMs / 1000);
@@ -100,6 +100,26 @@ function worktreeTree(cwd) {
   }
 }
 
+/** Save a dirty command-start tree in private Git objects without changing the builder's index or refs. */
+export function captureBuildBaseline(root, head, repo) {
+  mkdirSync(repo, { mode: 0o700 });
+  try {
+    runGit(root, ['init', '--bare', '--template=', repo]);
+    const objects = join(repo, 'objects');
+    const alternate = runGit(root, ['rev-parse', '--path-format=absolute', '--git-path', 'objects']).replace(/\n$/, '');
+    writeFileSync(join(objects, 'info', 'alternates'), alternate + '\n');
+    const tree = worktreeTree(root, objects);
+    const git = (...args) => runGit(root, ['--git-dir', repo, '-c', 'core.hooksPath=/dev/null',
+      '-c', 'user.name=Modulator', '-c', 'user.email=modulator@localhost', ...args]);
+    const commit = git('commit-tree', tree, '-p', head, '-m', 'Build command baseline').trim();
+    git('update-ref', 'refs/heads/baseline', commit);
+    return { tree, commit };
+  } catch (error) {
+    rmSync(repo, { recursive: true, force: true });
+    throw error;
+  }
+}
+
 /**
  * Describe what a self-review of the build must cover. Returns
  * - `base`, `revision`: the commit to compare with and an ID of the resulting
@@ -108,7 +128,7 @@ function worktreeTree(cwd) {
  * - `commits`: ID of the committed part when no review can cover it, and
  *   `problem`: the reason.
  */
-export function captureReviewScope(cwd, mark, git) {
+export function captureReviewScope(cwd, mark, git, baselineTree = null) {
   const head = git.head_sha;
   if (!head) return null;
   const { base, tip, problem = null } = commitsSince(cwd, mark, head);
@@ -119,10 +139,10 @@ export function captureReviewScope(cwd, mark, git) {
     // Uncommitted changes can still be reviewed when the commits cannot.
     const from = problem ? head : base;
     const tree = git.dirty ? worktreeTree(cwd) : treeOf(head);
-    const changed = tree !== treeOf(from);
+    const before = baselineTree ?? treeOf(from);
     return {
       base: from,
-      revision: changed ? id(from, tree) : null,
+      revision: tree === before ? null : id(baselineTree ?? from, tree),
       commits: problem && base ? id(base, treeOf(tip)) : null,
       problem,
     };

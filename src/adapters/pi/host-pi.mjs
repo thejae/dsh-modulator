@@ -3,8 +3,13 @@
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { requirePiVersion } from './pi-version.mjs';
+
+const IDLE_TIMEOUT_MS = 300_000;
 
 function packageImportEntry(pkgDir) {
   const pkg = JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf8'));
@@ -61,13 +66,40 @@ function findHostPiRoot() {
   return null;
 }
 
+/**
+ * Pi's packages, for a command that runs Pi's library in its own process. Requests go through the proxy
+ * that a `pi` program would use.
+ */
 export async function loadHostPi() {
+  const { entry, ...pi } = await importPi();
+  requirePiVersion(pi.piAgent.VERSION);
+  useProxy(entry, pi.piAgent);
+  return pi;
+}
+
+// `pi` does this in its main program, which a user of its library does not run. Pi's own undici must do it:
+// Node.js has no proxy support for `fetch` that a running process can turn on in all supported versions.
+function useProxy(entry, piAgent) {
+  const { env } = process;
+  const setting = piAgent.SettingsManager.create(homedir(), undefined, { projectTrusted: false }).getGlobalSettings().httpProxy?.trim();
+  const httpProxy = env.http_proxy ?? env.HTTP_PROXY ?? setting;
+  const httpsProxy = env.https_proxy ?? env.HTTPS_PROXY ?? setting;
+  if (!httpProxy && !httpsProxy) return;
+  const undici = createRequire(entry)('undici');
+  // An idle limit as in `pi`. The agent reads NO_PROXY itself.
+  undici.setGlobalDispatcher(new undici.EnvHttpProxyAgent({
+    httpProxy, httpsProxy, allowH2: false, proxyTunnel: true, bodyTimeout: IDLE_TIMEOUT_MS, headersTimeout: IDLE_TIMEOUT_MS,
+  }));
+  undici.install(); // `fetch` and its dispatcher must come from the same undici.
+}
+
+async function importPi() {
   try {
     const [piAgent, piAi] = await Promise.all([
       import('@earendil-works/pi-coding-agent'),
       import('@earendil-works/pi-ai'),
     ]);
-    return { piAgent, piAi };
+    return { piAgent, piAi, entry: import.meta.resolve('@earendil-works/pi-coding-agent') };
   } catch {
     const piRoot = findHostPiRoot();
     if (!piRoot) {
@@ -82,10 +114,11 @@ export async function loadHostPi() {
     if (!piAiDir) {
       throw new Error(`Found Pi at ${piRoot} but could not locate @earendil-works/pi-ai.`);
     }
+    const entry = packageImportEntry(piRoot);
     const [piAgent, piAi] = await Promise.all([
-      import(packageImportEntry(piRoot)),
+      import(entry),
       import(packageImportEntry(piAiDir)),
     ]);
-    return { piAgent, piAi };
+    return { piAgent, piAi, entry };
   }
 }

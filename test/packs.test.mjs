@@ -246,11 +246,29 @@ describe('Pack discovery, `.modulator/` loading, and digest verification (loader
         'package.json': '{"devDependencies": {"typescript"',
         'big/package.json': `{"devDependencies":{"typescript":"5"},"x":"${'x'.repeat(1024 * 1024)}"}`,
         'odd/package.json': '{"dependencies":["typescript"],"devDependencies":null}',
-        'node_modules/a/tsconfig.json': '{}', 'deps/b/mix.exs': MIX, 'test/fixtures/c/mix.exs': MIX, 'a/b/c/d/mix.exs': MIX,
+        'node_modules/a/tsconfig.json': '{}', 'deps/b/mix.exs': MIX, 'test/fixtures/c/mix.exs': MIX, 'a/b/c/d/e/mix.exs': MIX,
       });
       mkdirSync(join(dir, 'scratch'));
       writeFileSync(join(dir, 'scratch', 'mix.exs'), MIX);
       assert.deepEqual(detected(dir), {});
+    });
+
+    it('finds nested projects without Git, up to three folders down and within a limit', () => {
+      const plain = (files) => {
+        const dir = mkdtempSync(join(tmpdir(), 'modulator-no-git-'));
+        for (const [path, text] of Object.entries(files)) {
+          mkdirSync(dirname(join(dir, path)), { recursive: true });
+          writeFileSync(join(dir, path), text);
+        }
+        return dir;
+      };
+      const GO = 'module example.com/app\n';
+      assert.deepEqual(detected(plain({ 'services/api/worker/go.mod': GO, 'node_modules/a/mix.exs': MIX, '.cache/mix.exs': MIX, 'target/mix.exs': MIX })),
+        { go: 'services/api/worker/go.mod' });
+      assert.deepEqual(detected(plain({ 'a/b/c/d/go.mod': GO })), {});
+      const crowded = Object.fromEntries(Array.from({ length: 450 }, (_, i) => [`data/${String(i).padStart(3, '0')}.txt`, '']));
+      assert.deepEqual(detected(plain({ ...crowded, 'data/zz/go.mod': GO, 'app/go.mod': GO })), { go: 'app/go.mod' }, 'nearer folders come first');
+      assert.deepEqual(detected(plain({ ...crowded, 'data/zz/go.mod': GO })), {});
     });
 
     it('ignores test packages and framework output before counting monorepo candidates', () => {
@@ -877,7 +895,7 @@ describe('Layer resolution, collision rejection, safety ceilings, model matching
     assert.ok(result.issues.some((issue) => issue.code === CONTRACT_ERROR_CODES.UNSUPPORTED_CAPABILITY));
   });
 
-  // node --test --test-name-pattern='only the shipped universal pack' test/packs.test.mjs
+  // node --test --test-name-pattern='only for the shipped universal pack' test/packs.test.mjs
   it('leaves out unsupported rules only for the shipped universal pack', () => {
     const real = createDefaultRegistry();
     const capabilities = createStubAdapterCapabilities({ capabilities: { isolated_review: false } });

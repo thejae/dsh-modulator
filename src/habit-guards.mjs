@@ -6,6 +6,8 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
+import { gitEnv } from './adapters/env.mjs';
+import { rankMissingPathCandidates } from './adapters/missing-path-resolver.mjs';
 
 export const SHELL_PATCH_GUARD_TEXT =
   '[tool-guard] Shell heredoc/script file mutation detected. Do NOT write or patch repository source/test files through bash (cat >, python3 <<, sed -i, perl -i); use the built-in edit({ path, edits: [{ oldText, newText }] }) or write({ path, content }) tool directly for your next change.';
@@ -16,6 +18,10 @@ export const EDIT_ANCHOR_GUARD_TEXT =
 const ENOENT_RE = /\bENOENT\b|No such file or directory|cannot access/i;
 const EDIT_NO_MATCH_RE = /Could not find|Found \d+ occurrences|overlap|must be unique|invalid/i;
 const TEST_FILE_RE = /(?:^|\/)(?:tests?|__tests__|spec)\/|\.(?:test|spec)\.[A-Za-z0-9]+$|_test\.(?:go|rs|exs|py|mjs|js|ts|cjs)$|(?:^|\/)test_[^/]+\.py$/i;
+// Conventions that depend on letter case: `StoreTests.cs`, `Store.Tests.ps1`, `App.UnitTests/`,
+// `UnitTests/`, `src/commonTest/`, `src/ext-test/`, `unit_tests/`, `src/lexer/tests.rs`.
+// PHP is absent: its frameworks ship `UnitTest.php`. `src/main/` holds production code, `ConfigSpec.kt` included.
+const CASED_TEST_FILE_RE = /[a-z0-9]Tests?\.(?:java|kt|cs)$|[a-z0-9]Spec\.kt$|\.Tests\.ps1$|_tests?\.(?:c|cc|cpp|cxx)$|_spec\.lua$|\.bats$|(?:^|\/)tests\.rs$|(?:^|\/)(?:[\w.]+\.[A-Za-z]*Tests?|[A-Z]\w*[a-z]Tests|src\/(?:[a-z]\w*T|[a-z]+-t)est|\w+_tests?|[\w-]+-tests)\//;
 const PROD_CODE_EXT_RE = /\.(?:mjs|cjs|js|ts|tsx|jsx|rs|ex|exs|py|go|rb|java|kt|c|cc|cpp|h|hpp|cs|php|swift|zig|svelte|vue)$/i;
 
 const LOOKUP_TOOLS = new Set(['read', 'ls', 'find', 'grep']);
@@ -77,12 +83,12 @@ export function normalizeGuardPath(rawPath, cwd = '') {
 
 export function isTestFilePath(filePath) {
   const p = normalizeGuardPath(filePath);
-  return Boolean(p) && TEST_FILE_RE.test(p);
+  return Boolean(p) && (TEST_FILE_RE.test(p) || (CASED_TEST_FILE_RE.test(p) && !/(?:^|\/)src\/main\//.test(p)));
 }
 
 export function isProductionCodePath(filePath) {
   const p = normalizeGuardPath(filePath);
-  if (!p || TEST_FILE_RE.test(p)) return false;
+  if (!p || isTestFilePath(p)) return false;
   return PROD_CODE_EXT_RE.test(p);
 }
 
@@ -473,7 +479,7 @@ function listViaGit(checkoutDir) {
       encoding: 'utf8',
       timeout: 2000,
       maxBuffer: 8 * 1024 * 1024,
-      env: { ...process.env, LC_ALL: 'C' },
+      env: { ...gitEnv(checkoutDir), LC_ALL: 'C' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     const files = new Set();
@@ -523,26 +529,36 @@ export function collectCheckoutInventory(checkoutDir) {
   return { allFiles: files, testFiles };
 }
 
-export function selectNearbyCheckoutFiles(allFiles, rawTarget, maxNearby = 30) {
+export function selectNearbyCheckoutFiles(allFiles, rawTarget, maxNearby = 30, checkoutDir = null) {
   if (!Array.isArray(allFiles) || allFiles.length === 0) return [];
   const targetStr = typeof rawTarget === 'string' ? rawTarget.trim().replace(/\\/g, '/') : '';
+  const ranked = rankMissingPathCandidates(allFiles, targetStr, {
+    cwd: checkoutDir,
+    maxResults: maxNearby,
+  });
+  const picked = ranked.map(r => r.file);
+  if (picked.length >= maxNearby) return picked.slice(0, maxNearby);
+
+  const seen = new Set(picked);
   const cleanRel = sanitizeCheckoutRelativePath(targetStr);
   const targetDir = cleanRel ? (dirname(cleanRel) === '.' ? '' : dirname(cleanRel)) : '';
   const topSeg = cleanRel ? cleanRel.split('/')[0] : '';
   const rawBase = targetStr ? targetStr.split('/').filter(Boolean).pop() ?? '' : '';
   const stem = rawBase.replace(/\.(?:test|spec)\.[A-Za-z0-9]+$|\.[A-Za-z0-9]+$/, '').toLowerCase();
 
-  const scored = allFiles.map(file => {
-    let score = 0;
-    const fDir = dirname(file) === '.' ? '' : dirname(file);
-    if (targetDir && fDir === targetDir) score += 100;
-    else if (targetDir && (fDir.startsWith(`${targetDir}/`) || targetDir.startsWith(`${fDir}/`))) score += 60;
-    if (topSeg && file.startsWith(`${topSeg}/`)) score += 30;
-    if (stem && stem.length >= 3 && file.toLowerCase().includes(stem)) score += 40;
-    return { file, score };
-  });
-  scored.sort((a, b) => b.score - a.score || a.file.localeCompare(b.file));
-  return scored.slice(0, maxNearby).map(s => s.file);
+  const remainder = allFiles
+    .filter(file => !seen.has(file))
+    .map(file => {
+      let score = 0;
+      const fDir = dirname(file) === '.' ? '' : dirname(file);
+      if (targetDir && fDir === targetDir) score += 100;
+      else if (targetDir && (fDir.startsWith(`${targetDir}/`) || targetDir.startsWith(`${fDir}/`))) score += 60;
+      if (topSeg && file.startsWith(`${topSeg}/`)) score += 10;
+      if (stem && stem.length >= 3 && file.toLowerCase().includes(stem)) score += 40;
+      return { file, score };
+    });
+  remainder.sort((a, b) => b.score - a.score || a.file.localeCompare(b.file));
+  return [...picked, ...remainder.map(s => s.file)].slice(0, maxNearby);
 }
 
 export function formatMissingPathInventoryGuard({ testFiles = [], nearbyFiles = [] } = {}) {
@@ -641,7 +657,7 @@ export function createHabitGuards({ cwd = null, declaredWrites = [] } = {}) {
       if (!isError || !['read', 'edit', 'bash'].includes(norm) || !ENOENT_RE.test(text)) return null;
       const inv = getInventory(turn);
       const missingPath = extractMissingTargetHint(norm, input, text) || '(unknown path)';
-      const nearby = selectNearbyCheckoutFiles(inv.allFiles, missingPath, 30);
+      const nearby = selectNearbyCheckoutFiles(inv.allFiles, missingPath, 30, cwd);
       return {
         missingPath,
         nearbyFiles: nearby,

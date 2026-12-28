@@ -2,7 +2,14 @@ import { randomUUID } from 'node:crypto';
 import {
   lstatSync, mkdirSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync,
 } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import nodePath, { basename, dirname, join, resolve } from 'node:path';
+
+/** Windows can return a real path as `\\?\C:\repo`, which `relative` takes for another drive than `C:\repo`. */
+export const withoutLongPathPrefix = (path) =>
+  path.replace(/^\\\\\?\\(UNC\\)?/i, (_, unc) => unc ? '\\\\' : '');
+
+/** Editors and PowerShell 5.1 on Windows start a UTF-8 file with a byte order mark, which `JSON.parse` rejects. */
+export const parseJsonText = (text) => JSON.parse(text.replace(/^\uFEFF/, ''));
 
 // Resolve the deepest existing ancestor. A dangling link or inaccessible
 // ancestor is an error, since its destination cannot be checked.
@@ -15,12 +22,17 @@ export function canonicalizeRepoPath(path) {
     missing.unshift(basename(current));
     current = dirname(current);
   }
-  return join(realpathSync.native(current), ...missing);
+  return join(withoutLongPathPrefix(realpathSync.native(current)), ...missing);
+}
+
+/** Compare two canonical paths. The Windows `relative` ignores case and gives an absolute path across drives. */
+export function isInsideCanonical(candidate, parent, { relative, sep, isAbsolute } = nodePath) {
+  const rel = relative(withoutLongPathPrefix(parent), withoutLongPathPrefix(candidate));
+  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
 export function isPathInsideDir(candidate, parent) {
-  const rel = relative(canonicalizeRepoPath(parent), canonicalizeRepoPath(candidate));
-  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+  return isInsideCanonical(canonicalizeRepoPath(candidate), canonicalizeRepoPath(parent));
 }
 
 export function assertOutsideRepo(path, repoPath) {
@@ -36,6 +48,8 @@ export function checkStoreFile(path) {
   }
   return stat;
 }
+
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 // Sessions share one store, and a write holds the lock for about a millisecond.
 const LOCK_WAIT_MS = 500;
@@ -55,7 +69,7 @@ export function withStoreLock(lockPath, mutate) {
         throw new Error(`Store busy. Retry after the writer releases ${lockPath}`, { cause: err });
       }
       // Writes are synchronous, so the wait is too. The random part keeps waiting sessions out of step.
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1 + Math.random() * 10);
+      sleepSync(1 + Math.random() * 10);
     }
   }
   try {
@@ -65,13 +79,28 @@ export function withStoreLock(lockPath, mutate) {
   }
 }
 
+const RENAME_RETRIES = 3;
+const RENAME_WAIT_MS = 15;
+
+/** Rename over a file. On Windows this fails for a moment while a virus scanner or an editor has the target open. */
+export function renameWithRetry(from, to, { platform = process.platform, rename = renameSync } = {}) {
+  for (let retry = 0; ; retry += 1) {
+    try {
+      return rename(from, to);
+    } catch (err) {
+      if (platform !== 'win32' || retry >= RENAME_RETRIES || !['EPERM', 'EACCES', 'EBUSY'].includes(err.code)) throw err;
+      sleepSync(RENAME_WAIT_MS);
+    }
+  }
+}
+
 export function writeFileAtomic(path, content) {
   const dir = dirname(path);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const tmp = join(dir, `.${randomUUID()}.tmp`);
   try {
     writeFileSync(tmp, content, { mode: 0o600, flag: 'wx' });
-    renameSync(tmp, path);
+    renameWithRetry(tmp, path);
   } catch (err) {
     if (err.code !== 'EEXIST') {
       try { unlinkSync(tmp); } catch { /* Preserve the write failure. */ }

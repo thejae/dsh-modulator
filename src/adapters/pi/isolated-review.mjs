@@ -12,6 +12,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   readlinkSync,
   realpathSync,
   rmSync,
@@ -26,9 +27,9 @@ import {
   REVIEW_OUTCOME_VERDICT_SET,
 } from '../../contracts/index.mjs';
 import {
-  captureFileExcerpt,
   captureGitObservation,
   isPathOutsideCheckout,
+  resolveInsideCheckout,
 } from './observations.mjs';
 
 // Git writes the whole project for a review, which can take long. This is the limit for all steps
@@ -105,6 +106,7 @@ export function createIsolatedWorkspace({
   scratchDir = null,
   sessionId = 'session',
   baseSha = null,
+  baseline = null,
   preferWorktree = true,
   timeoutMs = COPY_TIMEOUT_MS,
 }) {
@@ -166,6 +168,28 @@ export function createIsolatedWorkspace({
         }
       }
       omittedLinks = removeOutsideLinks(workspace, links);
+      if (baseline) {
+        // Keep the final files and compare them with the dirty tree captured at build start.
+        run(repo, ['-c', 'protocol.version=2', 'fetch', '--no-tags', '--depth=1', baseline.repo, baseline.commit], { env });
+        run(workspace, ['reset', '--mixed', baseline.commit], { env });
+        const omitted = new Set(omittedLinks);
+        const baselineLinks = omitted.size
+          ? run(workspace, ['ls-files', '--stage', '-z'], { env }).split('\0')
+            .filter(entry => entry.startsWith('120000 '))
+            .map(entry => entry.slice(entry.indexOf('\t') + 1))
+            .filter(path => omitted.has(path))
+          : [];
+        if (baselineLinks.length) {
+          // Remove only omitted symlinks. A file or directory replaced by one is a real deletion.
+          run(workspace, ['update-index', '--force-remove', '-z', '--stdin'], {
+            env, input: baselineLinks.join('\0') + '\0',
+          });
+          const tree = run(workspace, ['write-tree'], { env }).trim();
+          const commit = run(workspace, ['-c', 'user.name=Modulator', '-c', 'user.email=modulator@localhost',
+            'commit-tree', tree, '-m', 'Build command baseline'], { env }).trim();
+          run(workspace, ['reset', '--soft', commit], { env });
+        }
+      }
       // The copy contains only the base, patch and non-ignored untracked files.
       // Include additions in git diff HEAD even if a new ignore rule matches a committed path.
       run(workspace, ['add', '--intent-to-add', '--all', '--force'], { env });
@@ -363,17 +387,100 @@ function shareRoom(lengths, room) {
 
 const total = texts => texts.reduce((sum, text) => sum + text.length, 0);
 
+const MAX_CITE_FILE_BYTES = 512 * 1024;
+const DEFAULT_CITE_SNAP_DRIFT = 20;
+const DISK_ANCHOR_WINDOW_LINES = 6;
+
+function readBoundedCheckoutLines(root, targetPath) {
+  if (!root || typeof targetPath !== 'string' || !targetPath.trim()) return null;
+  const resolved = resolveInsideCheckout(root, targetPath);
+  if (!resolved.ok) return null;
+  try {
+    const st = lstatSync(resolved.absPath, { throwIfNoEntry: false });
+    if (!st || !st.isFile() || st.size > MAX_CITE_FILE_BYTES) return null;
+    const raw = readFileSync(resolved.absPath, 'utf8');
+    if (raw.includes('\u0000')) return null;
+    const lines = raw.replace(/\r\n/g, '\n').split('\n');
+    if (lines.length > 1 && lines.at(-1) === '') lines.pop();
+    return { relPath: resolved.relPath, lines };
+  } catch {
+    return null;
+  }
+}
+
+function readDiskAnchor(root, filePath, centerLine, windowLines = DISK_ANCHOR_WINDOW_LINES) {
+  if (!root || typeof filePath !== 'string' || !Number.isSafeInteger(centerLine) || centerLine < 1) return null;
+  const cleanPath = filePath.trim().replace(/^\.\//, '');
+  if (!cleanPath || isAbsolute(cleanPath)) return null;
+  const loaded = readBoundedCheckoutLines(root, cleanPath);
+  if (!loaded || loaded.lines.length === 0) return null;
+  const { relPath, lines } = loaded;
+  const half = Math.floor(windowLines / 2);
+  const start = Math.max(1, Math.min(lines.length, centerLine) - half);
+  const end = Math.min(lines.length, start + windowLines - 1);
+  const body = [];
+  for (let ln = start; ln <= end; ln += 1) {
+    body.push(`${String(ln).padStart(3)}: ${lines[ln - 1]}`);
+  }
+  return { relPath, start, end, centerLine, body };
+}
+
+function anchorText({ relPath, start, end, body }) {
+  return `${relPath}:L${start}..L${end}\n${body.join('\n')}`;
+}
+
+/** Build a compact 6-line numbered disk excerpt around `centerLine` for review finding delivery. */
+export function formatDiskAnchor(root, filePath, centerLine, windowLines = DISK_ANCHOR_WINDOW_LINES) {
+  const anchor = readDiskAnchor(root, filePath, centerLine, windowLines);
+  return anchor ? anchorText(anchor) : '';
+}
+
+// A prefix cut can spend the entire share on neighbors before the cited line.
+// Narrow the excerpt only when that recovers the complete line within the same share.
+function clipDiskAnchor(text, room, { relPath, start, end, centerLine, body }) {
+  const clipped = clipText(text, room);
+  if (text.length <= room || centerLine <= start || centerLine > end) return clipped;
+  const lines = body.map(quoteLines);
+  const after = lines.slice(centerLine - start + 1);
+  const throughLine = text.length - total(after) - after.length;
+  if (throughLine <= room - CUT_MARK.length) return clipped;
+
+  // Keep the nearest neighbors first. Never infer line numbers from untrusted text.
+  for (let radius = Math.max(end - centerLine, centerLine - start) - 1; radius >= 0; radius--) {
+    const first = Math.max(start, centerLine - radius);
+    const last = Math.min(end, centerLine + radius);
+    const label = quoteLines(`Current Disk Anchor: ${relPath}:L${first}..L${last}${CUT_MARK}`);
+    const focused = [label, ...lines.slice(first - start, last - start + 1)].join('\n');
+    if (focused.length <= room) return focused;
+  }
+  return clipped;
+}
+
 /** Every finding with its number, and what the reviewer gave to reproduce and correct it. */
-function describeFindingsInFull(findings) {
-  const texts = findings.map(f => [
-    oneLine(f.summary),
-    ...[['Evidence', f.evidence], ['Harm', f.harm], ['Suggested correction', f.correction], ['Detail', f.detail]]
-      .filter(([, text]) => text).map(([label, text]) => quoteLines(`${label}: ${text}`)),
-  ]);
-  const rooms = shareRoom(texts.map(parts => Math.min(total(parts), MAX_FINDING_CHARS)), MAX_FINDINGS_CHARS);
-  return texts.map((parts, i) => {
+function describeFindingsInFull(findings, cwd = null) {
+  const texts = findings.map(f => {
+    const anchor = readDiskAnchor(cwd, f.path, f.line);
+    const parts = [
+      oneLine(f.summary),
+      ...[
+        ['Evidence', f.evidence],
+        ['Harm', f.harm],
+        ['Suggested correction', f.correction],
+        ['Detail', f.detail],
+      ]
+        .filter(([, text]) => text)
+        .map(([label, text]) => quoteLines(`${label}: ${text}`)),
+    ];
+    if (anchor) parts.push(quoteLines(`Current Disk Anchor: ${anchorText(anchor)}`));
+    return { parts, anchor };
+  });
+  const rooms = shareRoom(texts.map(({ parts }) => Math.min(total(parts), MAX_FINDING_CHARS)), MAX_FINDINGS_CHARS);
+  return texts.map(({ parts, anchor }, i) => {
     const shares = shareRoom(parts.map(part => part.length), rooms[i]);
-    return findingHeading(findings[i], i + 1) + parts.map((part, j) => clipText(part, shares[j])).join('\n');
+    const visible = parts.map((part, j) => anchor && j === parts.length - 1
+      ? clipDiskAnchor(part, shares[j], anchor)
+      : clipText(part, shares[j]));
+    return findingHeading(findings[i], i + 1) + visible.join('\n');
   });
 }
 
@@ -388,36 +495,144 @@ export function findingsToAnswer(reviewResult) {
 const MIN_QUOTE_LENGTH = 8;
 
 function plainText(text) {
-  return String(text ?? '').toLowerCase().replace(/["'“”‘’`*]/g, '').replace(/\s+/g, ' ').trim();
+  return String(text ?? '')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .toLowerCase()
+    .replace(/[—–]+/g, '-')
+    .replace(/--+/g, '-')
+    .replace(/["'“”‘’`*_~[\]]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stripLeadingReqId(norm) {
+  return norm
+    .replace(/^(?:req|rule|item|bullet|section)[-\s#]*[\w.-]+\s*[:.)-]*\s*/i, '')
+    .replace(/^[\s.,;:-]+|[\s.,;:…-]+$/g, '');
 }
 
 /**
  * Whether `quote` is text from what the user asked for. This proves that the
  * requirement exists, not that a finding contradicts it: the user judges that.
+ * Normalizes markdown links/emphasis/dashes, quoted spans, trailing warrant
+ * commentary, and ellipsis-bridged verbatim clause pairs.
  */
 export function quotesRequirement(quote, requirements) {
-  // Builders write "REQ-1: ..." although the spec has the ID in a heading.
-  const text = plainText(quote).replace(/^req-[\w.-]+\W*/, '').replace(/[\s.,;:…]+$/, '');
-  const sources = Array.isArray(requirements) ? requirements : [requirements];
-  return text.length >= MIN_QUOTE_LENGTH && sources.some(source => plainText(source).includes(text));
+  if (typeof quote !== 'string' || !quote.trim()) return false;
+  const sources = (Array.isArray(requirements) ? requirements : [requirements]).map(plainText);
+
+  const candidates = [quote];
+  const quotedSpans = [...quote.matchAll(/["“]([^"”]{8,})["”]/g)].map((m) => m[1]);
+  candidates.push(...quotedSpans);
+  const beforeDash = quote.split(/\s+(?:—|–|--|-)\s+(?:the reviewer|reviewer|this|which|contradict|violat|spec\b)/i)[0];
+  if (beforeDash && beforeDash !== quote) candidates.push(beforeDash);
+
+  for (const cand of candidates) {
+    const splitVariants = [cand.split(/\.\.\.|…/)];
+    if (/\s+(?:—|–|--|-)\s+/.test(cand)) {
+      const dashHalves = cand
+        .split(/\s+(?:—|–|--|-)\s+/)
+        .map((p) => stripLeadingReqId(plainText(p)))
+        .filter(Boolean);
+      if (dashHalves.length >= 2 && dashHalves.every((p) => p.length >= 12)) {
+        splitVariants.push(dashHalves);
+      }
+    }
+    for (const rawParts of splitVariants) {
+      const parts = rawParts.map((p) => stripLeadingReqId(plainText(p))).filter(Boolean);
+      if (parts.length === 0) continue;
+      if (!parts.some((p) => p.length >= MIN_QUOTE_LENGTH)) continue;
+
+      const matched = sources.some((src) => {
+        let cursor = 0;
+        for (const part of parts) {
+          if (part.length < 4) continue;
+          const idx = src.indexOf(part, cursor);
+          if (idx === -1) return false;
+          cursor = idx + part.length;
+        }
+        return true;
+      });
+      if (matched) return true;
+    }
+  }
+  return false;
+}
+
+function cleanCodeFragment(rawFrag) {
+  let s = String(rawFrag ?? '').trim();
+  const btMatch = /^`([^`]{8,})`\s*(?:(?:—|–|--|\/\/|\().*)?$/.exec(s);
+  if (btMatch) return btMatch[1].trim();
+  const qtMatch = /^["']([^"']{8,})["']\s*(?:(?:—|–|--|\/\/|\().*)?$/.exec(s);
+  if (qtMatch) return qtMatch[1].trim();
+  if (
+    (s.startsWith('`') && s.endsWith('`')) ||
+    (s.startsWith('"') && s.endsWith('"')) ||
+    (s.startsWith("'") && s.endsWith("'"))
+  ) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function collapseWs(s) {
+  return s.replace(/\s+/g, ' ').trim();
 }
 
 // Check that the cited source exists. The user judges whether it disproves the finding.
-export function citesSource(root, evidence) {
+// Supports exact line match, content-verified snapping within ±maxDrift lines, and
+// unique verbatim match in the cited file (0 hallucination false-accepts).
+export function citesSource(root, evidence, { maxDrift = DEFAULT_CITE_SNAP_DRIFT } = {}) {
   if (typeof evidence !== 'string' || /[\x00-\x1f\x7f]/.test(evidence)) return false;
-  const match = /^([^:]+):([1-9]\d*):(.+)$/.exec(evidence);
+  const match = /^[`"' ]*([^:`"']+)[`"' ]*:\s*[Ll]?([1-9]\d*)(?:-\d+)?\s*:(.+)$/.exec(evidence.trim());
   if (!match) return false;
-  const [, path, line, fragment] = match;
-  if (isAbsolute(path) || fragment.trim().length < MIN_QUOTE_LENGTH) return false;
-  const { excerpt } = captureFileExcerpt(root, path, { startLine: Number(line), maxLines: 1 });
-  return excerpt?.start_line === Number(line) && excerpt.content.includes(fragment.trim());
+  const [, rawPath, lineStr, rawFragment] = match;
+  const path = rawPath.trim().replace(/^\.\//, '');
+  if (!path || isAbsolute(path)) return false;
+
+  const fragment = cleanCodeFragment(rawFragment);
+  const nonWsLen = fragment.replace(/\s+/g, '').length;
+  if (fragment.length < MIN_QUOTE_LENGTH || nonWsLen < 6) return false;
+
+  const loaded = readBoundedCheckoutLines(root, path);
+  if (!loaded || loaded.lines.length === 0) return false;
+  const { lines } = loaded;
+  const citedLine = Number(lineStr);
+  if (citedLine > lines.length + maxDrift) return false;
+  const fragNorm = collapseWs(fragment);
+
+  const lineMatches = (idx) => {
+    if (idx < 0 || idx >= lines.length) return false;
+    const diskLine = lines[idx];
+    if (diskLine.includes(fragment)) return true;
+    return fragNorm.length >= MIN_QUOTE_LENGTH && collapseWs(diskLine).includes(fragNorm);
+  };
+
+  // 1. Exact line match
+  if (lineMatches(citedLine - 1)) return true;
+
+  // 2. Nearest content-verified match within ±maxDrift lines
+  for (let delta = 1; delta <= maxDrift; delta += 1) {
+    if (lineMatches(citedLine - delta - 1) || lineMatches(citedLine + delta - 1)) return true;
+  }
+
+  // 3. Unique verbatim line match when the cited line number is in-bounds for the file
+  if (citedLine > lines.length) return false;
+  let hits = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lineMatches(i)) {
+      hits += 1;
+      if (hits > 1) return false;
+    }
+  }
+  return hits === 1;
 }
 
 /**
  * Build a concise repair prompt from a structured `review_result` for returning
  * findings to the builder session.
  */
-export function formatReviewFindingsForBuilder(reviewResult) {
+export function formatReviewFindingsForBuilder(reviewResult, { cwd = null } = {}) {
   if (!reviewResult) return '';
   if (reviewResult.verdict === 'pass') return '';
   const lines = [];
@@ -425,7 +640,7 @@ export function formatReviewFindingsForBuilder(reviewResult) {
     lines.push(
       `[modulator review: needs-fix] Reviewer (${reviewResult.reviewer_session_id}) reported these problems:`,
     );
-    lines.push(...describeFindingsInFull(listFindings(reviewResult)));
+    lines.push(...describeFindingsInFull(listFindings(reviewResult), cwd));
     if (reviewResult.summary && reviewResult.findings?.length) {
       lines.push(`Summary: ${clipText(oneLine(reviewResult.summary), MAX_SUMMARY_CHARS)}`);
     }
@@ -456,11 +671,12 @@ export async function runIsolatedReview({
   reviewDepth = 0,
   maxReviewDepth = 1,
   currentReviewPasses = 0,
-  maxReviewPasses = 1,
+  maxReviewPasses = 2,
   allowReviewCalls = true,
   prompt = '',
   reviewBrief = null,
   baseSha = null,
+  baseline = null,
   budgetLimits = {},
   spentMs = 0,
   spentUsd = 0,
@@ -587,6 +803,7 @@ export async function runIsolatedReview({
       scratchDir,
       sessionId: reviewerSessionId,
       baseSha,
+      baseline,
       preferWorktree,
     });
   } catch (err) {
@@ -618,6 +835,8 @@ export async function runIsolatedReview({
   const controller = new AbortController();
   let timedOut = false;
   let cancelled = false;
+  // Cancellation can settle the race before the reviewer returns its final usage.
+  let reportedUsage;
   let timer = null;
 
   const onParentAbort = () => {
@@ -680,6 +899,7 @@ export async function runIsolatedReview({
             ? Math.max(0, maxSpendUsd - spentUsd)
             : null,
         signal: controller.signal,
+        onUsage(usage) { reportedUsage = usage; },
       }),
     );
     // Prevent unhandled rejection if timeout/abort settles the race first.
@@ -687,7 +907,7 @@ export async function runIsolatedReview({
 
     const rawResult = await Promise.race([runnerPromise, timeoutPromise, abortPromise]);
     const elapsedMs = elapsed();
-    const usage = normalizeUsage(rawResult?.usage, elapsedMs - setupMs);
+    const usage = normalizeUsage(rawResult?.usage ?? reportedUsage, elapsedMs - setupMs);
     usage.elapsed_ms = Math.max(elapsedMs, setupMs + (usage.elapsed_ms ?? 0));
     const spendUsd = typeof usage.spend_usd === 'number' ? usage.spend_usd : 0;
 
@@ -760,13 +980,15 @@ export async function runIsolatedReview({
         ? 'cancelled'
         : 'failed';
     const errMsg = String(err?.message ?? err).slice(0, 2000);
+    const usage = normalizeUsage(reportedUsage, elapsedMs - setupMs);
+    usage.elapsed_ms = elapsedMs;
     const reviewResult = {
       reviewer_session_id: reviewerSessionId,
       verdict,
       findings: [],
       summary: `Isolated review ${verdict}: ${errMsg}`.slice(0, 8000),
       error: errMsg,
-      usage: { elapsed_ms: elapsedMs },
+      usage,
     };
     return {
       ok: false,
@@ -774,7 +996,7 @@ export async function runIsolatedReview({
       failure_reason: errMsg.slice(0, 1000),
       review_result: reviewResult,
       elapsed_ms: elapsedMs,
-      spend_usd: 0,
+      spend_usd: usage.spend_usd ?? 0,
       isolationKind: workspace.kind,
       workspacePath: workspace.workspacePath,
     };

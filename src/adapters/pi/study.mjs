@@ -28,8 +28,6 @@ export function piStudyOptions({ stateDir, cwd, env = process.env }) {
       throw new Error('Invalid yoked reminder queue');
     }
   }
-  // A micro-randomized plan sits outside the working copy, like the candidate pack.
-  const plan = env.PI_MODULATOR_MICRO_PLAN ? JSON.parse(readFileSync(env.PI_MODULATOR_MICRO_PLAN, 'utf8')) : null;
   let lastTurn = null;
   function log(row) {
     appendFileSync(join(stateDir, 'ab-' + stage + '.jsonl'), JSON.stringify(row) + '\n', {
@@ -39,8 +37,6 @@ export function piStudyOptions({ stateDir, cwd, env = process.env }) {
   return {
     engine: {
       silentRuleIds, timingStudy: arm ? { arm, queue } : null,
-      // Only the builder is randomized: a reviewer starts without the study variables.
-      microRandomize: plan && stage === 'build' ? { ...plan, onAssign: row => log({ type: 'micro', ...row }) } : null,
     },
     activated() { log({ type: 'activated' }); },
     hooks: {
@@ -50,6 +46,13 @@ export function piStudyOptions({ stateDir, cwd, env = process.env }) {
           const { reviewer_session_id, usage, verdict, findings } = event.review_result;
           log({ type: 'review', reviewer_session_id, usage, verdict, findings: findings?.length ?? 0, at: event.timestamp });
         }
+      },
+      // The cost of these checks is otherwise only part of the build's total.
+      onExtraCheck(check, result) {
+        log({
+          type: 'extra_check', check, model: result?.model ?? null, usage: result?.usage ?? null,
+          found: (result?.picks ?? result?.witnesses)?.length ?? null, skipped: result?.skipped ?? null,
+        });
       },
       // Why a build ended without a review appears nowhere else when it settles without the completion tool.
       onFinishResult(result) {

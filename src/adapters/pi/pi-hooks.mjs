@@ -1,4 +1,4 @@
-// Pi 1.9+ Lifecycle Hook Binder for Pi Modulator v2.
+// Pi Lifecycle Hook Binder for Pi Modulator v2.
 // Observes Pi hooks (`session_start`, `model_select`, `input`, `before_agent_start`,
 // `turn_start`, `turn_end`, `tool_call`, `tool_result`, finish/completion tool,
 // `agent_before_settle`, cancellation/timeout), emits schema-validated v2 Events
@@ -44,13 +44,74 @@ import {
   sha256Prefixed,
 } from './observations.mjs';
 import { citesSource, describeFinding, findingsToAnswer, quotesRequirement, REVIEW_OPT_OUT_REASON, withoutFindingDetails } from './isolated-review.mjs';
-import { reviewFinishFields } from './spawn-review.mjs';
+import { reviewFinishFields, splitThinking } from './spawn-review.mjs';
+import { resolveWitnessModel } from '../../config/user-config.mjs';
 import { formatReplayMessage, formatWitnessMessage, oneLine } from './witness.mjs';
+import { isGuardEnabled } from '../../config/builtin-guards.mjs';
+
 import { createStackSession, finishStackEvidence } from '../stack-session.mjs';
 import { RE_SHELL_REWRITE, SHELL_TOOLS } from '../../detectors/helpers.mjs';
-import { powerShellToPosix, readPowerShellResult } from '../../shell-command.mjs';
+import { powerShellToPosix, readPowerShellResult, testCaseName } from '../../shell-command.mjs';
 import { PARENT_LIMIT_REASONS, describeUnresolvedChecks } from '../unresolved-checks.mjs';
 import { formatModulatorNotes } from '../reminder-format.mjs';
+import {
+  adjustReadWindowsAfterEdit,
+  buildUnreadCoherenceNote,
+  readBoundedCheckoutText,
+  recordDeliveredRead,
+} from './unread-coherence.mjs';
+import { buildEsmLinkerFactsNote } from './esm-linker-facts.mjs';
+import { GENERATED_EDIT_RULE_PACKS, resolveCodegenProvenance } from './codegen-provenance.mjs';
+import { buildStage1ConflictNote } from './conflict-diff3.mjs';
+import { buildNonVacuousTestNote } from './nonvacuous-test-guard.mjs';
+import { buildExceptionContractNote } from './exception-contract-guard.mjs';
+import { buildFisheyeOutlineNote, computeFisheyeReadSnap } from './fisheye-read.mjs';
+import { buildJsonWireBoundaryNote } from './json-wire-guard.mjs';
+import { buildHttpRouteContractNote } from './http-route-guard.mjs';
+import { buildPubSubContractNote } from './pubsub-guard.mjs';
+import { buildRetrySideEffectNote } from './retry-guard.mjs';
+import { buildSchemaQueryCouplingNote } from './schema-query-guard.mjs';
+import { buildAcquireReleaseExitNote } from './acquire-release-guard.mjs';
+import { buildDimensionalSeamNote } from './dimensional-guard.mjs';
+import { classifyVerifiedTestsFromCommand, evaluateRothermelVerifyGate } from './rothermel-verify.mjs';
+import { buildHoareSharedMutableNote } from './hoare-shared-guard.mjs';
+import { buildCrossFileSinkTaintNote } from './sink-taint-guard.mjs';
+import { buildTraceTestFlawSliceNote, formatProductionCallChainSlices } from './trace-test-flaw-slicer.mjs';
+import { buildGrayAsyncToctouNote } from './gray-toctou-guard.mjs';
+
+const MAX_GUARD_NOTES = 4; // In a session, for each guard.
+/** Built-in guards that compare the text before and after an edit, in the order of their notes. */
+const EDIT_GUARDS = Object.entries({
+  'exception-contract-guard': buildExceptionContractNote,
+  'json-wire-guard': buildJsonWireBoundaryNote,
+  'http-route-guard': buildHttpRouteContractNote,
+  'pubsub-contract-guard': buildPubSubContractNote,
+  'retry-idempotency-guard': buildRetrySideEffectNote,
+  'schema-query-guard': buildSchemaQueryCouplingNote,
+  'acquire-release-guard': (cwd, path, _, next) => buildAcquireReleaseExitNote(cwd, path, next),
+  'dimensional-guard': buildDimensionalSeamNote,
+  'hoare-shared-guard': (cwd, path, _, next) => buildHoareSharedMutableNote(cwd, path, next),
+  'sink-taint-guard': buildCrossFileSinkTaintNote,
+  'gray-async-toctou-guard': buildGrayAsyncToctouNote,
+});
+const NOT_AFTER_WRITE = new Set(['exception-contract-guard', 'json-wire-guard']);
+
+const RE_VERIFY_CMD =
+  /(?:^|[\s;&|])(?:node|tsx|ts-node|bun|deno|npm|pnpm|yarn|npx|vitest|jest|mocha|pytest|python3?|uv|go|cargo|mix|elixir|tsc|eslint|ruff|mypy|make)\b/i;
+const RE_VERIFY_ERR =
+  /\b(?:AssertionError|TypeError|ReferenceError|SyntaxError|RangeError|ERR_ASSERTION|ERR_MODULE_NOT_FOUND|CompileError|UndefinedFunctionError|MatchError|FunctionClauseError|KeyError|ValueError|AttributeError|ImportError|FAIL|FAILED|TS\d{4,5})\b|\bpanic:|\berror\[E\d+\]|✖|not ok\s+\d+|---\s+FAIL:/i;
+
+function firstErrorLine(rawText) {
+  if (typeof rawText !== 'string') return '';
+  for (const line of rawText.replace(/\r\n/g, '\n').split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (/(?:error|fail|failed|assert|expected|actual|exception|panic|✖|not ok|--- FAIL)/i.test(trimmed)) {
+      return trimmed.slice(0, 140);
+    }
+  }
+  return '';
+}
 
 const RE_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const RE_PHASE = /^[a-z0-9][a-z0-9._:-]{0,63}$/;
@@ -361,6 +422,11 @@ function defaultPhaseForRole(role, reviewDepth = 0) {
   return 'chat';
 }
 
+/** The role for the status line, with the phase only when it says more, such as `build/repair-1`. */
+export function roleAndPhase(role, phase) {
+  return phase === role || phase === defaultPhaseForRole(role) ? role : `${role}/${phase}`;
+}
+
 /**
  * Determine whether the engine currently has any open (unresolved) obligations
  * for `sessionId`. Used to gate ordinary `chat` replies without blocking normal chat.
@@ -414,18 +480,26 @@ export function createPiHookController({
   fileRules = [], // Active rules with `files_edited`.
   stackRoles = null, // Roles that need stack digests. Null means every role.
   initialSeq = 0,
+  baselineTree = null, // The Git tree at the start of a build that began with uncommitted changes.
   getActiveTools = null, // Names of the tools the model can call now. Omit when unknown.
   reviewBrief = null, // Describes the change for a review the user starts. Omit for other reviews.
   onEvent = null,
   onDelivery = null,
+  // For a host that shows the user what Modulator does. An outcome can come with a later event than its decision.
+  onDecision = null, // (event, decision), before anything is delivered.
+  onOutcomes = null, // (outcomes)
+  onToolResultActivity = null, // (outcomes, tool with a built-in note or null), after handing off the result or steer.
   onFinishResult = null,
+  onExtraCheck = null, // (name, result) after a second look, witness check or witness replay, also if it was skipped.
   onUserSteer = null,
   rejectionHelp = 'Call modulator_complete_build with rejected_findings. For a requirement conflict, use { "finding": <number>, "requirement": "<exact words from the spec or the user>" }. For a factual error, use { "finding": <number>, "evidence": "<path>:<line>: <exact source text, 8+ characters>" }. The user must verify your interpretation.',
   // Null where every repair is reviewed again, so that the builder need not list its fixes.
   fixHelp = 'If you had several findings to answer, list the numbers of the ones you fixed in fixed_findings when you call modulator_complete_build.',
+  secondLookModel = null,
   secondLookRunner = null, // Asks another model once where a reviewed build may still be wrong.
   // Runs executable checks by other models: { models, replacesReview, search(params), replay(found, params) }.
   witness = null,
+  disabledRules = [], // Also turns off built-in guards, see `config/builtin-guards.mjs`.
   onReviewSkipped = (message) => process.stderr.write(`modulator: ${message}\n`),
   onWarning = onReviewSkipped,
 } = {}) {
@@ -466,7 +540,7 @@ export function createPiHookController({
   let turnCallIndex = 0;
   let plannedTurnCallCount = 1;
   let pendingTurnTailMessages = [];
-  let pendingUserSteerMessages = [];
+  const pendingUserSteers = [];
   // Role to the IDs of its start rules in the system prompt.
   let systemPromptRules = new Map();
   // The start event of a reload or resume that found this role's start rules in an earlier message.
@@ -488,6 +562,7 @@ export function createPiHookController({
   let witnessSearched = false; // A search ran since the last accepted finish.
   let witnessedChange; // The change that finish accepted.
   let lastReviewFailure = null;
+  let lastReviewFailureRevision = null;
   let finalMessage = null; // The last assistant message. Settling does not receive it.
   let verdictRefused = false; // The completion tool refused a verdict and has not accepted one since.
   let settleContinued = false; // Settling already asked for one more reply in this run.
@@ -497,6 +572,41 @@ export function createPiHookController({
   const nextSessionSeq = new Map();
   const openCalls = new Map();
   const emittedEvents = [];
+
+  // $0-LLM stuck-repair Tabu ledger state (active for configured model families / env opt-in).
+  const editedFilesSinceLastVerify = new Set();
+  const passedCaseHistory = new Set();
+  const failedVerifyAttempts = [];
+  let attemptCount = 0;
+  let tabuDeliveries = 0;
+  let lastTabuTurn = -10;
+
+  // $0-LLM partial-read state coherence radar state (universal in active build mode).
+  const readDirectory = new Map();
+  const storedReads = new Map();
+
+  const fisheyeOutlinesSeen = new Set(); // Once per file revision.
+  const guardKeysSeen = new Map(); // What each built-in guard already reported.
+  const packCoveredBanners = new Set();
+
+  // $0-LLM Rothermel scoped verify-after-edit & RDEPS affected test cone state (1-shot finish gate).
+  const rothermelEditedSinceCheck = new Set();
+  const rothermelAllEditedSources = new Set();
+  const rothermelLastCheckedContent = new Map();
+  const rothermelVerifiedTests = new Set();
+  let rothermelRefusals = 0;
+
+  const guardOn = (id) => isGuardEnabled(id, { model, disabledRules });
+
+  /** Add the note of a built-in guard, unless it is off, already reported this or reached its limit. */
+  function addGuardNote(notes, id, build) {
+    const seen = guardKeysSeen.get(id) ?? new Set();
+    if (seen.size >= MAX_GUARD_NOTES || !guardOn(id)) return;
+    const hit = build();
+    if (!hit || seen.has(hit.key)) return;
+    guardKeysSeen.set(id, seen.add(hit.key));
+    notes.push(hit.text);
+  }
 
   function stopCapture(error) {
     eventSink = null;
@@ -561,20 +671,25 @@ export function createPiHookController({
     return event;
   }
 
-  async function evaluateAndDeliver(event, deliveryCtx) {
+  async function evaluateAndDeliver(event, deliveryCtx, reportActivity = true) {
     const decision = engine.evaluate(event);
+    onDecision?.(event, decision);
     const outcomes = await adapter.applyDecision(decision, event, deliveryCtx);
     if (outcomes.length > 0) {
       engine.reportDelivery(outcomes);
       onDelivery?.(event, decision.actions, outcomes);
+      if (reportActivity) onOutcomes?.(outcomes);
     }
     return { decision, outcomes };
   }
 
-  function settleTells(callId, reason) {
+  function settleTells(callId, reason, reportActivity = true) {
     const { messages, outcomes } = adapter.settleTells(sessionId, callId, reason);
-    if (outcomes.length) engine.reportDelivery(outcomes);
-    return messages;
+    if (outcomes.length) {
+      engine.reportDelivery(outcomes);
+      if (reportActivity) onOutcomes?.(outcomes);
+    }
+    return { messages, outcomes };
   }
 
   function abandonPending(reason) {
@@ -609,7 +724,7 @@ export function createPiHookController({
     if (currentMode === 'off') return 'modulator: off';
     const modeTag = currentMode === 'silent' ? ' [silent]' : '';
     const reviewTag = adapter.getAllowReviewCalls() ? '' : ' [no-review]';
-    return `modulator: ${role}/${phase}${modeTag}${reviewTag}`;
+    return `modulator: ${roleAndPhase(role, phase)}${modeTag}${reviewTag}`;
   }
 
   function updateUiStatus(ctx) {
@@ -770,6 +885,7 @@ export function createPiHookController({
     witnessSearched = false;
     witnessedChange = undefined;
     lastReviewFailure = null;
+    lastReviewFailureRevision = null;
     finalMessage = null;
     verdictRefused = false;
     settleContinued = false;
@@ -787,6 +903,23 @@ export function createPiHookController({
     inheritedStart = null;
     systemPromptRules = new Map(adapter.getMode() === 'active' ? [[role, new Set()]] : []);
     openCalls.clear();
+    pendingUserSteers.length = 0;
+    editedFilesSinceLastVerify.clear();
+    passedCaseHistory.clear();
+    failedVerifyAttempts.length = 0;
+    attemptCount = 0;
+    tabuDeliveries = 0;
+    lastTabuTurn = -10;
+    readDirectory.clear();
+    storedReads.clear();
+    fisheyeOutlinesSeen.clear();
+    guardKeysSeen.clear();
+    packCoveredBanners.clear();
+    rothermelEditedSinceCheck.clear();
+    rothermelAllEditedSources.clear();
+    rothermelLastCheckedContent.clear();
+    rothermelVerifiedTests.clear();
+    rothermelRefusals = 0;
     adapter.resetSession(sessionId, sessionCwd);
     started = true;
     engineMode = null;
@@ -830,6 +963,7 @@ export function createPiHookController({
     const observations = captureObservationsForEvent({
       cwd: sessionCwd,
       eventType: 'start',
+      disabledRules,
       role,
       elapsedMs: elapsedMs(),
       maxElapsedMs,
@@ -1032,6 +1166,7 @@ export function createPiHookController({
     if (verb === 'off' || verb === 'silent' || verb === 'active') {
       if (verb !== 'active') {
         abandonPending('Adapter disabled before delivery');
+        pendingUserSteers.length = 0;
         if (verb === 'off') openCalls.clear();
       }
       adapter.setMode(verb);
@@ -1125,14 +1260,12 @@ export function createPiHookController({
 
   function onTurnEnd() {
     plannedTurnCallCount = 1;
-    if (pendingUserSteerMessages.length > 0 && adapter.getMode() === 'active' && typeof onUserSteer === 'function') {
-      const queued = pendingUserSteerMessages.splice(0);
-      const content = formatModulatorNotes(queued.map((item) => item.text));
-      const callIds = [...new Set(queued.map((item) => item.callId).filter(Boolean))];
-      onUserSteer(content, { call_ids: callIds });
-    } else {
-      pendingUserSteerMessages.length = 0;
-    }
+    const queued = pendingUserSteers.splice(0);
+    if (!queued.length || adapter.getMode() !== 'active' || cancellationRecorded) return;
+    const content = formatModulatorNotes(queued.flatMap(({ notes }) => notes));
+    const callIds = [...new Set(queued.map(({ callId }) => callId).filter(Boolean))];
+    onUserSteer(content, { call_ids: callIds });
+    for (const { outcomes, noteTool } of queued) onToolResultActivity?.(outcomes, noteTool);
   }
 
   // Pi returns a blocked call as an immediate error and skips tool_result.
@@ -1188,6 +1321,15 @@ export function createPiHookController({
     const readable = readableCommand(hostTool, rawCommand);
     const commandVal = readable ?? rawCommand;
 
+    const prevEditContent =
+      role === 'build' &&
+      currentMode === 'active' &&
+      (toolName === 'edit' || toolName === 'write') &&
+      Boolean(pathVal) &&
+      ['unread-coherence', 'codegen-provenance', ...EDIT_GUARDS.map(([id]) => id)].some(guardOn)
+        ? readBoundedCheckoutText(sessionCwd, pathVal)
+        : null;
+
     openCalls.set(callId, {
       hostTool,
       input: structuredClone(inputObj),
@@ -1197,6 +1339,7 @@ export function createPiHookController({
       turnCallCount: turnCount,
       startedAtMs: clock(),
       startDigests: stackSession.beforeCall(sessionCwd, toolName, readable, hostTool === 'powershell'),
+      prevEditContent,
     });
 
     const observations = captureObservationsForEvent({
@@ -1254,6 +1397,22 @@ export function createPiHookController({
       }
       // Transformed input already passed adapter.runApprovalCheck inside applyDecision.
       return undefined;
+    }
+
+    if (
+      guardOn('fisheye-read') &&
+      role === 'build' &&
+      currentMode === 'active' &&
+      toolName === 'read' &&
+      pathVal
+    ) {
+      const snap = computeFisheyeReadSnap(sessionCwd, pathVal, inputObj.offset, inputObj.limit);
+      if (snap) {
+        const nextInput = { ...inputObj, offset: snap.offset, limit: snap.limit };
+        syncMutatedInput(inputObj, nextInput);
+        const tracked = openCalls.get(callId);
+        if (tracked) tracked.input = structuredClone(nextInput);
+      }
     }
 
     // Run the same adapter safety/approval check on direct calls before execution.
@@ -1383,10 +1542,14 @@ export function createPiHookController({
         content: originalContent,
         isError,
         keepText: event.keepText === true,
+        // The test observer above sees only the original shell capture.
+        retainedFailures: toolName === 'bash' && isError && exitCode > 0 && !cancelled && !timedOut &&
+          event.details?.truncation?.truncated
+          ? event.details.retainedFailures : undefined,
       },
     });
 
-    await evaluateAndDeliver(v2Event, deliveryCtx);
+    const { decision, outcomes } = await evaluateAndDeliver(v2Event, deliveryCtx, false);
 
     // Silent mode: strictly zero mutations to tool result content, isError, or details.
     if (currentMode === 'silent') {
@@ -1394,16 +1557,203 @@ export function createPiHookController({
       return undefined;
     }
 
-    const pendingCallNotes = settleTells(callId);
-    const allNotes = [...pendingCallNotes, ...deliveryCtx.appendedToolNotes];
+    const settledTells = settleTells(callId, null, false);
+    const allNotes = [...settledTells.messages, ...deliveryCtx.appendedToolNotes];
+    const initialNoteCount = allNotes.length;
     const wasTransformed = Boolean(deliveryCtx.toolResult?.transformed);
+
+    if (
+      role === 'build' &&
+      currentMode === 'active' &&
+      !cancelled &&
+      !timedOut &&
+      guardOn('stuck-repair-tabu-ledger')
+    ) {
+      if ((toolName === 'edit' || toolName === 'write') && !isError && pathVal) {
+        editedFilesSinceLastVerify.add(pathVal);
+      }
+      if (toolName === 'bash') {
+        const testRuns = Array.isArray(observations.test_runs) ? observations.test_runs : [];
+        const failedRuns = testRuns.filter((tr) => tr.passed === false);
+        const inlineVerifyFailure =
+          failedRuns.length === 0 &&
+          isError &&
+          RE_VERIFY_CMD.test(checked.command ?? commandVal ?? '') &&
+          RE_VERIFY_ERR.test(rawText);
+
+        // Baseline checks teach us which cases passed. Only a new edit starts an attempt.
+        if (editedFilesSinceLastVerify.size && (failedRuns.length > 0 || inlineVerifyFailure)) {
+          const labels = [...new Set(failedRuns.flatMap((tr) => tr.failed_cases ?? []).map(testCaseName).filter(Boolean))];
+          const regressed = labels.filter((label) => passedCaseHistory.has(label));
+          const err = firstErrorLine(rawText);
+          const sig = labels.length ? JSON.stringify(labels) : err || failedRuns[0]?.command || checked.command;
+          const repeated = sig && failedVerifyAttempts.some((a) => a.sig === sig);
+          failedVerifyAttempts.push({
+            attempt: ++attemptCount,
+            files: [...editedFilesSinceLastVerify].slice(0, 6),
+            failed: labels.slice(0, 5),
+            regressed: regressed.slice(0, 4),
+            err,
+            sig,
+          });
+          if (failedVerifyAttempts.length > 6) failedVerifyAttempts.shift();
+
+          const stuck = regressed.length > 0 || repeated || attemptCount >= 3;
+          if (turn > 1 && stuck && tabuDeliveries < 3 && turn - lastTabuTurn >= 2) {
+            tabuDeliveries += 1;
+            lastTabuTurn = turn;
+            const rows = failedVerifyAttempts.map((a) => {
+              const failPart = a.failed.length > 0 ? a.failed.join(', ') : (a.err || 'verification failed');
+              const regPart = a.regressed.length > 0 ? ` [REGRESSED: ${a.regressed.join(', ')}]` : '';
+              return `- Attempt ${a.attempt} (files: ${a.files.join(', ')}): FAIL ${failPart}${regPart}`;
+            });
+            allNotes.push(
+              [
+                'Stuck-repair tabu ledger (do not repeat falsified attempts or re-break passing checks):',
+                ...rows,
+                'Stop patching incrementally around your previous hypothesis. Re-read the relevant specification clauses directly, check what invariant all failing and previously passing tests must satisfy together, and try a genuinely different fix.',
+              ].join('\n'),
+            );
+          }
+        }
+        if (testRuns.length > 0 || inlineVerifyFailure) editedFilesSinceLastVerify.clear();
+        for (const tr of testRuns) {
+          if (Array.isArray(tr.passed_cases)) {
+            for (const c of tr.passed_cases) {
+              const key = testCaseName(c);
+              if (key && passedCaseHistory.size < 500) passedCaseHistory.add(key);
+            }
+          }
+        }
+      }
+    }
+
+    if (
+      role === 'build' &&
+      currentMode === 'active' &&
+      !cancelled &&
+      !timedOut &&
+      !isError &&
+      pathVal
+    ) {
+      if (toolName === 'read') {
+        const startLine = Number.isInteger(inputObj.offset) && inputObj.offset >= 1 ? inputObj.offset : 1;
+        const returnedLines = recordDeliveredRead(readDirectory, storedReads, {
+          cwd: sessionCwd, path: pathVal, startLine, limit: inputObj.limit, rawText,
+          truncation: event.details?.truncation, result: deliveryCtx.toolResult,
+        });
+        if (returnedLines > 0 && guardOn('fisheye-read')) {
+          const outline = buildFisheyeOutlineNote(
+            sessionCwd,
+            pathVal,
+            startLine,
+            startLine + returnedLines - 1,
+            fisheyeOutlinesSeen,
+          );
+          if (outline) allNotes.push(outline);
+        }
+        if (rawText) addGuardNote(allNotes, 'diff3-conflict', () => buildStage1ConflictNote(sessionCwd, pathVal, rawText));
+      } else if ((toolName === 'edit' || toolName === 'write') && tracked?.prevEditContent != null) {
+        const before = tracked.prevEditContent;
+        const nextText = readBoundedCheckoutText(sessionCwd, pathVal);
+        if (nextText != null) {
+          if (toolName === 'edit') {
+            adjustReadWindowsAfterEdit(readDirectory, pathVal, before, nextText);
+            addGuardNote(allNotes, 'unread-coherence', () => buildUnreadCoherenceNote(pathVal, before, nextText, readDirectory));
+          }
+          for (const [id, build] of EDIT_GUARDS) {
+            if (toolName === 'write' && NOT_AFTER_WRITE.has(id)) continue;
+            addGuardNote(allNotes, id, () => build(sessionCwd, pathVal, before, nextText));
+          }
+        }
+      }
+    }
+
+    if (
+      role === 'build' &&
+      currentMode === 'active' &&
+      SHELL_TOOLS.has(toolName) &&
+      isError &&
+      !cancelled &&
+      !timedOut &&
+      rawText
+    ) {
+      addGuardNote(allNotes, 'esm-linker-facts', () => buildEsmLinkerFactsNote(sessionCwd, rawText));
+    }
+
+    if (
+      role === 'build' &&
+      currentMode === 'active' &&
+      !cancelled &&
+      !timedOut &&
+      !isError &&
+      (toolName === 'edit' || toolName === 'write') &&
+      pathVal
+    ) {
+      addGuardNote(allNotes, 'codegen-provenance', () => {
+        const hit = resolveCodegenProvenance(sessionCwd, pathVal, tracked?.prevEditContent ?? null);
+        if (!hit?.bannerOnly) return hit;
+        if (packCoveredBanners.has(hit.key)) return null;
+
+        const saidByPack = decision.actions.some(action =>
+          action.action_type === 'tell' &&
+          action.pack_layer === 'stack' &&
+          GENERATED_EDIT_RULE_PACKS.get(action.rule_id) === action.pack_id &&
+          outcomes.some(outcome => outcome.record_id === action.record_id && outcome.status === 'delivered'));
+        if (!saidByPack) return hit;
+
+        // Remember the coverage across edits without spending a provenance note slot.
+        packCoveredBanners.add(hit.key);
+        return null;
+      });
+    }
+
+    if (
+      role === 'build' &&
+      currentMode === 'active' &&
+      SHELL_TOOLS.has(toolName) &&
+      !isError &&
+      !cancelled &&
+      !timedOut &&
+      commandVal
+    ) {
+      addGuardNote(allNotes, 'nonvacuous-test-guard', () => buildNonVacuousTestNote(commandVal, rawText));
+    }
+
+    if (
+      guardOn('rothermel-verify') &&
+      role === 'build' &&
+      currentMode === 'active' &&
+      !cancelled &&
+      !timedOut
+    ) {
+      if ((toolName === 'edit' || toolName === 'write') && !isError && pathVal) {
+        rothermelEditedSinceCheck.add(pathVal);
+        rothermelAllEditedSources.add(pathVal);
+        rothermelVerifiedTests.clear();
+      } else if (SHELL_TOOLS.has(toolName) && !isError && commandVal) {
+        const cls = classifyVerifiedTestsFromCommand(commandVal);
+        if (cls.isTestRun) {
+          for (const rel of rothermelEditedSinceCheck) {
+            const snap = readBoundedCheckoutText(sessionCwd, rel);
+            if (snap != null) rothermelLastCheckedContent.set(rel, snap);
+          }
+          rothermelEditedSinceCheck.clear();
+          if (cls.isFullSuite) rothermelVerifiedTests.add('__FULL__');
+          else for (const tp of cls.testPaths) rothermelVerifiedTests.add(tp);
+        }
+      }
+    }
+
+    const noteTool = allNotes.length > initialNoteCount ? toolName : null;
+    const resultOutcomes = [...outcomes, ...settledTells.outcomes];
     const deliverViaSteer = typeof onUserSteer === 'function';
     const toolNotes = deliverViaSteer ? [] : allNotes;
 
     if (deliverViaSteer && allNotes.length > 0) {
-      for (const text of allNotes) {
-        pendingUserSteerMessages.push({ text, callId });
-      }
+      pendingUserSteers.push({ notes: allNotes, callId, outcomes: resultOutcomes, noteTool });
+    } else {
+      onToolResultActivity?.(resultOutcomes, noteTool);
     }
 
     if (!wasTransformed && toolNotes.length === 0) {
@@ -1515,6 +1865,25 @@ export function createPiHookController({
       return { accepted: true, refused: false, chatBypass: true, event: acceptedEvent };
     }
 
+    // Review selection consumes the session's allowance. Defer it for this
+    // attempt only, while still evaluating the ordinary finish gates first.
+    let rothermelReason;
+    if (
+      guardOn('rothermel-verify') &&
+      role === 'build' &&
+      currentMode === 'active' &&
+      finishKind !== 'review_verdict' &&
+      rothermelRefusals < 1
+    ) {
+      rothermelReason = evaluateRothermelVerifyGate({
+        cwd: sessionCwd,
+        editedSinceCheck: rothermelEditedSinceCheck,
+        lastCheckedContent: rothermelLastCheckedContent,
+        allEditedSources: rothermelAllEditedSources,
+        verifiedTestFiles: rothermelVerifiedTests,
+      });
+    }
+
     // Witnesses come from another model and from running code, so a review by the build's own model adds little.
     const witnessReplacesReview = Boolean(witness?.replacesReview) && allowsExtraChecks();
     const observations = captureObservationsForEvent({
@@ -1527,7 +1896,7 @@ export function createPiHookController({
       diffReads,
       extraFacts: {
         ...(event.review_brief ? { review_brief: event.review_brief } : {}),
-        ...(adapter.getAllowReviewCalls() && !witnessReplacesReview ? {} : { reviews_disabled: true }),
+        ...(!adapter.getAllowReviewCalls() || witnessReplacesReview || rothermelReason ? { reviews_disabled: true } : {}),
         session_folder: resolveInsideCheckout(checkoutRoot(sessionCwd), sessionCwd, { literal: true }).relPath,
         ...shellFact(),
       },
@@ -1536,7 +1905,7 @@ export function createPiHookController({
     const { git } = observations;
     // Without a complete diff the review is already reported as undetermined.
     if (role === 'build' && buildStart && git && (git.dirty === false || git.diff_sha256)) {
-      reviewScope = captureReviewScope(sessionCwd, buildStart, git);
+      reviewScope = captureReviewScope(sessionCwd, buildStart, git, baselineTree);
       if (reviewScope) {
         if (buildStart.interrupted && !reviewScope.problem) {
           reviewScope.problem = 'HEAD moved while another role was active';
@@ -1551,6 +1920,25 @@ export function createPiHookController({
         if (reviewScope.revision) git.review_sha256 = reviewScope.revision;
         if (reviewScope.problem) git.unreviewable_commits = true;
       }
+    }
+
+    const activeRevision = currentChange(git);
+    const sameFailedReview = Boolean(
+      role === 'build' &&
+      currentMode === 'active' &&
+      lastReviewFailure &&
+      activeRevision !== undefined &&
+      activeRevision === lastReviewFailureRevision,
+    );
+    // Preview answers to reserve the next pass. A finish gate can still reject this edit.
+    const pendingReview = openReview && role === 'build' && currentMode === 'active'
+      ? structuredClone(openReview) : null;
+    let reviewNotice;
+    const answer = pendingReview
+      ? answerOpenReview(pendingReview, event, git, message => { reviewNotice = message; })
+      : null;
+    if (sameFailedReview || answer?.refused) {
+      observations.facts = { ...(observations.facts ?? {}), reviews_disabled: true };
     }
 
     const attemptEvent = recordAndValidateEvent({
@@ -1597,20 +1985,52 @@ export function createPiHookController({
     }
 
     if (deliveryCtx.finishRefusal?.refused) {
+      let refusalReason = deliveryCtx.finishRefusal.reason;
+      if (
+        guardOn('trace-test-flaw-slicer') &&
+        role === 'review' &&
+        currentMode === 'active' &&
+        Array.isArray(deliveryCtx.finishRefusal.ruleIds) &&
+        deliveryCtx.finishRefusal.ruleIds.includes('trace-test-flaw') &&
+        event.review_result
+      ) {
+        const sliceSpec =
+          typeof event.review_brief === 'string' && event.review_brief
+            ? event.review_brief
+            : typeof reviewBrief === 'function'
+              ? String(reviewBrief() ?? '')
+              : '';
+        const sliceNote = buildTraceTestFlawSliceNote(sessionCwd, event.review_result, sliceSpec);
+        if (sliceNote?.text) {
+          refusalReason = [refusalReason, sliceNote.text].filter(Boolean).join('\n\n');
+        }
+      }
       return {
         accepted: false,
         refused: true,
-        reason: deliveryCtx.finishRefusal.reason,
+        reason: refusalReason,
         ruleIds: deliveryCtx.finishRefusal.ruleIds,
         decision,
         outcomes,
       };
     }
 
+    if (rothermelReason) {
+      rothermelRefusals += 1;
+      return { accepted: false, refused: true, hold: 'verify', reason: rothermelReason, decision, outcomes };
+    }
+
+    if (answer) {
+      openReview = answer.refused ? pendingReview : null;
+      if (reviewNotice) tellUser(ctx, reviewNotice);
+      if (answer.refused) return { ...answer, decision, outcomes };
+    }
+
     if (deliveryCtx.reviewOutcome) {
       const reviewOut = deliveryCtx.reviewOutcome;
       lastReviewFailure = reviewOut.ok
         ? null : String(reviewOut.failure_reason ?? 'unknown error').replace(/\s+/g, ' ').trim().slice(0, 300);
+      lastReviewFailureRevision = reviewOut.ok ? null : activeRevision ?? null;
       if (reviewOut.review_result) {
         reviewRound += 1;
         const rr = reviewOut.review_result;
@@ -1647,15 +2067,21 @@ export function createPiHookController({
         await evaluateAndDeliver(reviewEvent, verdictCtx);
 
         if (!verdictCtx.finishRefusal && !reviewOut.needsRepair && rr.verdict === 'pass') {
-          const rejected = event.rejected_findings?.length || openReview?.rejected.length;
+          const reviewAnswer = answer ?? answeredReview;
+          const rejected = event.rejected_findings?.length || reviewAnswer?.rejectedFindings?.length;
           const held = (rejected ? null : await takeSecondLook(event, ctx, decision, observations.git)) ??
             await takeWitnesses(event, ctx, decision, observations.git);
-          if (held) return { ...held, reviewResult: rr, decision, outcomes };
+          if (held) {
+            answeredReview = reviewAnswer;
+            return { ...held, reviewResult: rr, decision, outcomes };
+          }
+          answeredReview = null;
           recordAccepted(observations);
           return {
             accepted: true,
             refused: false,
             reviewResult: rr,
+            ...reviewAnswer,
             decision,
             outcomes,
           };
@@ -1671,11 +2097,25 @@ export function createPiHookController({
         repairRound += 1;
         phase = sanitizePhase(`repair-${repairRound}`);
         updateUiStatus(ctx);
+        let verdictRefusalReason = verdictCtx.finishRefusal?.reason;
+        if (
+          guardOn('trace-test-flaw-slicer') &&
+          currentMode === 'active' &&
+          Array.isArray(verdictCtx.finishRefusal?.ruleIds) &&
+          verdictCtx.finishRefusal.ruleIds.includes('trace-test-flaw')
+        ) {
+          const sliceNote = buildTraceTestFlawSliceNote(sessionCwd, rr, '');
+          if (sliceNote?.slices?.length > 0) {
+            verdictRefusalReason = [verdictRefusalReason, formatProductionCallChainSlices(sliceNote.slices)]
+              .filter(Boolean)
+              .join('\n\n');
+          }
+        }
         return {
           accepted: false,
           refused: true,
           reason: [
-            verdictCtx.finishRefusal?.reason, reviewOut.repairPrompt,
+            verdictRefusalReason, reviewOut.repairPrompt,
             rr.verdict === 'needs-fix' && [fixHelp, `Reject incorrect findings with evidence. ${rejectionHelp}`].filter(Boolean).join(' '),
           ].filter(Boolean).join('\n') ||
             reviewOut.failure_reason || 'Isolated review did not pass.',
@@ -1712,11 +2152,6 @@ export function createPiHookController({
       };
     }
 
-    const answer = openReview && role === 'build'
-      ? answerOpenReview(event, observations.git, ctx)
-      : null;
-    if (answer?.refused) return { ...answer, decision, outcomes };
-
     if (deliveryCtx.turnTailMessages.length > 0) {
       pendingTurnTailMessages.push(...deliveryCtx.turnTailMessages);
     }
@@ -1733,7 +2168,7 @@ export function createPiHookController({
     answeredReview = null;
 
     // One rule may have hit its own limit while another was still eligible.
-    const reviewsDisabled = observations.facts?.reviews_disabled === true && !witnessReplacesReview;
+    const reviewsDisabled = observations.facts?.reviews_disabled === true && !witnessReplacesReview && !sameFailedReview;
     const optedOut = role === 'build' && reviewsDisabled && decision.records?.some(rec =>
       isSuppressedReview(rec) && rec.decision.suppression_reason === 'rule_disabled');
     // The quoted requirements stay out of the event log, like the spec itself.
@@ -1741,6 +2176,7 @@ export function createPiHookController({
       ? `Builder rejected review findings: ${answer.rejectedFindings.map(r => r.number).join(', ')}`
       : optedOut ? REVIEW_OPT_OUT_REASON : undefined);
     const reviewSkipReason = witnessReplacesReview ? describeSkippedWitnesses(decision, observations.git)
+      : sameFailedReview ? `the last review attempt did not complete (${lastReviewFailure})`
       : reviewsDisabled ? null : describeSkippedReview(decision);
     return {
       accepted: true,
@@ -1758,12 +2194,23 @@ export function createPiHookController({
    * a signal, and resolves to a result or to `{ skipped }`. Returns that, or `{ stop }` with the finish
    * result if the build was cancelled, or `{ ended: true }` if the check no longer applies.
    */
-  async function runExtraCheck(name, event, ctx, git, run) {
+  async function runExtraCheck(name, event, ctx, git, run, reference = null) {
+    // A paid result can be withheld from the builder. Keep its usage and findings in
+    // the study alongside the final skip reason. A null result is a duplicate.
+    function finish(outcome, checked = outcome) {
+      if (checked) onExtraCheck?.(name, {
+        ...checked,
+        model: checked.model ?? (reference ? splitThinking(reference).model : null),
+        skipped: outcome.skipped ?? checked.skipped,
+      });
+      return outcome;
+    }
+
     const limits = caps.budgets?.parent_task_limits ?? {};
     const maxSpendUsd = limits.max_spend_usd ?? Infinity;
     const accounting = adapter.getSessionAccounting(sessionId);
     const spentUsd = accounting.spentUsd + (pendingUsage.spend_usd ?? 0);
-    if (spentUsd >= maxSpendUsd) return { skipped: 'the spending limit was reached' };
+    if (spentUsd >= maxSpendUsd) return finish({ skipped: 'the spending limit was reached' });
 
     const session = sessionId;
     const finishSignal = event.signal ?? ctx.signal ?? null;
@@ -1783,15 +2230,15 @@ export function createPiHookController({
     } finally {
       extraCheckAbort = null;
     }
-    if (sessionId !== session) return { stop: { accepted: false, refused: true, reason: `Session changed during the ${name}` } };
+    if (sessionId !== session) return finish({ stop: { accepted: false, refused: true, reason: `Session changed during the ${name}` } }, result);
     // Charged to the build with its next event.
     if (limits.charge_reviews_and_retries !== false) addUsage(result?.usage);
     if (cancellationRecorded || finishSignal?.aborted) {
-      return { stop: { accepted: false, refused: true, reason: `Cancelled during the ${name}` } };
+      return finish({ stop: { accepted: false, refused: true, reason: `Cancelled during the ${name}` } }, result);
     }
-    if (!result || ownAbort.signal.aborted || adapter.getMode() !== 'active' || role !== 'build') return { ended: true };
-    if (!result.skipped && spentUsd + (result.usage?.spend_usd ?? 0) >= maxSpendUsd) return { skipped: 'it reached the spending limit' };
-    return result;
+    if (!result || ownAbort.signal.aborted || adapter.getMode() !== 'active' || role !== 'build') return finish({ ended: true }, result);
+    if (!result.skipped && spentUsd + (result.usage?.spend_usd ?? 0) >= maxSpendUsd) return finish({ skipped: 'it reached the spending limit' }, result);
+    return finish(result);
   }
 
   function tellCheckSkipped(name, reason, ctx) {
@@ -1806,11 +2253,11 @@ export function createPiHookController({
   async function takeSecondLook(event, ctx, decision, git) {
     if (!secondLookRunner || secondLookUsed || !allowsExtraChecks() || decision.remaining_gaps?.length) return null;
     secondLookUsed = true;
-    const look = await runExtraCheck('second look', event, ctx, git, secondLookRunner);
+    const look = await runExtraCheck('second look', event, ctx, git, secondLookRunner, secondLookModel);
     if (look.stop) return look.stop;
     if (look.ended) return null;
     if (!look.message) {
-      tellCheckSkipped('second look', look.skipped ?? 'it gave no answer', ctx);
+      if (!look.abstained) tellCheckSkipped('second look', look.skipped ?? 'it gave no answer', ctx);
       return null;
     }
 
@@ -1858,11 +2305,11 @@ export function createPiHookController({
           openWitnesses.retried = true;
           openWitnesses.change = change;
           openWitnesses.failing = failing;
-          return hold(formatReplayMessage({ witnesses: failing }, found.witnesses.length), { model: found.model, witnesses: failing }, true);
+          return hold(formatReplayMessage({ witnesses: failing }, found.witnesses.length, { cwd: sessionCwd }), { model: found.model, witnesses: failing }, true);
         }
       }
       if (failing.length) {
-        warnUser(`The agent finished although these probes of ${found.model} still fail. Check whether the task requires what they expect: ${
+        warnUser(`These probes of ${found.model} still fail on the version checked. Check whether the task requires what they expect: ${
           failing.map(({ summary, runCmd }) => oneLine(summary || runCmd, 300)).join(' | ')}`, ctx);
       }
       dropWitnesses();
@@ -1874,12 +2321,12 @@ export function createPiHookController({
       const result = await runExtraCheck('witness check', event, ctx, git, async params => {
         found = await witness.search({ ...params, model: reference });
         return found;
-      });
+      }, resolveWitnessModel(reference, model));
       // A duplicate returns null. It cannot cover a later build after a session reload.
       if (found !== null) witnessSearched = true;
       if (result.witnesses?.length) {
         openWitnesses = { found: result, failing: result.witnesses, change, retried: false };
-        return hold(formatWitnessMessage(result), result, false);
+        return hold(formatWitnessMessage(result, { cwd: sessionCwd }), result, false);
       }
       found?.dispose?.();
       if (result.stop) return result.stop;
@@ -1912,14 +2359,13 @@ export function createPiHookController({
   }
 
   /**
-   * Check that each finding of the last review was answered. Nothing reviews a
-   * repair here. A changed diff answers the last open finding, but with several
+   * Check that each finding of the last review was answered.
+   * A changed diff answers the last open finding, but with several
    * open it does not show which ones it fixes, so the builder must say. Refuses
    * once, then stops without accepting: a builder that cannot answer must not
    * loop, and must not finish either.
    */
-  function answerOpenReview({ rejected_findings: rejections = [], fixed_findings: fixes = [], requirements = '' }, git, ctx) {
-    const review = openReview;
+  function answerOpenReview(review, { rejected_findings: rejections = [], fixed_findings: fixes = [], requirements = '' }, git, notify) {
     const diffSha256 = currentChange(git);
     const changed = diffSha256 !== undefined && diffSha256 !== review.lastDiff;
     const isRejected = number => review.rejected.some(r => r.number === number);
@@ -1960,7 +2406,7 @@ export function createPiHookController({
           const reason = r.evidence ? `Factual rejection (unverified): ${r.evidence}` : `Requirement quoted: "${r.requirement}"`;
           return `${describeFinding(result, r.number)}\n${reason}`;
         });
-        tellUser(ctx, `modulator: the build finished without applying these review findings. Check each rejection.\n${details.join('\n')}`);
+        notify(`modulator: the builder rejected these review findings. Check each rejection.\n${details.join('\n')}`);
       }
       return { rejectedFindings: rejected, reportedFixes: review.fixed, changedSinceReview: diffSha256 !== review.reviewedDiff };
     }
@@ -1972,7 +2418,7 @@ export function createPiHookController({
     if (!review.refused) {
       review.refused = true;
       return {
-        accepted: false, refused: true,
+        accepted: false, refused: true, hold: 'findings',
         reason: [
           'Cannot finish yet. These review findings are neither fixed nor rejected:', list, ...problems,
           ['Fix each correct finding.', fixHelp, rejectionHelp].filter(Boolean).join(' '),
@@ -1982,7 +2428,7 @@ export function createPiHookController({
     }
     if (!review.stopped) {
       review.stopped = true;
-      tellUser(ctx, `modulator: the build stopped and was not accepted. These review findings are still open:\n${list}\nTell the agent to fix them, or which ones to skip.`);
+      notify(`modulator: the build stopped and was not accepted. These review findings are still open:\n${list}\nTell the agent to fix them, or which ones to skip.`);
     }
     return {
       accepted: false, refused: true, stopped: true,
@@ -2102,6 +2548,7 @@ export function createPiHookController({
     const finishStatus = kind === 'timeout' ? 'timeout' : 'cancelled';
     cancellationRecorded = true;
     abandonPending(reason || ('Session ' + finishStatus));
+    pendingUserSteers.length = 0;
 
     if (currentMode === 'off') {
       openCalls.clear();
@@ -2154,7 +2601,7 @@ export function createPiHookController({
     pi.on('session_shutdown', () => {
       abandonPending('Session ended before delivery');
       endExtraChecks();
-      pendingUserSteerMessages.length = 0;
+      pendingUserSteers.length = 0;
       openCalls.clear();
       started = false;
     });

@@ -5,7 +5,7 @@
 
 import { randomUUID } from 'node:crypto';
 import {
-  linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
+  existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -52,7 +52,7 @@ export const CLAUDE_CODE_BUILT_IN_RULES = Object.freeze({
 /** The bundled rules that this adapter turns off itself, with the reason. A second look alone does not turn on the first review. */
 export const claudeCodeDisabledRules = ({ review }) => ({
   ...CLAUDE_CODE_BUILT_IN_RULES,
-  ...(review ? {} : { 'fresh-self-review': 'no reviewer is set; CLAUDE_MODULATOR_REVIEW_MODEL turns it on' }),
+  ...(review ? {} : { 'fresh-self-review': 'no reviewer is set; "modulator config set review_model <provider/model>" turns it on' }),
 });
 
 // Claude Code replaces a hook text over 10,000 characters with a file reference.
@@ -82,7 +82,7 @@ export function buildClaudeCodeAdapterCapabilities({ capabilities = {}, budgets 
       mid_session: { ...DEFAULT_BUDGETS.mid_session, ...budgets.mid_session },
       retries: {
         ...DEFAULT_BUDGETS.retries,
-        max_review_passes_per_session: effective.isolated_review ? 1 : 0,
+        max_review_passes_per_session: effective.isolated_review ? 2 : 0,
         max_review_depth: effective.isolated_review ? 1 : 0,
         ...budgets.retries,
       },
@@ -210,6 +210,16 @@ export function sessionFileName(sessionId) {
   return (/^[a-z0-9][a-z0-9_-]{0,99}$/.test(id) ? id : `~${sha256Prefixed(id).slice('sha256:'.length)}`) + '.json';
 }
 
+/** Read a saved session without its lock, or null. Files are replaced whole, so this never sees half of one. */
+export function readSessionState({ stateDir, host = CLAUDE_CODE, sessionId }) {
+  try {
+    const state = JSON.parse(readFileSync(join(stateDir, `${host.id}-sessions`, sessionFileName(sessionId)), 'utf8'));
+    return state?.version === 1 ? state : null;
+  } catch {
+    return null; // A new session, or a file that `update` replaces.
+  }
+}
+
 /**
  * Store one JSON file per session in a folder of the host, such as `<stateDir>/claude-code-sessions/`. Each hook is a process of its
  * own, and parallel calls run hooks at the same time, so every change happens under a lock per session.
@@ -265,6 +275,15 @@ export function createSessionStore({ stateDir, repoRoot, host = CLAUDE_CODE }) {
   return {
     dir,
     fileOf,
+    baselineDir(sessionId, activationId, { create = false } = {}) {
+      if (!/^[a-f0-9-]{36}$/.test(activationId)) throw new Error('Invalid session activation ID');
+      const parent = `${fileOf(sessionId)}.baselines`;
+      assertOutsideRepo(parent, repoRoot);
+      if (create) mkdirSync(parent, { recursive: true, mode: 0o700 });
+      const path = join(parent, activationId);
+      assertOutsideRepo(path, repoRoot);
+      return path;
+    },
     /** Run `change(state)` under the lock. `state` is null for a new session. Saves what `change` returns as `state`. */
     update(sessionId, change) {
       const unlock = lock(sessionId);
@@ -290,7 +309,12 @@ export function createSessionStore({ stateDir, repoRoot, host = CLAUDE_CODE }) {
       for (const name of names) {
         const file = join(dir, name);
         try {
-          if (now - statSync(file).mtimeMs > RETENTION_MS) rmSync(file, { force: true });
+          if (name.endsWith('.json.baselines')) {
+            const state = file.slice(0, -'.baselines'.length);
+            if (now - statSync(existsSync(state) ? state : file).mtimeMs > RETENTION_MS) {
+              rmSync(file, { recursive: true, force: true });
+            }
+          } else if (now - statSync(file).mtimeMs > RETENTION_MS) rmSync(file, { force: true });
         } catch { /* Another process removed it. */ }
       }
     },

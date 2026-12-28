@@ -429,6 +429,7 @@ export function captureOutputSummary(rawText, maxChars = DEFAULT_MAX_OUTPUT_EXCE
  */
 export function captureObservationsForEvent({
   cwd,
+  disabledRules = [], // Read at the start, for the built-in guard of the start facts.
   eventType,
   role,
   tool = null,
@@ -536,7 +537,7 @@ export function captureObservationsForEvent({
   }
 
   if (eventType === 'start' && cwd) {
-    if (!Object.hasOwn(facts, 'facts')) facts.facts = startFacts(cwd, gitObs);
+    if (!Object.hasOwn(facts, 'facts')) facts.facts = startFacts(cwd, gitObs, disabledRules);
   }
 
   if (eventType === 'tool_result' && cwd) {

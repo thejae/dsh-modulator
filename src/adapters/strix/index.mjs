@@ -21,7 +21,6 @@ export const STRIX_BUILT_IN_RULES = Object.freeze({
 export const STRIX_HOST = Object.freeze({
   id: 'strix',
   name: 'Strix',
-  envPrefix: 'STRIX_MODULATOR',
   modelChecks: false,
   disabledAutomaticRules: STRIX_BUILT_IN_RULES,
   projectDir: () => null, // The `cwd` of every payload is the project. That of an event is the folder of its command.

@@ -63,7 +63,6 @@ function resolveBase(root, ref = 'HEAD') {
 function readModels(flag, root, env, warn) {
   let source = '--model';
   let value = flag;
-  if (value === undefined && env.MODULATOR_WITNESS?.trim()) [source, value] = ['MODULATOR_WITNESS', env.MODULATOR_WITNESS];
   if (value === undefined) {
     const { path, config, warnings } = loadUserConfig({ checkout: root, env });
     // A typo in the saved choice must not send the code to a provider that `auto` picks.
@@ -124,8 +123,7 @@ async function runWitness(flags, result, { env, signal, warn, progress }) {
   if (flags['state-dir'] !== undefined) throw new Error('Invalid option for witness: --state-dir');
   if (flags.cwd !== undefined && flags.repo !== undefined) throw new Error('Use either --cwd or --repo');
   // The other model may read instructions in the project to run this command.
-  const depths = [env.MODULATOR_REVIEW_DEPTH, env.PI_MODULATOR_REVIEW_DEPTH, env.DSH_MODULATOR_REVIEW_DEPTH, env.MODULATOR_CLAUDE_REVIEW_DEPTH];
-  if (depths.some(depth => Number(depth) > 0)) throw new Error('A witness check or review cannot start another witness check.');
+  if (Number(env.MODULATOR_REVIEW_DEPTH) > 0) throw new Error('A witness check or review cannot start another witness check.');
   checkGitEnvironment(env);
   const task = readTask(flags);
   const timeoutMs = readTimeout(flags['timeout-ms']);
@@ -147,12 +145,13 @@ async function runWitness(flags, result, { env, signal, warn, progress }) {
   }
 
   const deadline = timeoutMs === null ? Infinity : Date.now() + timeoutMs;
-  // Without the flag, each search has the time limit that it has in Pi.
-  const searchEnv = timeoutMs === null ? env : { ...env, PI_MODULATOR_WITNESS_TIMEOUT_MS: String(timeoutMs) };
   for (const model of result.models) {
     progress(`Checking the change since ${baseSha.slice(0, 7)} with ${model}. This can take several minutes.`);
     const startedAt = Date.now();
-    const found = await findWitnesses({ root, baseSha, model, task, remainingMs: deadline - Date.now(), signal, env: searchEnv });
+    // Without the flag, each search has the time limit that it has in Pi.
+    const found = await findWitnesses({
+      root, baseSha, model, task, timeoutMs: timeoutMs ?? undefined, remainingMs: deadline - Date.now(), signal, env,
+    });
     try {
       const check = {
         model, status: found.skipped ? 'skipped' : found.witnesses.length ? 'fail' : 'pass', witnesses: found.witnesses?.length ?? 0,
@@ -214,12 +213,13 @@ function formatResult({ status, root, base_sha: base, models, witnesses, cost_us
 export async function cmdWitness(flags, io, env = process.env) {
   const startedAt = Date.now();
   const result = { ok: false, status: 'error', root: null, base_sha: null, models: [], checks: [], witnesses: [], cost_usd: 0, elapsed_ms: 0 };
-  // Pi runs in its own process group, so Ctrl+C would leave it running.
+  // The commands of a search run in their own process groups, so Ctrl+C would leave them running.
   const cancel = new AbortController();
   const onSignal = () => cancel.abort(new Error('It was cancelled.'));
   const onHangup = hangupStopsRun ? onSignal : () => {};
-  process.once('SIGINT', onSignal);
-  process.once('SIGTERM', onSignal);
+  // `on`, not `once`: Pi's file locks re-send a signal that has no other listener, which would end the process.
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
   process.on('SIGHUP', onHangup);
   let stopped = false;
   try {

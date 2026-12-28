@@ -12,6 +12,7 @@ import { checkGitEnvironment } from '../adapters/env.mjs';
 import { isPathOutsideCheckout } from '../adapters/pi/index.mjs';
 import { splitThinking } from '../adapters/pi/spawn-review.mjs';
 import { resolveWorkloadThinking } from '../config/family-policy.mjs';
+import { resolveSessionConfig } from '../config/resolve-config.mjs';
 import { isSelfReference, parseWitnessModels } from '../config/user-config.mjs';
 import { hangupStopsRun } from '../hangup.mjs';
 import { capThinkingLevel, openPiFileTools, openPiModel } from '../harness/pi-model.mjs';
@@ -44,8 +45,11 @@ Options:
   --witness <provider/model[:thinking][,model2]>
                                        When the build passes its checks, let one or two other models prove
                                        remaining defects with probes that run on this computer. Replaces the
-                                       self-review unless --review-model is set (build or continue;
-                                       default: MODULATOR_WITNESS). "self" is the build model
+                                       self-review unless --review-model is set (build or continue).
+                                       "self" is the build model
+  --use-user-config                    Also use the models, opinions, disabled rules, mode and model
+                                       profiles from your user config. Options come first. Off by default,
+                                       so that runs do not depend on the computer
 
 "build" needs a clean checkout and leaves its changes there, uncommitted.
 "continue" needs a checkout that already contains the saved session's changes.
@@ -155,8 +159,9 @@ export async function main(argv, { openModel = openPiModel } = {}) {
   const cancel = new AbortController();
   const onSignal = () => cancel.abort(new Error('cancelled'));
   const onHangup = hangupStopsRun ? onSignal : () => {};
-  process.once('SIGINT', onSignal);
-  process.once('SIGTERM', onSignal);
+  // `on`, not `once`: Pi's file locks re-send a signal that has no other listener, which would end the process.
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
   // Protect checkout discovery too. The shell and the system can each send a hangup.
   process.on('SIGHUP', onHangup);
   try {
@@ -176,7 +181,8 @@ async function run(argv, openModel, cancel) {
     args: argv, allowPositionals: true,
     options: {
       model: { type: 'string' }, 'review-model': { type: 'string' }, spec: { type: 'string' }, budget: { type: 'string', default: '5' }, minutes: { type: 'string', default: '60' }, turns: { type: 'string' },
-      stack: { type: 'string', multiple: true, default: [] }, mode: { type: 'string', default: process.env.MODULATOR_MODE || 'active' },
+      stack: { type: 'string', multiple: true, default: [] }, mode: { type: 'string' },
+      'use-user-config': { type: 'boolean', default: false },
       protocol: { type: 'boolean', default: false },
       'pi-tools': { type: 'boolean', default: false },
       'second-look': { type: 'string' },
@@ -191,15 +197,29 @@ async function run(argv, openModel, cancel) {
     return 0;
   }
   if (!['build', 'review'].includes(role) || !target || positionals.length > 2) throw new Error(`Expected "build <spec.md>", "continue <session.json>" or "review <PR>". See --help.`);
+  const warn = text => process.stderr.write(`modulator-harness: ${text}\n`);
+  const findRoot = async () => {
+    checkGitEnvironment();
+    return (await execute('git', ['rev-parse', '--show-toplevel'], { signal: cancel.signal })).trimEnd();
+  };
+  const settings = values['use-user-config']
+    ? resolveSessionConfig({ adapterId: 'harness', cwd: await findRoot(), cliFlags: { mode: values.mode } }) : null;
+  for (const warning of settings?.warnings ?? []) warn(`${warning}.`);
+  if (settings && role === 'build') {
+    values['review-model'] ??= settings.models.review ?? undefined;
+    values['second-look'] ??= settings.models.secondLook ?? undefined;
+    values.witness ??= settings.models.witness ?? undefined;
+  }
+  values.mode ??= settings?.mode ?? (process.env.MODULATOR_MODE || 'active');
   if (!['active', 'silent', 'off'].includes(values.mode)) throw new Error('--mode must be active, silent or off.');
   if (role === 'review' && values.protocol) throw new Error('--protocol applies to build and continue.');
   if (role === 'review' && values['second-look'] !== undefined) throw new Error('--second-look applies to build and continue.');
   if (values['second-look'] !== undefined && !values['second-look'].trim()) throw new Error('--second-look needs a model, such as openai/gpt-5.5-mini.');
   if (role === 'review' && values.witness !== undefined) throw new Error('--witness applies to build and continue.');
-  const witnessSetting = role === 'build' ? values.witness ?? (process.env.MODULATOR_WITNESS?.trim() || null) : null;
+  const witnessSetting = role === 'build' ? values.witness ?? null : null;
   const witnessNames = witnessSetting === null ? [] : parseWitnessModels(witnessSetting);
   if (!witnessNames) {
-    throw new Error(`${values.witness === undefined ? 'MODULATOR_WITNESS' : '--witness'} needs one or two provider/model[:thinking] or self names separated by a comma, got "${witnessSetting}".`);
+    throw new Error(`--witness needs one or two provider/model[:thinking] or self names separated by a comma, got "${witnessSetting}".`);
   }
   if (role === 'review' && values['review-model']) throw new Error('--review-model applies to build. Use --model to choose the reviewer.');
   if (role === 'build' && values.spec !== undefined) throw new Error('--spec applies to review. Give a build its spec as "build <spec.md>".');
@@ -208,12 +228,10 @@ async function run(argv, openModel, cancel) {
   const minutes = positive(values.minutes, 'minutes');
   const maxTurns = values.turns === undefined ? Infinity : positive(values.turns, 'turns');
   if (maxTurns !== Infinity && !Number.isSafeInteger(maxTurns)) throw new Error('--turns must be a whole number.');
-  const warn = text => process.stderr.write(`modulator-harness: ${text}\n`);
 
-  checkGitEnvironment();
   const timeoutMs = Math.ceil(minutes * 60_000);
   if (timeoutMs > 2 ** 31 - 1) throw new Error('--minutes exceeds the supported timer range.');
-  const root = (await execute('git', ['rev-parse', '--show-toplevel'], { signal: cancel.signal })).trimEnd();
+  const root = await findRoot();
   const stateDir = resolve(process.env.MODULATOR_STATE_DIR || defaultStateDir());
   const runDir = join(stateDir, 'runs', `${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`);
   if (!isPathOutsideCheckout(runDir, root)) throw new Error('MODULATOR_STATE_DIR must be outside the checkout.');
@@ -233,11 +251,8 @@ async function run(argv, openModel, cancel) {
     if (status) throw new Error('The checkout has uncommitted changes. Commit them or use a new worktree.');
   }
   const createFileTools = values['pi-tools'] ? await openPiFileTools() : null;
-  const modelOptions = { workload: role };
-  if (role === 'build' && values.mode !== 'active') {
-    // Skip automatic build bounds while still honoring explicit workload overrides.
-    modelOptions.env = { ...process.env, PI_MODULATOR_FAMILY_POLICY: 'off' };
-  }
+  // A build that only watches keeps the thinking level that it would have without Modulator.
+  const modelOptions = role === 'build' && values.mode !== 'active' ? {} : { workload: role };
   const model = await openModel(values.model, root, modelOptions);
   const forWorkload = workload => {
     const { thinking, changed } = resolveWorkloadThinking(model.label, workload, model.thinking);
@@ -300,7 +315,7 @@ async function run(argv, openModel, cancel) {
         role, task, cwd, repoPath: root, complete: model.complete, retry: model.retry, model: model.label, contextWindow: model.contextWindow,
         repairComplete: repairModel.complete,
         reviewer: { complete: reviewModel.complete, retry: reviewModel.retry, model: reviewModel.label, contextWindow: reviewModel.contextWindow },
-        mode: values.mode, stacks: values.stack, stateDir, runDir, spend, minutes, onWarning: warn,
+        mode: values.mode, stacks: values.stack, opinions: settings?.opinions, disabledRules: settings?.disabledRules, useUserConfig: values['use-user-config'], stateDir, runDir, spend, minutes, onWarning: warn,
         createFileTools, saved, maxTurns, signal, startedAt, protocol: values.protocol,
         secondLook: secondLookModel && {
           complete: secondLookModel.complete, retry: secondLookModel.retry, model: secondLookModel.label, thinking: secondLookModel.thinking,

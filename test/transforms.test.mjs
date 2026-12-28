@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  buildSparseFenceToc,
   normalizeWindowsStoredPathInMessage,
   storeAndReference,
 } from '../src/transforms/store-and-reference.mjs';
@@ -112,5 +113,70 @@ describe('normalizeWindowsStoredPathInMessage', () => {
         assert.equal(normalizeWindowsStoredPathInMessage(res.text, winStoredPath, 'linux'), res.text);
       }
     }
+  });
+});
+
+describe('buildSparseFenceToc and storeAndReference Landmark TOC', () => {
+  it('credits only complete read lines at their original positions in a preview', () => {
+    const preview = first => storeAndReference({
+      tool: 'read',
+      text: [first, ...Array(34).fill('balance() {}'), '// error detected', 'last() {}'].join('\n'),
+    }, { preview_head_lines: 1, preview_tail_lines: 1, max_preview_bytes: 512 });
+    const repeated = preview('balance() {}');
+    assert.deepEqual(new Set(repeated.retained_read_lines), new Set([1, 36, 37]));
+    const clipped = preview('界'.repeat(200));
+    assert.match(clipped.text, /界…/);
+    assert.ok(!clipped.retained_read_lines.includes(1));
+  });
+
+  it('indexes middle sections and discrepancy line offsets within max_preview_bytes', () => {
+    const blocks = [];
+    for (let s = 1; s <= 12; s += 1) {
+      blocks.push(`## Section ${String(s).padStart(2, '0')}: Module check ${s}`);
+      for (let i = 1; i <= 40; i += 1) {
+        if (s === 6 && i === 20) {
+          blocks.push('not ok 6 - ledger balance mismatch [CONTRACT_MISMATCH]');
+        } else {
+          blocks.push(`ok ${s}.${i} - checked invariant row ${i}`);
+        }
+      }
+    }
+    const rawText = blocks.join('\n');
+    const toc = buildSparseFenceToc(rawText);
+    assert.ok(toc.length >= 10 && toc.length <= 14);
+    const flagged = toc.find((line) => line.includes('Section 06'));
+    assert.ok(flagged, 'expected Section 06 entry in TOC');
+    assert.match(flagged, /\[flags=1, first=L\d+\]/);
+
+    const res = storeAndReference(
+      { text: rawText, is_error: true, exit_code: 1, session_id: 's1', call_id: 'c1' },
+      { max_preview_bytes: 4096 },
+      { repoRoot: '/workspace/repo', externalArtifactDir: '/tmp/modulator-scratch' },
+    );
+    assert.ok(res.output_bytes <= 4096, `expected <= 4096 bytes, got ${res.output_bytes}`);
+    assert.match(res.text, /\[Landmark TOC/);
+    assert.match(res.text, /Section 06.*\[flags=1, first=L\d+\]/);
+  });
+
+  // node --test --test-name-pattern='retained failures' test/transforms.test.mjs
+  it('keeps retained failures searchable without adding them to the pointer', () => {
+    const capture = 'plain output\n'.repeat(900) + 'Exit code 1';
+    const text = capture + '\n[earlier failures]\n--- FAIL: TestMiddle\n    x_test.go:5: got 19, want 22';
+    const stored = storeAndReference({ text, captureChars: capture.length, is_error: true, exit_code: 1 });
+    assert.match(stored.text, /Earlier failures L902\.\.L904/);
+    assert.doesNotMatch(stored.text, /TestMiddle/);
+    assert.equal(stored.storage_instruction.content, text);
+  });
+
+  it('falls back to fixed-stride page fences on unheaded outputs and omits TOC on short outputs', () => {
+    const shortText = Array.from({ length: 20 }, (_, i) => `line ${i}`).join('\n');
+    assert.deepEqual(buildSparseFenceToc(shortText), []);
+
+    const plainLong = Array.from({ length: 500 }, (_, i) =>
+      i === 275 ? 'AssertionError: expected 42 got 41' : `trace step ${i}`,
+    ).join('\n');
+    const toc = buildSparseFenceToc(plainLong);
+    assert.ok(toc.length >= 4 && toc.length <= 14);
+    assert.ok(toc.some((line) => line.includes('[flags=1, first=L276]')));
   });
 });

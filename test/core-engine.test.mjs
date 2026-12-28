@@ -1237,6 +1237,26 @@ describe('Evidence and finish decisions across events', () => {
     assert.equal(engine.getRecords().find((r) => r.opportunity.seq === 5).response.status, 'within_window');
   });
 
+  // node --test --test-name-pattern='saves a record again' test/core-engine.test.mjs
+  it('saves a record again only when it changes', () => {
+    const saved = [];
+    const recordSink = { ...createMemoryRecordSink(), write: (record) => { saved.push(record); } };
+    const registry = createRegistry({
+      detectors: [{
+        name: 'returns_unknown', description: 'Cannot tell.', events: ['tool_result'], supportsExpect: true,
+        run: () => ({ matched: false, unknown: true }),
+      }],
+    });
+    const engine = create([{ ...check, expect: { detector: 'returns_unknown' } }], { recordSink, registry });
+    engine.evaluate(edit());
+    engine.evaluate(result(2));
+    assert.equal(saved.at(-1).response.status, 'unknown');
+    const count = saved.length;
+    engine.evaluate(result(3));
+    engine.evaluate(result(4));
+    assert.equal(saved.length, count);
+  });
+
   it('keeps an expected command open while its result is unknown', () => {
     const engine = create();
     engine.evaluate(edit());

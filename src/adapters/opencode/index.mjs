@@ -10,6 +10,7 @@ export {
   createOpenCodeFailClosedBarrierHooks,
   createOpenCodeHookController,
   createOpenCodePluginRuntime,
+  optionalShippedStacks,
   resolveOpenCodePluginConfig,
 } from './adapter.mjs';
 

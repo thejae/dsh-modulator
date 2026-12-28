@@ -25,13 +25,9 @@ export function resolveRegisteredModel(reference, models) {
 }
 
 /** `thinkingCap` sets the highest thinking level used, whatever the reference or settings ask for. */
-export async function openPiModel(
-  reference,
-  cwd,
-  { thinkingCap = null, requireRegistered = false, workload = null, env = process.env } = {},
-) {
+export async function openPiModel(reference, cwd, { thinkingCap = null, requireRegistered = false, workload = null } = {}) {
   const { piAgent, piAi } = await loadHostPi();
-  const runtime = await piAgent.ModelRuntime.create({ refreshOnCreate: false });
+  const runtime = await piAgent.ModelRuntime.create();
   // The checkout must not choose the model or endpoint for an unattended run.
   const settings = piAgent.SettingsManager.create(cwd, undefined, { projectTrusted: false });
   const fallback = [settings.getDefaultProvider(), settings.getDefaultModel()];
@@ -48,7 +44,7 @@ export async function openPiModel(
   const baseLevel = piAi.clampThinkingLevel(model, thinkingLevel ??
     settings.getModelThinkingLevel(model.provider, model.id) ?? settings.getDefaultThinkingLevel() ?? 'medium');
   const resolvedLevel = workload
-    ? resolveWorkloadThinking(label, workload, baseLevel, { env, explicitThinking: thinkingLevel }).thinking ?? baseLevel
+    ? resolveWorkloadThinking(label, workload, baseLevel, { explicitThinking: thinkingLevel }).thinking ?? baseLevel
     : baseLevel;
   const clampForModel = candidate => capThinkingLevel(piAi.clampThinkingLevel(model, candidate), thinkingCap);
   const level = clampForModel(resolvedLevel);

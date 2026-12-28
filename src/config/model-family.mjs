@@ -15,6 +15,7 @@ const FAMILIES = [
   ['Hy', /hunyuan|(?:^|[^a-z])hy\d/],
   ['Grok', /grok/],
   ['MiMo', /(?:^|[^a-z])mimo/],
+  ['SubQ', /(?:^|[^a-z])subq-|savant-/],
   ['GPT', /(?:^|[^a-z])(?:gpt|codex|o[1-9](?![a-z\d]))/],
 ];
 
@@ -37,6 +38,7 @@ const PROVIDER_FAMILIES = Object.freeze({
   xai: 'Grok',
   meta: 'Meta',
   xiaomi: 'MiMo',
+  subq: 'SubQ',
 });
 
 /** The default family when only the provider is known. */

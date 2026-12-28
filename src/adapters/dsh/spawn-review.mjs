@@ -5,36 +5,37 @@
 // Pure Node >=22.19 ESM, zero external dependencies.
 
 import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { clipText, createIsolatedWorkspace } from '../pi/isolated-review.mjs';
 import { spawnPi, stopPi } from '../pi/pi-process.mjs';
-import { parseModelJson, parseReviewVerdict, THINKING_PREFIX } from '../pi/spawn-review.mjs';
+import { parseModelJson, parseReviewVerdict, splitThinking, THINKING_PREFIX } from '../pi/spawn-review.mjs';
+import { editableCopyPaths } from '../pi/witness.mjs';
 
 export const DSH_REVIEW_TIMEOUT_MS = 15 * 60_000;
-export const DSH_SECOND_LOOK_TIMEOUT_MS = 3 * 60_000;
+export const DSH_SECOND_LOOK_TIMEOUT_MS = 10 * 60_000;
 // The second look gets everything in one prompt. It is skipped when that is larger than this.
 const SECOND_LOOK_MAX_CHARS = 600_000;
 const MAX_PICKS = 3;
-
-// Settings of the build that also apply to its review. All others are the build's own.
-const RE_MODULATOR_SETTING = /^(?:DSH_)?MODULATOR_(?!(?:DISABLE_RULES|STACK|OPINIONS)$)/;
 
 /** Asks for a complete audit, without a hint about where a defect is. */
 export const REVIEW_AUDIT_GUIDE = [
   'Read every changed and added file in full before you decide. Keep checking the remaining files and requirements after the first finding.',
   'Compare each requirement with the code: exact literal values and names, error and refusal paths, and null, empty and missing values. A helper or a test of the builder that accepts something else does not settle a requirement.',
+  'Do not treat a test that only checks a method or spy was called as proof; verify the production code actually produces the required observable state, side effect, or output.',
   'Trace changed values through their callers and producers, and check how rules behave in combination.',
   'Report only concrete defects and unmet explicit requirements as HIGH, each with its file, line and evidence. Do not ask for changes to code that already does what was asked.',
+  'A defect that breaks required behavior is HIGH when input or configuration the request allows can reach it. Whether a test exercises it does not change its severity.',
 ].join('\n');
 
 /** Split `provider/model`. A model without a provider uses the provider of the build. */
 export function parseDshModel(value, builder = null) {
-  const text = String(value ?? '').trim();
+  const { model: text, thinking } = splitThinking(String(value ?? '').trim());
+  const effort = thinking ? { reasoningEffort: thinking } : {};
   const slash = text.indexOf('/');
-  if (slash > 0 && slash < text.length - 1) return { provider: text.slice(0, slash), model: text.slice(slash + 1) };
-  return text && builder?.provider ? { provider: builder.provider, model: text } : null;
+  if (slash > 0 && slash < text.length - 1) return { provider: text.slice(0, slash), model: text.slice(slash + 1), ...effort };
+  return text && builder?.provider ? { provider: builder.provider, model: text, ...effort } : null;
 }
 
 /** What the user asked for: the attached spec and the user's own messages. */
@@ -59,27 +60,48 @@ export function readSpec(cwd, path) {
   }
 }
 
-function childEnvironment(env, { workspacePath, stateDir, dshHome, mode }) {
+function childEnvironment(env, { workspacePath, stateDir, dshHome, mode, userConfig }) {
   // A parent's Git directory or index would redirect Git to the project under review.
   const child = Object.fromEntries(Object.entries(env)
-    .filter(([key]) => !key.startsWith('GIT_') && !RE_MODULATOR_SETTING.test(key)));
-  return Object.assign(child, {
+    .filter(([key]) => !key.startsWith('GIT_') && !key.startsWith('MODULATOR_')));
+  Object.assign(child, {
     PWD: workspacePath,
     GIT_OPTIONAL_LOCKS: '0',
-    DSH_MODULATOR_ROLE: 'review',
-    DSH_MODULATOR_MODE: mode,
-    // `dsh` hides `DSH_*` from the commands of its model. The shared name reaches a host started there.
-    DSH_MODULATOR_REVIEW_DEPTH: '1',
-    MODULATOR_REVIEW_DEPTH: '1',
-    PI_MODULATOR_REVIEW_DEPTH: '1',
-    ...(stateDir ? { DSH_MODULATOR_STATE_DIR: stateDir } : {}),
+    MODULATOR_MODE: mode,
+    MODULATOR_REVIEW_DEPTH: '1', // Also gives the role: the plugin of this run reviews and never builds.
+    ...(stateDir ? { MODULATOR_STATE_DIR: stateDir } : {}),
+    MODULATOR_USER_CONFIG: userConfig ?? '', // An unset path would load the user's usual configuration.
     ...(dshHome ? { DSH_HOME: dshHome } : {}),
   });
+  // A copied virtual environment would otherwise import the checkout's code (see editableCopyPaths).
+  const python = editableCopyPaths(workspacePath);
+  if (python.length) child.PYTHONPATH = [...python, child.PYTHONPATH].filter(Boolean).join(delimiter);
+  return child;
+}
+
+/**
+ * The command that starts the `dsh` that runs now, as `{ bin, args }`, or null if this program is not
+ * recognisably `dsh`. Its package is a Node script, and `argv[1]` is the name that started it: the
+ * script or a link to it. That `dsh` need not be on the PATH.
+ */
+export function runningDsh({ argv = process.argv, execPath = process.execPath } = {}) {
+  try {
+    const entry = realpathSync(argv[1]);
+    let dir = dirname(entry);
+    while (!existsSync(join(dir, 'package.json')) && dir !== dirname(dir)) dir = dirname(dir);
+    const { name, bin } = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+    // An update can remove the folder of the Node.js that runs.
+    if (name !== '@deepseek-ai/dsh' || resolve(dir, bin.dsh) !== entry || !statSync(execPath).isFile()) return null;
+    return { bin: execPath, args: [entry] };
+  } catch {
+    return null; // No script, a deleted one, or no readable package.
+  }
 }
 
 /**
  * Give `input` to one headless `dsh` run. Resolves to `{ text, usage }` for a completed run and to
- * `{ error, usage }` for any other. `host` is `{ bin, env, overlays, stateDir, dshHome }`.
+ * `{ error, usage }` for any other. `host` is `{ bin, args, env, disabledRules, overlays, providers, stateDir, dshHome }`,
+ * where the optional `args` go before those of the run, and `disabledRules` of the build also apply to this run.
  * With `writableDir`, the run may write there and in its workspace. Otherwise it may not write.
  */
 export function runDsh({ host, input, workspacePath, containerPath, selection, mode, signal, writableDir = null }) {
@@ -87,26 +109,34 @@ export function runDsh({ host, input, workspacePath, containerPath, selection, m
   const patchPath = join(containerPath, 'review-patch.yml');
   writeFileSync(patchPath, JSON.stringify([
     { id: 'session-title-llm', disabled: true }, // Would send the prompt once more, for a title.
+    ...(host.providers ?? []),
     ...(selection ? [{ id: 'agent-default-model', config: selection }] : []),
   ]), { mode: 0o600 });
+  // A config of this run only, beside the copy and not inside the project.
+  let userConfig = null;
+  if (host.disabledRules?.length) {
+    userConfig = join(containerPath, 'review-config.json');
+    writeFileSync(userConfig, JSON.stringify({ disabled_rules: host.disabledRules }), { mode: 0o600 });
+  }
   const args = [
     '--profile', 'headless',
     ...[...(host.overlays ?? []), patchPath].flatMap(path => ['--patch', path]),
     ...(writableDir ? ['--permission-mode', 'workspace-write', '--add-dir', writableDir] : ['--permission-mode', 'read-only']),
     '--approval-policy', 'never', '--json', '-',
   ];
+  const program = host.args?.[0] ?? host.bin; // The name in error messages: `dsh`, not Node.js.
   return new Promise(done => {
     if (signal?.aborted) return done({ error: 'cancelled' });
     let child;
     try {
-      child = spawnPi(host.bin, args, {
+      child = spawnPi(host.bin, [...(host.args ?? []), ...args], {
         cwd: workspacePath,
-        env: childEnvironment(host.env, { workspacePath, stateDir: host.stateDir, dshHome: host.dshHome, mode }),
+        env: childEnvironment(host.env, { workspacePath, stateDir: host.stateDir, dshHome: host.dshHome, mode, userConfig }),
         detached: process.platform !== 'win32',
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch (error) {
-      return done({ error: `${host.bin} did not start: ${error.message}` });
+      return done({ error: `${program} did not start: ${error.message}` });
     }
     const abort = () => stopPi(child);
     signal?.addEventListener('abort', abort, { once: true });
@@ -137,7 +167,7 @@ export function runDsh({ host, input, workspacePath, containerPath, selection, m
       }
     });
     child.stderr.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-500); });
-    child.once('error', error => finish({ error: `${host.bin} did not start: ${error.message}` }));
+    child.once('error', error => finish({ error: `${program} did not start: ${error.message}` }));
     // A server that a probe left running would keep the output open.
     if (writableDir) child.once('exit', () => stopPi(child));
     child.once('close', (code, killedBy) => {
@@ -146,7 +176,7 @@ export function runDsh({ host, input, workspacePath, containerPath, selection, m
       if (code === 0 && final?.reason?.kind === 'completed') return finish({ text: String(final.text ?? ''), usage });
       const reason = final?.reason?.kind && final.reason.kind !== 'completed' ? `ended with "${final.reason.kind}"`
         : `exited with ${code ?? killedBy}`;
-      finish({ error: `${host.bin} ${reason}. ${hostError ?? stderr.trim()}`.trim(), usage });
+      finish({ error: `${program} ${reason}. ${hostError ?? stderr.trim()}`.trim(), usage });
     });
   });
 }
@@ -317,7 +347,7 @@ function readChange(workspacePath) {
  * Resolves to `{ message }` for the builder, or to `{ skipped }` with the reason. Never throws.
  */
 export async function runDshSecondLook({
-  host, selection, spec = null, requests = [], cwd, scratchDir, sessionId, baseSha = null, timeoutMs, signal = null,
+  host, selection, spec = null, requests = [], cwd, scratchDir, sessionId, baseSha = null, baseline = null, timeoutMs, signal = null,
 }) {
   let workspace;
   try {
@@ -325,7 +355,7 @@ export async function runDshSecondLook({
     if (!task) return { skipped: 'there is no spec and no message of the user to compare the change with' };
     if (!selection) return { skipped: 'its model must have the form provider/model' };
     if (!(timeoutMs > 0)) return { skipped: 'the time limit for this task was reached' };
-    workspace = createIsolatedWorkspace({ cwd, scratchDir, sessionId: `${sessionId}-second-look`, baseSha });
+    workspace = createIsolatedWorkspace({ cwd, scratchDir, sessionId: `${sessionId}-second-look`, baseSha, baseline });
     if (workspace.kind !== 'git_worktree') return { skipped: 'the project has no commit to compare the change with' };
     const diff = readChange(workspace.workspacePath);
     if (!diff.trim()) return { skipped: 'there is no change to look at' };

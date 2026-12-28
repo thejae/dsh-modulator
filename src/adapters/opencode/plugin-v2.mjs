@@ -3,15 +3,17 @@
 // Verified against OpenCode 2.6.7. Pure Node >=22.19 ESM, zero external dependencies.
 
 import { dirname, resolve } from 'node:path';
-import { formatUnsupportedRules } from '../../packs/index.mjs';
 import { patchPaths } from '../patch-paths.mjs';
 import { formatModulatorNotes } from '../reminder-format.mjs';
 import {
   OPENCODE_VERIFIED_CAPABILITIES,
   buildOpenCodeAdapterCapabilities,
   createOpenCodePluginRuntime,
+  formatStartNotice,
 } from './adapter.mjs';
 import { PiModulatorPlugin } from './plugin.mjs';
+import { ACTIVITY_RPC } from './tui.mjs';
+import { createWorkflow } from './workflow.mjs';
 
 const HAS_TIME_LIMIT = 'OpenCode stops waiting for a shell command after 120 seconds by default';
 export const OPENCODE_2_BUILT_IN_RULES = Object.freeze({
@@ -22,11 +24,11 @@ export const OPENCODE_2_BUILT_IN_RULES = Object.freeze({
 
 const OPENCODE_2_HOST = Object.freeze({
   name: 'OpenCode',
-  envPrefix: 'OPENCODE_MODULATOR',
   adapter_id: 'opencode2',
   display_name: 'OpenCode 2 Adapter',
   capabilities: Object.freeze({ ...OPENCODE_VERIFIED_CAPABILITIES, change_output: true, refuse_finish: true }),
   builtInRules: OPENCODE_2_BUILT_IN_RULES,
+  tools: { bash: 'shell' },
 });
 
 // OpenCode accepts a hook name that it does not know, so only the version shows that the finish hook exists.
@@ -64,13 +66,46 @@ function readContent(content) {
 }
 
 /** Connect a runtime to the hooks of OpenCode 2.x. Returns the cleanup function. */
-async function attach(ctx, runtime) {
+async function attach(ctx, runtime, host) {
   const { hooks, mode } = runtime;
   const sessions = new Set();
   const storedOutputs = new Set();
+  const parentOf = async (sessionID) =>
+    (await ctx.session.get({ sessionID }).catch(() => null))?.parentID ?? null;
+
+  // The server cannot draw on the screen. The part in tui.mjs shows these lines in the terminal UI.
+  const lines = await ctx.rpc?.register(ACTIVITY_RPC, {}).catch(() => null);
+  const workflow = createWorkflow({
+    host, runtime, show: (text, sessionID) => { lines?.events.emit('activity', { sessionID, text }).catch(() => {}); },
+  });
+  await ctx.command?.transform((editor) => {
+    // OpenCode adds the user's own commands later, so one with the same name wins.
+    for (const { step, name, description, template } of workflow.commands) {
+      editor.add({
+        name,
+        description,
+        async execute({ sessionID, prompt, delivery }) {
+          workflow.run(step, sessionID);
+          await ctx.session.prompt({ ...prompt, sessionID, delivery, text: `${template}\n\n${prompt.text}`.trim() });
+        },
+      });
+    }
+  });
+  const isBuildCommand = ({ name, description }) =>
+    workflow.commands.some((own) => own.step === 'build' && own.name === name && own.description === description);
+
+  /** Runs before the first event of a session. `messages` is its conversation, when the hook has it. */
+  const open = async (sessionID, messages) => {
+    if (sessions.has(sessionID)) return;
+    sessions.add(sessionID);
+    const parentID = await parentOf(sessionID);
+    if ((await ctx.command?.list().catch(() => null))?.data.some(isBuildCommand)) workflow.registered();
+    if (parentID) runtime.controller.linkSession(sessionID, parentID);
+    else if (messages && !messages.some(({ role }) => role === 'assistant')) workflow.started(sessionID);
+  };
 
   await ctx.session.hook('context', async (event) => {
-    sessions.add(event.sessionID);
+    await open(event.sessionID, event.messages);
     const output = { system: [] };
     await hooks['experimental.chat.system.transform'](event, output);
     event.system.push(...output.system.map((text) => ({ type: 'text', text })));
@@ -78,7 +113,7 @@ async function attach(ctx, runtime) {
 
   // Calls that a script makes through `execute` also arrive here, one by one, with `codemode` set.
   await ctx.tool.hook('execute.before', async (event) => {
-    sessions.add(event.sessionID);
+    await open(event.sessionID);
     for (const [index, { tool, args }] of readCalls(event.tool, event.input).entries()) {
       await hooks['tool.execute.before']({ sessionID: event.sessionID, callID: callId(event, index), tool }, { args });
     }
@@ -167,9 +202,6 @@ async function attach(ctx, runtime) {
   // What the user must read with the next step of a session. OpenCode 2.x runs plugins in a server, and shows its
   // stderr to nobody, so the same text also goes to the server log.
   const notices = new Map();
-  const parentOf = async (sessionID) =>
-    (await ctx.session.get({ sessionID }).catch(() => null))?.parentID ?? null;
-
   const checksFinish = runtime.adapter.getCapabilities().capabilities.refuse_finish;
   if (checksFinish) await ctx.session.hook('experimental.idle', async ({ sessionID }) => {
     if (!sessions.has(sessionID)) return;
@@ -190,7 +222,7 @@ async function attach(ctx, runtime) {
     }
   });
 
-  const notice = formatUnsupportedRules(runtime.resolution, { host: 'OpenCode 2', adapter: 'opencode2' }).trim();
+  const notice = formatStartNotice(runtime, { host: 'OpenCode 2', adapter: 'opencode2' }).trim();
   if (notice) process.stderr.write(`${notice}\n`);
   // Only the description of a step message is visible to the user. The model reads the text.
   const told = new Set();
@@ -239,10 +271,11 @@ async function attachBarrier(ctx, error) {
 
 export async function setupOpenCode2(ctx) {
   let runtime;
+  const host = hostFor(ctx.app?.version);
   try {
-    runtime = await createOpenCodePluginRuntime(ctx.location, ctx.options, process.env, hostFor(ctx.app?.version));
+    runtime = await createOpenCodePluginRuntime(ctx.location, ctx.options, process.env, host);
     if (runtime.mode === 'off') return undefined;
-    return await attach(ctx, runtime);
+    return await attach(ctx, runtime, host);
   } catch (error) {
     await attachBarrier(ctx, error instanceof Error ? error : new Error(String(error)));
     return undefined;

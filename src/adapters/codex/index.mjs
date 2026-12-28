@@ -24,7 +24,6 @@ export const CODEX_BUILT_IN_RULES = Object.freeze({
 export const CODEX_HOST = Object.freeze({
   id: 'codex',
   name: 'Codex',
-  envPrefix: 'CODEX_MODULATOR',
   modelChecks: true,
   reviewer: 'codex',
   witnessCheck: false,
@@ -39,6 +38,8 @@ export const CODEX_HOST = Object.freeze({
   sessionCapabilities: ({ transcript_path: file }) => typeof file === 'string' && file !== ''
     ? { refuse_finish: true } : { refuse_finish: false, isolated_review: false },
   readEvents: readCodexEvents,
+  workflowCommand: (env) => env.PLUGIN_ROOT ? (name) => `$modulator:${name}` : null,
+  activity: 'systemMessage', // Codex shows it as a warning and keeps it out of the conversation.
 });
 
 export const buildCodexAdapterCapabilities = (options = {}) =>
@@ -46,6 +47,16 @@ export const buildCodexAdapterCapabilities = (options = {}) =>
 
 // Two reviews of 4 minutes each, and the time to copy the workspace.
 const STOP_TIMEOUT_SECONDS = 600;
+
+const TOOLS = '^(Bash|apply_patch)$';
+/** The events that Codex sends to the hook program, with the seconds that each may take. */
+export const CODEX_HOOK_EVENTS = Object.freeze({
+  SessionStart: { timeout: 60 },
+  UserPromptSubmit: { timeout: 60 },
+  PreToolUse: { matcher: TOOLS, timeout: 60 },
+  PostToolUse: { matcher: TOOLS, timeout: 60 },
+  Stop: { timeout: STOP_TIMEOUT_SECONDS },
+});
 
 /** The hook program of this checkout, for `buildCodexHooks`. */
 export const HOOK_PATH = fileURLToPath(new URL('./hook.mjs', import.meta.url));
@@ -60,8 +71,7 @@ export function buildCodexHooks({ hookPath = HOOK_PATH } = {}) {
   // A JSON string is also a valid TOML string.
   const command = JSON.stringify(`node '${hookPath.replaceAll("'", `'\\''`)}'`);
   const commandWindows = JSON.stringify(`node "${hookPath}"`);
-  const hook = (timeout) => `hooks=[{type="command",command=${command},commandWindows=${commandWindows},timeout=${timeout}}]`;
-  const tools = 'matcher="^(Bash|apply_patch)$",';
-  const events = { SessionStart: '', UserPromptSubmit: '', PreToolUse: tools, PostToolUse: tools, Stop: '' };
-  return `{${Object.entries(events).map(([event, matcher]) => `${event}=[{${matcher}${hook(event === 'Stop' ? STOP_TIMEOUT_SECONDS : 60)}}]`).join(',')}}`;
+  const entries = Object.entries(CODEX_HOOK_EVENTS).map(([event, { matcher, timeout }]) => `${event}=[{${
+    matcher ? `matcher=${JSON.stringify(matcher)},` : ''}hooks=[{type="command",command=${command},commandWindows=${commandWindows},timeout=${timeout}}]}]`);
+  return `{${entries.join(',')}}`;
 }

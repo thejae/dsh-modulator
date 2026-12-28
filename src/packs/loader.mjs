@@ -19,7 +19,7 @@ import {
   assertPackNoPrivilegeExpansion,
 } from './trust-store.mjs';
 import { detectStacks as detectProjectStacks } from './detect-stacks.mjs';
-import { canonicalizeRepoPath, isPathInsideDir } from './local-files.mjs';
+import { canonicalizeRepoPath, isPathInsideDir, parseJsonText } from './local-files.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_BUNDLED_PACKS_DIR = resolve(HERE, '..', '..', 'packs');
@@ -36,6 +36,7 @@ const budgetDefinitions = loadSchema('adapterCapabilities').$defs;
 const CONFIG_ALLOWED_KEYS = new Set([
   'schema_version',
   'stacks',
+  'extra_stacks',
   'disabled_rules',
   'mode',
   'local_only',
@@ -44,6 +45,9 @@ const CONFIG_ALLOWED_KEYS = new Set([
   'redaction',
   'budgets',
 ]);
+
+// These choose who gets the code and what it costs, or are a matter of taste, so a checkout cannot set them.
+const USER_CONFIG_KEYS = new Set(['review_model', 'second_look_model', 'witness_models', 'opinions']);
 
 const RETENTION_ALLOWED_KEYS = new Set(['max_age_days', 'max_records']);
 const REDACTION_ALLOWED_KEYS = new Set(['extra_patterns', 'strip_file_excerpts']);
@@ -99,7 +103,7 @@ function readJsonFile(filePath, root) {
     };
   }
   try {
-    return { ok: true, value: JSON.parse(text) };
+    return { ok: true, value: parseJsonText(text) };
   } catch (err) {
     return {
       ok: false,
@@ -131,6 +135,12 @@ export function validateRepoConfig(config) {
         path: `config.${key}`,
         message: `config.${key}: repository config cannot declare "${key}" (permission expansion or spend authorization is forbidden)`,
       });
+    } else if (USER_CONFIG_KEYS.has(key)) {
+      issues.push({
+        code: CONTRACT_ERROR_CODES.UNKNOWN_KEY,
+        path: `config.${key}`,
+        message: `config.${key}: a repository config cannot set "${key}". Each user sets it in their own user config`,
+      });
     } else if (!CONFIG_ALLOWED_KEYS.has(key)) {
       issues.push({
         code: CONTRACT_ERROR_CODES.UNKNOWN_KEY,
@@ -148,20 +158,21 @@ export function validateRepoConfig(config) {
     });
   }
 
-  if (Object.hasOwn(config, 'stacks')) {
-    if (!Array.isArray(config.stacks) || config.stacks.length > 32) {
+  for (const key of ['stacks', 'extra_stacks']) {
+    if (!Object.hasOwn(config, key)) continue;
+    if (!Array.isArray(config[key]) || config[key].length > 32) {
       issues.push({
         code: CONTRACT_ERROR_CODES.INVALID_TYPE,
-        path: 'config.stacks',
-        message: 'config.stacks: expected array of <= 32 stack pack names',
+        path: `config.${key}`,
+        message: `config.${key}: expected array of <= 32 stack pack names`,
       });
     } else {
-      config.stacks.forEach((name, idx) => {
+      config[key].forEach((name, idx) => {
         if (typeof name !== 'string' || !RE_STACK_NAME.test(name)) {
           issues.push({
             code: CONTRACT_ERROR_CODES.INVALID_FORMAT,
-            path: `config.stacks[${idx}]`,
-            message: `config.stacks[${idx}]: invalid stack name ${JSON.stringify(name)}`,
+            path: `config.${key}[${idx}]`,
+            message: `config.${key}[${idx}]: invalid stack name ${JSON.stringify(name)}`,
           });
         }
       });
@@ -721,6 +732,7 @@ export function loadRepoModulatorDir(repoPath, options = {}) {
  * With `detectStacks`, a project that names no stack gets the bundled packs that match its files.
  * `stacks` in the config (even an empty list) or a stack pack in `extraPackPaths` is a choice and
  * turns this off. It is off by default so that replay and evaluation load only what they name.
+ * `extra_stacks` in the config adds packs in either case and leaves detection as it is.
  */
 export function discoverPacks({
   packsDir = DEFAULT_BUNDLED_PACKS_DIR,
@@ -760,10 +772,11 @@ export function discoverPacks({
       ...(Array.isArray(stacks) ? stacks : []),
     ]),
   ];
+  const namedStacks = [...new Set([...mergedStacks, ...(repoResult?.config?.extra_stacks ?? [])])];
 
   const bundled = loadBundledPacks({
     packsDir,
-    stacks: mergedStacks,
+    stacks: namedStacks,
     includeUniversal: effectiveIncludeUniversal,
     requireUniversal,
     registry,
@@ -808,6 +821,7 @@ export function discoverPacks({
   if (detectStacks && mergedStacks.length === 0 && repoResult && !Object.hasOwn(repoResult.config ?? {}, 'stacks') &&
       !extraPacks.some((p) => p.layer === 'stack')) {
     for (const { stack, file } of detectProjectStacks(repoResult.repo_path, currentEdit)) {
+      if (namedStacks.includes(stack)) continue;
       const found = loadBundledPacks({ packsDir, stacks: [stack], includeUniversal: false, registry });
       // Nobody asked for this pack, so a custom packs folder can leave it out.
       if (found.issues.some((issue) => issue.code === 'PACK_NOT_FOUND')) continue;

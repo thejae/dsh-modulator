@@ -2035,10 +2035,11 @@ export function createOpenAICompatCheckpointRunner({
 function buildIsolatedPiEnv(baseEnv = process.env) {
   const clean = { ...(baseEnv && typeof baseEnv === 'object' ? baseEnv : process.env) };
   for (const key of Object.keys(clean)) {
-    if (key.startsWith('GIT_') || key.startsWith('PI_MODULATOR_') || key === 'MODULATOR_SHADOW') {
+    if (key.startsWith('GIT_') || key.startsWith('PI_MODULATOR_')) {
       delete clean[key];
     }
   }
+  clean.MODULATOR_USER_CONFIG = ''; // The saved role and rules of the person who runs a trial must not change it.
   return clean;
 }
 

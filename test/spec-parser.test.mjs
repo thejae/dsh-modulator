@@ -188,6 +188,27 @@ npm test
     assert.ok(parsed.warnings.some((w) => /Duplicate requirement ID: REQ-1/.test(w)));
   });
 
+  it('accepts failure hypotheses that name a requirement, but not a second definition of it', () => {
+    const spec = (extra) => parseSpecMarkdown(`# T
+
+## Shared Contracts
+- None
+
+## Requirements
+### REQ-1: Refuse an empty name
+- An empty name gets a 400.
+${extra}
+## Acceptance & Verification
+\`npm test\`
+
+### Failure hypotheses to reject
+- **REQ-1:** Only a missing name is refused.
+`);
+    assert.deepEqual(spec('').warnings, []);
+    assert.deepEqual(spec('### REQ-1: Refuse a long name\n').warnings, ['Duplicate requirement ID: REQ-1']);
+    assert.equal(spec('').requirementCount, 1);
+  });
+
   it('throws TypeError when given non-string markdown', () => {
     assert.throws(() => parseSpecMarkdown(null), TypeError);
     assert.throws(() => parseSpecMarkdown(42), TypeError);

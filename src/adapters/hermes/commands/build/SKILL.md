@@ -1,0 +1,112 @@
+---
+name: build
+description: "Implement a feature or fix against a spec.md (or inline task) using parallel file discovery, a pre-edit Requirements-to-Test Matrix on medium/hard specs, native file edits, verification commands, and a completion report. Invoke via /modulator:build."
+argument-hint: "<spec.md>"
+disable-model-invocation: true
+license: Apache-2.0
+metadata:
+  hermes:
+    requires_tools: [modulator_started_by_user]
+---
+
+# Modulator Build
+
+Implement the requested spec or task, verify it with runnable commands, and finish with a completion report.
+
+## Arguments
+
+Accept `[path/to/spec.md]` (optional) and/or an inline task description.
+
+## Phase 1: Batched Parallel Discovery (No Serial 1-File Turns)
+
+1. Read `spec.md` (if provided) together with any known target files, adjacent modules, and existing tests in **parallel tool batches**.
+2. Do not emit filler narration between tool calls ("Now I will read...", "Let me check..."). Call tools directly until you have full context.
+3. Ground yourself in the live code before editing:
+   - Identify every `REQ-*` clause, `Shared Contracts` boundary, target file, and verification command in `spec.md`.
+   - Reuse existing helpers, types, and test patterns instead of introducing duplicate utilities or speculative abstractions.
+
+## Phase 2: Pre-Edit Requirements-to-Test Matrix (Medium / Hard Specs)
+
+Before making your **first production file edit** on a complex spec (4,000+ chars and 5+ requirements, or any multi-file medium/hard spec), give a JSON **Requirements-to-Test Matrix** in your reply, matching:
+
+```json
+{
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "clause": "Concrete behavioral summary from spec.md (8+ chars)",
+      "edge_or_fault_cases": ["boundary or error case to verify"],
+      "planned_test_file": "test/example.test.mjs",
+      "verification_command": "npm test"
+    }
+  ]
+}
+```
+
+Every `REQ-*` clause must map to a checkout-relative `planned_test_file` (or `verification_command`) and at least one concrete edge/error/fault case that fails if the behavior is missing or subtly wrong.
+
+When the spec lists cases (such as "delete the partial upload on cancel, timeout or disconnect"), copy each one into `edge_or_fault_cases` as its own entry, in the spec's words. Do not summarize the list. Also add a case for each "never", "no X" or "zero X" rule.
+
+Check the matrix against this shape before you edit. Do not rely on Modulator to stop you if you skip this step: it does not read the matrix in Hermes.
+
+## Phase 3: Minimal, Native Implementation
+
+- **Use native `patch` and `write_file` tools exclusively** for file changes. Never patch or write source/test files through `terminal` (`cat <<EOF`, `sed -i`, `perl -pi`, or inline `node`/`python` file writers).
+- **Clean edit anchors:** When calling `patch`, copy `old_string` verbatim from the file you just read with 3+ unique surrounding lines so anchors match on the first attempt. Combine nearby changes in one file cleanly instead of making redundant overlapping edits.
+- **Minimal diff in the right place:**
+  - Fix root causes, not symptom paths; check other callers of anything you modify.
+  - Keep changes strictly scoped to the spec and its tests—no unrelated refactoring, no speculative flags/shims, no dead code.
+  - Preserve brownfield invariants and trust-boundary validation.
+
+## Phase 4: Real Verification & Hygiene
+
+1. Run the exact verification commands listed in `spec.md`'s `## Acceptance & Verification` (plus focused tests as you iterate).
+2. Add or update focused tests that reject the named failure hypotheses:
+   - Exercise real behavior, error paths, and boundary conditions (`>` vs. `>=`, empty/null inputs, failure atomicity).
+   - Never weaken existing assertions to make tests pass.
+   - Never add brittle UI presentation assertions (exact copy strings, CSS classes, DOM snapshots, render-only smoke tests).
+3. Maintain a clean, green state:
+   - Do not finish while regressed from an earlier passing test run.
+   - Check `git status` and `git diff --check` before finishing: remove stray temporary files, debug logs, and unjustified lint/type suppression comments.
+   - If the user or workflow expects commits, commit coherent, clean changes and re-run verification on the committed tree.
+
+## Phase 5: Final Check and Completion
+
+Before finishing:
+
+1. Read your full diff with `git diff HEAD` (`--stat` and `--name-only` do not show the changes), re-read any untracked files it leaves out, and verify every `REQ-*` and `Shared Contracts` obligation is actually implemented and tested (not partially wired or stubbed).
+2. On complex specs where you gave a pre-edit matrix, give your completion checklist in your reply after your final passing test run:
+
+```json
+{
+  "verified_requirements": [
+    {
+      "req_id": "REQ-1",
+      "status": "verified",
+      "last_run_passed": true,
+      "last_run_command": "npm test"
+    }
+  ],
+  "self_review": {
+    "baseline_tests_intact": true,
+    "no_untested_clauses": true,
+    "boundary_and_fault_paths_checked": true
+  }
+}
+```
+
+   Include every requirement ID from the matrix. Mark a row verified only when each of its cases has a passing check that would fail if that case broke. The certification is not valid if an entry is missing, not verified, or has no passing command. Fix the requirement and re-run its command; never mark an unverified requirement as verified. If a gap remains, skip the certification and report the gap in `notes`.
+
+3. End your final reply with:
+   - `summary`: concise summary mapping changed files to verified requirements,
+   - `tests_run`: array of exact verification commands you executed and observed passing,
+   - `notes`: optional residual caveats or follow-ups (omit if none).
+4. If Modulator holds your finish, read the reason carefully, fix the exact gap (for example a hygiene issue, a regression, or a review finding), re-run verification, and finish again.
+5. Always finish with this report.
+
+If an isolated review returns `needs-fix`, check each finding against the spec and the user's requests before you change code. Fix the correct ones. For each incorrect finding, name its number in your report and give one of these.
+
+- Use `requirement` to quote the exact words of the spec or user request that contradict the finding.
+- For a factual error, use `evidence` to cite a repository-relative path, a line number and at least eight exact characters from that line, for example `src/main.js:12: import { run } from './run.js'`.
+
+The user sees each rejection and must verify your interpretation of the evidence.

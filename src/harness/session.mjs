@@ -10,11 +10,11 @@ import { reviewFinishFields } from '../adapters/pi/spawn-review.mjs';
 import { BASH_TOOL, killGroups, runBash } from './bash.mjs';
 import { hangupStopsRun } from '../hangup.mjs';
 import { buildProtocol } from './behavior-protocol.mjs';
-import { changedFiles, compact, compactAt, estimateTokens, isTooLong, noteRequest } from './compaction.mjs';
+import { changedFiles, compact, compactAt, estimateTokens, isTooLong, noteRequest, restoreLedger, savedLedger, worktreeHunks } from './compaction.mjs';
 import { REMINDER_MESSAGE_TYPE } from '../adapters/pi/pi-hooks.mjs';
 import { startModulator } from './modulator.mjs';
 import { REVIEW_PROMPT, splitReport } from './review.mjs';
-import { reminderKey, SESSION_VERSION } from './saved-session.mjs';
+import { reminderKey, secondLookAbstention, SESSION_VERSION } from './saved-session.mjs';
 import { SECOND_LOOK_MARK, runSecondLook } from './second-look.mjs';
 import { WITNESS_REPAIR_MS, createWitnessCheck } from './witness.mjs';
 
@@ -81,14 +81,18 @@ const textOf = message => message.content.filter(block => block.type === 'text')
  * `maxTurns` stops the run after that many new turns. Self-review turns do not count.
  * `secondLook` is the `{ complete, retry, model, thinking }` for one tool-less check by
  * another model after the self-review passes. Its cost counts toward `spend`.
- * `witness` is `{ models, replacesReview }` for an executable check by one or two other models
- * after the finish gates pass. With `replacesReview` an active build has no self-review.
+ * `witness` is `{ models, replacesReview, timeoutMs }` for an executable check by one or two other
+ * models after the finish gates pass. With `replacesReview` an active build has no self-review.
+ * `timeoutMs` limits one search and has a default.
+ * `opinions` names opinion packs. `disabledRules` adds to the project's. `useUserConfig` applies the
+ * model profiles that the user config names.
  */
 export async function runSession({
   role, task, cwd, repoPath = cwd, complete, repairComplete = complete, model, contextWindow = null, mode = 'active', stacks = [],
   retry = request => request(), reviewer = { complete, retry, model, contextWindow }, createFileTools = null,
   stateDir, runDir, signal, spend, startedAt = Date.now(), minutes, reviewDepth = 0, onWarning = () => {},
   saved = null, maxTurns = Infinity, protocol: enableProtocol = false, secondLook = null, witness = null,
+  opinions = [], disabledRules = [], useUserConfig = false,
 }) {
   if (saved) ({ task } = saved);
   if (!isPathOutsideCheckout(runDir, cwd)) throw new Error(`Run directory must be outside the checkout: ${runDir}`);
@@ -110,13 +114,14 @@ export async function runSession({
   if (role !== 'build') witness = null;
   const reviewReplaced = mode === 'active' && Boolean(witness?.replacesReview);
   let settled = null; // The accepted finish that a second look or witness reopened.
-  const earlierSecondLook = saved?.messages.some(({ role: from, content }) => from === 'user' &&
+  let secondLookAbstainedAt = saved?.secondLookAbstainedAt;
+  const earlierSecondLook = secondLookAbstainedAt != null || saved?.messages.some(({ role: from, content }) => from === 'user' &&
     // Shortening the conversation makes it one of several blocks.
     [content].flat().some(block => (block.text ?? block).startsWith?.(SECOND_LOOK_MARK)));
 
   async function reviewRunner({ workspacePath, signal: reviewSignal, reviewDepth: depth, reviewBrief }) {
     const result = await runSession({
-      role: 'review', cwd: workspacePath, repoPath, ...reviewer, mode, stacks, stateDir, spend,
+      role: 'review', cwd: workspacePath, repoPath, ...reviewer, mode, stacks, opinions, disabledRules, useUserConfig, stateDir, spend,
       startedAt, minutes, onWarning, createFileTools, signal: reviewSignal, reviewDepth: depth,
       runDir: join(runDir, `review-${++reviews}`),
       task: [task, reviewBrief && `The builder's own report, not verified:\n\n${reviewBrief}`].filter(Boolean).join('\n\n'),
@@ -130,18 +135,16 @@ export async function runSession({
 
   const reminderCalls = { ...saved?.reminderCalls };
   log({ type: 'session', version: 3, id: sessionId, timestamp: now(), cwd });
-  const { controller, startText, openGates, reviewRequired, canReviewAgain, parentLimits, events, unrestoredChecks, lastReview: restoredReview } = await startModulator({
-    role, mode, cwd, repoPath, stacks, stateDir, scratchDir: join(runDir, 'scratch'), model, sessionId, reviewDepth, reviewRunner, onWarning,
+  const { controller, startText, openGates, reviewRequired, canReviewAgain, parentLimits, events, unrestoredChecks, lastReview: restoredReview, disabledRules: activeDisabledRules } = await startModulator({
+    role, mode, cwd, repoPath, stacks, opinions, disabledRules, useUserConfig, stateDir, scratchDir: join(runDir, 'scratch'), model, sessionId, reviewDepth, reviewRunner, onWarning,
     fileTools: fileTools.length > 0, saved, selfReview: !reviewReplaced,
-    onUserSteer: process.env.PI_MODULATOR_REMINDER_CHANNEL === 'tool_result'
-      ? null
-      : (text, details) => {
-          const message = { role: 'user', content: [{ type: 'text', text }], timestamp: Date.now() };
-          const key = reminderKey(message, messages.at(-1));
-          if (key && details?.call_ids?.length) reminderCalls[key] = details.call_ids;
-          messages.push(message);
-          logMessage(message);
-        },
+    onUserSteer: (text, details) => {
+      const message = { role: 'user', content: [{ type: 'text', text }], timestamp: Date.now() };
+      const key = reminderKey(message, messages.at(-1));
+      if (key && details?.call_ids?.length) reminderCalls[key] = details.call_ids;
+      messages.push(message);
+      logMessage(message);
+    },
     onDelivery: (event, actions, outcomes) => log({ type: 'modulator', timestamp: now(), event: event.type, actions, outcomes }),
   });
   if (parentLimits.max_spend_usd != null) spend.limit = Math.min(spend.limit, parentLimits.max_spend_usd);
@@ -153,7 +156,7 @@ export async function runSession({
   const protocol = enableProtocol && role === 'build' && mode === 'active' ? buildProtocol(task, cwd) : null;
   const remainingMs = () => minutes * 60_000 - (Date.now() - startedAt);
   const witnessCheck = witness && createWitnessCheck({
-    models: witness.models, task, cwd, scratchDir: join(runDir, 'witness'), spend, signal, remainingMs, onWarning,
+    models: witness.models, timeoutMs: witness.timeoutMs, task, cwd, scratchDir: join(runDir, 'witness'), spend, signal, remainingMs, onWarning,
     log: entry => log({ type: 'witness', timestamp: now(), ...entry }),
     whyNotNow() {
       if (mode !== 'active') return `Modulator is in ${mode} mode.`;
@@ -173,8 +176,9 @@ export async function runSession({
   // Only an active run gates on a review.
   let lastReview = mode === 'active' ? withFindings(restoredReview) : null;
   let refused = 0;
-  // The size up to the last reply. Results after it are estimated.
-  let context = saved ? estimateTokens(messages) : 0;
+  // Results and reminders after the last reply are counted separately by contextNow.
+  const endOfLastReply = () => messages.findLastIndex(message => message.role === 'assistant') + 1;
+  let context = saved ? estimateTokens(messages.slice(0, endOfLastReply())) : 0;
   let shortenAt = compactAt(contextWindow);
   let report = '';
   log({ type: 'harness_start', timestamp: now(), run: { role, model, mode, baseSha, system, ...(saved && { earlierTurns }) } });
@@ -194,6 +198,8 @@ export async function runSession({
     const complete = unanswered ? messages.slice(0, -1) : messages;
     writeFileSync(join(runDir, 'session.json'), JSON.stringify({
       version: SESSION_VERSION, startCommit: baseSha, task, messages: complete, ...(events && { events }),
+      secondLookAbstention: secondLookAbstention(baseSha, task, events, secondLookAbstainedAt),
+      ledger: savedLedger(complete[1]),
       ...(Object.keys(reminderCalls).length && { reminderCalls }),
       ...(events && compactedTurns && { compactedTurns }),
     }), { mode: 0o600 });
@@ -270,7 +276,7 @@ export async function runSession({
     const content = [{ type: 'text', text: run.text }];
     const changed = await controller.onToolResult({
       ...event, content, isError, exitCode: run.exitCode, timedOut: run.timedOut, cancelled: run.cancelled,
-      details: { truncation: { truncated: run.truncated } },
+      details: { truncation: { truncated: run.truncated }, retainedFailures: run.retainedFailures },
       // The protocol credits only a diff that the builder saw in full.
       keepText: Boolean(protocol && !isError && !run.truncated && isGitDiffCommand(input.command)),
     });
@@ -304,6 +310,7 @@ export async function runSession({
         const edited = JSON.parse(text);
         const problem = transcriptProblem(edited, calls.map(call => call.id));
         if (problem) throw new Error(problem);
+        restoreLedger(edited[1], savedLedger(messages[1]));
         messages = edited;
         context = estimateTokens(messages);
         note = ' | transcript edit applied';
@@ -345,11 +352,12 @@ export async function runSession({
         ? { model: secondLook.model, status: 'skipped', reason: skipReason, cost_usd: 0 }
         : await runSecondLook({
           secondLook, task, cwd, spend, signal, sessionId: `${sessionId}-second-look`,
-          remainingMs: remainingMs(),
+          remainingMs: remainingMs(), disabledRules: activeDisabledRules,
         });
       secondLookRecord = record;
+      if (record.status === 'abstained') secondLookAbstainedAt = turn;
       log({ type: 'second_look', timestamp: now(), ...record });
-      if (!message) onWarning(`Second look ${record.status}: ${record.reason ?? record.error}`);
+      if (!message && record.status !== 'abstained') onWarning(`Second look ${record.status}: ${record.reason ?? record.error}`);
       if (cancelled()) return null;
       if (message) return reopen(message);
     }
@@ -408,12 +416,18 @@ export async function runSession({
     }
     if (signal.aborted) return null;
     if (attempt.refused) {
-      if (spend.usd >= spend.limit) return null;
+      const reason = attempt.ruleIds?.length ? `${attempt.reason}\n${CHECK_HINT}` : attempt.reason;
+      if (spend.usd >= spend.limit) {
+        // A completed review answered this report. Without its repair prompt,
+        // saveSession drops the report and continue loses the verdict with it.
+        if (attempt.reviewResult?.verdict === 'needs-fix') say(reason);
+        return null;
+      }
       if (attempt.reviewBlocked || (attempt.reviewResult && !['pass', 'needs-fix'].includes(attempt.reviewResult.verdict))) {
         return end('blocked', { reason: `Self-review did not complete: ${attempt.reviewResult?.error ?? attempt.reason}` });
       }
       if (attempt.stopped) return end('blocked', { reason: attempt.reason, findings: lastReview.findings });
-      return refuse(attempt.ruleIds?.length ? `${attempt.reason}\n${CHECK_HINT}` : attempt.reason);
+      return refuse(reason);
     }
     const skipped = attempt.reviewSkipReason ? ` Self-review skipped: ${attempt.reviewSkipReason}.` : '';
     const gates = openGates();
@@ -464,7 +478,7 @@ export async function runSession({
     return reply;
   }
 
-  const contextNow = () => context + estimateTokens(messages.slice(messages.findLastIndex(message => message.role === 'assistant') + 1));
+  const contextNow = () => context + estimateTokens(messages.slice(endOfLastReply()));
 
   /** Replace older steps with a record of them. Returns whether the conversation is shorter now. */
   async function shorten(reason) {
@@ -488,7 +502,11 @@ export async function runSession({
       const key = reminderKey(message, messages[index - 1]);
       if (key && reminderCalls[key]) steerDetails.set(message, { call_ids: reminderCalls[key] });
     }
-    const result = compact(messages, { window, role, note, reminders: steerDetails, changed: changedFiles(cwd, baseSha ?? 'HEAD') });
+    const result = compact(messages, {
+      window, role, note, reminders: steerDetails,
+      changed: changedFiles(cwd, baseSha ?? 'HEAD'),
+      hunks: worktreeHunks(cwd, baseSha ?? 'HEAD'),
+    });
     if (result) {
       ({ messages, tokens: context } = result);
       // A refused request has already started a turn but added no reply.

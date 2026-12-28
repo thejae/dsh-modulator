@@ -1,4 +1,4 @@
-// DeepSeek Harness (`dsh` 0.3.0-rc.4) v2 Adapter core.
+// DeepSeek Harness (`dsh` 0.4.0-rc.1) v2 Adapter core.
 // Conforms to `assertImplementsAdapter` (`getCapabilities`, `applyDecision`) with
 // empirically verified headless capabilities and strict Guarantee 2 fail-closed behavior.
 // Pure Node >=22.19 ESM, zero external dependencies.
@@ -23,12 +23,12 @@ import {
 import { normalizeWindowsStoredPathInMessage } from '../../transforms/store-and-reference.mjs';
 
 export const DSH_ADAPTER_ID = 'dsh';
-export const DSH_ADAPTER_VERSION = '0.3.0-rc.4';
-export const DSH_DISPLAY_NAME = 'DeepSeek Harness (dsh 0.3.0-rc.4) Headless Adapter';
+export const DSH_ADAPTER_VERSION = '0.4.0-rc.1';
+export const DSH_DISPLAY_NAME = 'DeepSeek Harness (dsh 0.4.0-rc.1) Headless Adapter';
 export const DSH_MESSAGE_SOURCE_KIND = 'modulator';
 
 /**
- * Empirically verified headless capability flags for `@deepseek-ai/dsh@0.3.0-rc.4`.
+ * Empirically verified headless capability flags for `@deepseek-ai/dsh@0.4.0-rc.1`.
  * `change_input` and `cancel_observation` are strictly `false`. The host has no review of its own: the
  * plugin runs `isolated_review` in a separate headless process (see `spawn-review.mjs`).
  */
@@ -233,7 +233,7 @@ export function transformOutput({ action, transformDef, cwd, scratchDir, event, 
 }
 
 /**
- * Build a validated `AdapterCapabilities` manifest for DeepSeek Harness (`dsh` 0.3.0-rc.4).
+ * Build a validated `AdapterCapabilities` manifest for DeepSeek Harness (`dsh` 0.4.0-rc.1).
  * Enforces Guarantee 2: refuses to advertise unsupported `dsh` capabilities
  * (`change_input`, `cancel_observation`).
  */
@@ -285,7 +285,7 @@ export function buildDshAdapterCapabilities(overrides = {}) {
         max_tool_refusals_per_session: 5,
         max_finish_refusals_per_session: 3,
         max_refusals_per_unresolved_state: 1,
-        max_review_passes_per_session: 1,
+        max_review_passes_per_session: 2,
         max_review_depth: 1,
         ...(overrides.budgets?.retries ?? {}),
       },

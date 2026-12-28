@@ -16,7 +16,7 @@ On Windows, rules treat Pi's `powershell` tool and DeepSeek Harness's `pwsh` too
   - `.json`: the file does not parse. A file that is complete apart from comments, trailing commas or a byte order mark is not flagged.
   - JavaScript (`.js`, `.mjs`, `.cjs`), TypeScript (`.ts`, `.mts`, `.cts`), Python, Go, Rust and Elixir: the file ends inside a bracket, block, string or comment, or a Python file ends in a statement such as `def run():`. Modulator reads the text without running it and names the line where the open part starts. It says nothing when the cut falls between complete statements, when it cannot read the text with confidence (for example JSX in a `.js` file), when the file is over 256 KiB, or when the file no longer matches what was written. Other syntax errors are not reported. `.jsx`, `.tsx`, CSS, YAML and TOML files are not checked.
   - A later `write` or `edit` that completes the same source file counts as following the message. For `.json`, only a `write` does.
-- `offload-large-output` (`tool_result`, `chat`/`build`/`review`) — requests external storage via `store_and_reference` when output reaches 16 KiB or 300 lines. The adapter must save the full output before replacing it with a reference. In Pi, `read` can open the files stored for the current session although they are outside the checkout, and what it returns from them is not stored again.
+- `offload-large-output` (`tool_result`, `chat`/`build`/`review`, `bash`/`grep`/`find`/`ls`) — requests external storage via `store_and_reference` when shell or search output reaches 16 KiB or 300 lines. Explicit `read` calls are excluded so source files are returned intact up to the host's own read limit. The adapter must save the full output before replacing it with a reference. In Pi, `read` can open the files stored for the current session although they are outside the checkout, and what it returns from them is not stored again.
 - `shell-output-compact` (`tool_result`, `chat`/`build`/`review`) — compacts `bash` output over 8 KiB or 120 lines via `compact_output`, prioritizing diagnostics and the exit code. If both output rules match, offload takes precedence. In a review, `git diff` and `git show` output is not compacted, because the reviewer needs the whole change; offload still applies to it.
 
 ### Build & Review Context and Verification
@@ -46,7 +46,7 @@ The `frontier` [model group](../README.md#model-exclusions) excludes these rules
 - `review-live-probe` (`tool_result`, `review`) — prompts reviewers to run a live command or boundary probe. In Pi, it does not run in a session without a shell tool, such as the isolated `fresh-self-review` session.
 - `triage-findings` (`finish`, `review`, `needs-fix`) — asks reviewers to deduplicate large sets of blocking findings.
 - `trace-test-flaw` (`finish`, `review`, `needs-fix`) — requires tracing production code when findings cite only test files.
-- `fresh-self-review` (`finish`, `build`) — launches an isolated review of unreviewed changes in Pi, [`dsh`](../../docs/adapters/dsh-adapter.md#self-review-of-a-build) and [Hermes](../../docs/adapters/hermes-adapter.md#review-of-a-build), using the build model by default. In Pi, this includes commits made since the session started or switched to `build`; committing reviewed changes does not make them due again. If HEAD also moved to other history after those commits, for example by a merge or rebase, their diff would include other work. Pi then reviews only uncommitted changes and tells you that the commits were not reviewed. Resuming a session or reloading its stacks starts this tracking again. In Pi, the reviewer receives the attached spec, the user's messages, and the builder's report marked as not verified. An unresolved `green-checkpoint`, `diff-hygiene` or stack check prevents it. Pi tells you when a due review was skipped and why, unless you turned reviews off. After a `needs-fix` verdict the builder must fix or reject each blocking finding. It rejects one by quoting a conflicting requirement or citing source code that disproves the finding. Pi shows the user each rejection and marks factual conclusions as unverified. If a finding is neither fixed nor rejected, the build is refused once more and then stops without being accepted. Pi does not review the repair. When one finding is open, any change to the code counts as its fix. When several are open, the builder must list the ones it fixed, and Pi records them as reported, not verified. Committing the code unchanged fixes nothing.
+- `fresh-self-review` (`finish`, `build`) — launches an isolated review of unreviewed changes in Pi, [`dsh`](../../docs/adapters/dsh-adapter.md#self-review-of-a-build) and [Hermes](../../docs/adapters/hermes-adapter.md#review-of-a-build), using the build model by default. In Pi, this includes commits made since the session started or switched to `build`; committing reviewed changes does not make them due again. If HEAD also moved to other history after those commits, for example by a merge or rebase, their diff would include other work. Pi then reviews only uncommitted changes and tells you that the commits were not reviewed. Resuming a session or reloading its stacks starts this tracking again. In Pi, the reviewer receives the attached spec, the user's messages, and the builder's report marked as not verified. An unresolved `green-checkpoint`, `diff-hygiene` or stack check prevents it. Pi tells you when a due review was skipped and why, unless you turned reviews off. After a `needs-fix` verdict the builder must fix or reject each blocking finding. It rejects one by quoting a conflicting requirement or citing source code that disproves the finding. Pi shows the user each rejection and marks factual conclusions as unverified. If a finding is neither fixed nor rejected, the build is refused once more and then stops without being accepted. A build allows up to two automatic review passes per session. A repair or a later edit after a pass can trigger the second review. When one finding is open, any change to the code counts as its fix. When several are open, the builder must list the ones it fixed, and Pi records them as reported, not verified. Committing the code unchanged fixes nothing.
 
 ## Rules that are off by default
 
@@ -89,7 +89,7 @@ Name your repository's own command in the message, as above.
 
 `inspect-diff` is off by default. In a build with automatic review, it makes the builder read its own diff just before `fresh-self-review` gives the same diff to a separate reviewer.
 
-**A build without automatic review therefore has neither check by default.** No rule asks the model to read its diff, and no separate reviewer reads it. This applies to OpenCode and to frontier models in Pi and `dsh`. It also applies when you disable `fresh-self-review` in `disabled_rules`, set `DSH_MODULATOR_DISABLE_RULES=fresh-self-review` in `dsh`, or use `--modulator-no-review`, `MODULATOR_NO_REVIEW=1` or `/modulator review-off` in Pi.
+**A build without automatic review therefore has neither check by default.** No rule asks the model to read its diff, and no separate reviewer reads it. This applies to OpenCode and to frontier models in Pi and `dsh`. It also applies when you disable `fresh-self-review` in `disabled_rules`, or use `--modulator-no-review` or `/modulator review-off` in Pi.
 
 To turn it on, add this rule:
 
@@ -124,7 +124,7 @@ To turn it on, add this rule:
 
 This version runs on every model. To keep the frontier exclusions, add `"model": { "exclude_group": "frontier" }` to `when`. Then [stamp, approve and check the pack](#stamp-and-approve-a-pack).
 
-If `disabled_rules` or `MODULATOR_DISABLE_RULES` names `inspect-diff`, remove it there first, because those settings also turn off a team rule. Otherwise you can leave it in the list; it has no effect while the rule is off.
+If `disabled_rules` names `inspect-diff`, remove it there first, because that setting also turns off a team rule. Otherwise you can leave it in the list; it has no effect while the rule is off.
 
 ## Time limits for commands
 
@@ -173,7 +173,7 @@ If your suite needs longer, replace the rule in `.modulator/pack.json`. For `lim
 
 Then [stamp and approve the pack](#stamp-and-approve-a-pack).
 
-To turn a limit off, add its ID, for example `"limit-test-time"`, to `disabled_rules` in `.modulator/config.json`, or set `MODULATOR_DISABLE_RULES`.
+To turn a limit off, add its ID, for example `"limit-test-time"`, to `disabled_rules` in `.modulator/config.json` or your own config.
 
 ## Stamp and approve a pack
 

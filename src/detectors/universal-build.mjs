@@ -7,6 +7,7 @@ import {
   LOOKUP_TOOLS,
   RE_EDIT_MISMATCH,
   RE_PATH_NOT_FOUND,
+  RE_PI_DUPLICATE_EDIT,
   RE_SHELL_REWRITE,
   SHELL_TOOLS,
   basenamePosix,
@@ -231,7 +232,9 @@ export const UNIVERSAL_BUILD_DETECTORS = Object.freeze([
       if (isCancelledOrTimedOut(event)) return unknownResult();
       if (event.is_error === false) return detectorResult(false);
       if (typeof event.output_excerpt !== 'string') return unknownResult();
-      if (!RE_EDIT_MISMATCH.test(event.output_excerpt)) return detectorResult(false);
+      if (!RE_EDIT_MISMATCH.test(event.output_excerpt) && !RE_PI_DUPLICATE_EDIT.test(event.output_excerpt)) {
+        return detectorResult(false);
+      }
 
       const current = extractCurrentExcerptFact(event);
       return detectorResult(true, current ? { facts: { current } } : {});

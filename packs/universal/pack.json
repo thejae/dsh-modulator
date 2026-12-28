@@ -4,7 +4,7 @@
   "layer": "universal",
   "version": "2.0.0",
   "owner": "pathguided",
-  "digest": "sha256:e4a32ed4ac6030d2241a427165481608f43ba0ae97807318f30b8a99e20d3c6f",
+  "digest": "sha256:730fa494dbabee5ad2fd4168b2245db56d7659136daca89b6a865e74789a29ba",
   "description": "Clean, hint-free universal defaults for chat, build, and review sessions. Provides low-cost recovery and output hygiene in chat, workhorse habit reminders with frontier model exclusions, and verification and gated isolated self-review in build and review.",
   "rules": [
     {
@@ -164,13 +164,19 @@
     {
       "id": "offload-large-output",
       "pack": "universal",
-      "description": "Offload oversized tool outputs outside the repository checkout while preserving errors and a concise pointer.",
+      "description": "Offload oversized shell and search tool outputs outside the repository checkout while preserving errors and a concise pointer.",
       "when": {
         "event": "tool_result",
         "role": [
           "chat",
           "build",
           "review"
+        ],
+        "tool": [
+          "bash",
+          "grep",
+          "find",
+          "ls"
         ],
         "detector": "output_over",
         "params": {
@@ -636,7 +642,7 @@
         "detector": "findings_resolved"
       },
       "limit": {
-        "per_session": 1
+        "per_session": 2
       },
       "tags": [
         "review",

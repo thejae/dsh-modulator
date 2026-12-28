@@ -2,7 +2,7 @@
 // Pure Node >=22.19 ESM, zero external dependencies.
 
 import { readFileSync } from 'node:fs';
-import { dirname, isAbsolute } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkStoreFile, isPathInsideDir, writeFileAtomic } from '../../packs/local-files.mjs';
 import { buildClaudeCodeAdapterCapabilities } from '../claude-code/adapter.mjs';
@@ -25,7 +25,6 @@ export const CURSOR_BUILT_IN_RULES = Object.freeze({
 export const CURSOR_HOST = Object.freeze({
   id: 'cursor',
   name: 'Cursor',
-  envPrefix: 'CURSOR_MODULATOR',
   modelChecks: false,
   disabledAutomaticRules: CURSOR_BUILT_IN_RULES,
   // The `cwd` of a command event is the folder of that command.
@@ -40,6 +39,35 @@ export const buildCursorAdapterCapabilities = (options = {}) =>
 /** The hook program of this checkout. */
 export const HOOK_PATH = fileURLToPath(new URL('./hook.mjs', import.meta.url));
 const isOwn = ({ command } = {}) => /[\\/]adapters[\\/]cursor[\\/]hook\.mjs['"]/.test(command ?? '');
+
+/**
+ * Whether a native `hooks.json` already runs this adapter for this event and matcher value.
+ * A partial configuration can add the Cursor CLI's stop hook while the plugin still observes tools.
+ */
+export function hasOwnHooks(folders, event, value) {
+  return folders.some((folder) => {
+    if (!folder || !isAbsolute(folder)) return false;
+    try {
+      const { hooks } = JSON.parse(readFileSync(join(folder, '.cursor', 'hooks.json'), 'utf8'));
+      return hooks?.[event]?.some((entry) => {
+        if (!entry || (entry.type && entry.type !== 'command') || !isOwn(entry)) return false;
+        const { matcher } = entry;
+        if (!matcher || matcher === '*') return true;
+        try { return new RegExp(matcher).test(value); } catch { return false; }
+      }) ?? false;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/** The `hooks` of a Cursor `hooks.json` or plugin. `program` is the quoted path of the hook program. */
+export function buildCursorHooks(program) {
+  const hook = { command: `node ${program} build`, timeout: 60 };
+  const tools = { ...hook, matcher: `^(${CURSOR_TOOLS.join('|')})$` };
+  // Modulator limits the held finishes itself.
+  return { sessionStart: hook, beforeSubmitPrompt: hook, preToolUse: tools, postToolUse: tools, postToolUseFailure: tools, stop: { ...hook, loop_limit: null } };
+}
 
 /**
  * Add the hooks of this checkout to a Cursor `hooks.json`, and keep the other hooks in the file. Cursor has
@@ -59,12 +87,8 @@ export function writeCursorHooks(file, { hookPath = HOOK_PATH, platform = proces
   }
   if (!config || typeof config.hooks !== 'object' || !config.hooks) throw new Error(`${file} has no "hooks" object`);
   const quoted = platform === 'win32' ? `"${hookPath}"` : `'${hookPath.replaceAll("'", `'\\''`)}'`;
-  const hook = { command: `node ${quoted} build`, timeout: 60 };
-  const tools = { ...hook, matcher: `^(${CURSOR_TOOLS.join('|')})$` };
-  // Modulator limits the held finishes itself.
-  const own = { sessionStart: hook, beforeSubmitPrompt: hook, preToolUse: tools, postToolUse: tools, postToolUseFailure: tools, stop: { ...hook, loop_limit: null } };
   const hooks = { ...config.hooks };
-  for (const [event, entry] of Object.entries(own)) {
+  for (const [event, entry] of Object.entries(buildCursorHooks(quoted))) {
     hooks[event] = [...(hooks[event] ?? []).filter((item) => !isOwn(item)), entry];
   }
   writeFileAtomic(file, `${JSON.stringify({ ...config, hooks }, null, 2)}\n`);

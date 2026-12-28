@@ -1,13 +1,16 @@
 // The checks that a project's own files show, for the start facts of a build or review.
 // Reads a few files with a size limit and runs nothing, so it cannot tell whether a tool is installed.
 // The text is part of the system prompt: the same files must always give the same text.
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { pythonProject } from './python-project.mjs';
 
 const TIME_LIMIT_MS = 400;
 const MAX_FILE_BYTES = 256 * 1024;
 const MAX_NAMES = 6; // Per file.
+const MAX_WORKSPACE_PACKAGES = 12;
+const RE_SAFE_WORKSPACE_SEG = /^[\w.-]+$/;
+const RE_SAFE_WORKSPACE_PATTERN = /^[\w.-]+(?:\/[\w.-]+)*(?:\/\*)?$/;
 const FIRST = ['test', 'typecheck', 'type-check', 'check', 'lint', 'build'];
 const CHECK_WORDS = new Set(['test', 'tests', 'typecheck', 'tsc', 'check', 'checks', 'lint', 'eslint', 'verify', 'validate', 'precommit', 'ci']);
 // `lint:fix` changes files, `test:watch` does not end, and `check:deploy` is not for a build to try.
@@ -91,6 +94,98 @@ function foldersUp(cwd) {
   return folders;
 }
 
+function workspacePatterns(manifest) {
+  const raw = Array.isArray(manifest?.workspaces)
+    ? manifest.workspaces
+    : Array.isArray(manifest?.workspaces?.packages)
+      ? manifest.workspaces.packages
+      : [];
+  return raw
+    .filter(item => typeof item === 'string')
+    .map(item => item.trim().replace(/^\.\//, '').replace(/\/+$/, ''))
+    .filter(item => item && !item.includes('..') && RE_SAFE_WORKSPACE_PATTERN.test(item));
+}
+
+function listWorkspacePackageDirs(rootFolder, patterns) {
+  const dirs = new Set();
+  for (const pattern of patterns) {
+    if (dirs.size >= MAX_WORKSPACE_PACKAGES) break;
+    if (pattern.endsWith('/*')) {
+      const parentRel = pattern.slice(0, -2);
+      const parentAbs = join(rootFolder, parentRel);
+      let entries;
+      try {
+        entries = readdirSync(parentAbs, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        if (dirs.size >= MAX_WORKSPACE_PACKAGES) break;
+        if (!entry.isDirectory() || entry.name.startsWith('.') || !RE_SAFE_WORKSPACE_SEG.test(entry.name)) continue;
+        const rel = `${parentRel}/${entry.name}`;
+        if (existsSync(join(rootFolder, rel, 'package.json'))) dirs.add(rel);
+      }
+    } else if (existsSync(join(rootFolder, pattern, 'package.json'))) {
+      dirs.add(pattern);
+    }
+  }
+  return [...dirs].sort();
+}
+
+function workspacePackageLines(rootFolder, rootManifest, read, deadline) {
+  const patterns = workspacePatterns(rootManifest);
+  if (!patterns.length) return [];
+  const pkgDirs = listWorkspacePackageDirs(rootFolder, patterns);
+  if (!pkgDirs.length) return [];
+
+  const pkgs = [];
+  const dirByName = new Map();
+  for (const relDir of pkgDirs) {
+    if (performance.now() > deadline) return null;
+    const raw = read(join(rootFolder, relDir), 'package.json');
+    const manifest = parseManifest(raw);
+    if (!manifest) continue;
+    const checks = packageScripts(raw);
+    const name = typeof manifest.name === 'string' && manifest.name.trim() ? manifest.name.trim() : null;
+    const deps = new Set([
+      ...Object.keys(manifest.dependencies && typeof manifest.dependencies === 'object' ? manifest.dependencies : {}),
+      ...Object.keys(manifest.devDependencies && typeof manifest.devDependencies === 'object' ? manifest.devDependencies : {}),
+      ...Object.keys(manifest.peerDependencies && typeof manifest.peerDependencies === 'object' ? manifest.peerDependencies : {}),
+    ]);
+    pkgs.push({ relDir, name, checks, deps });
+    if (name) dirByName.set(name, relDir);
+  }
+
+  // Compute direct + transitive reverse dependencies (`rdeps`) within the workspace.
+  const directRdeps = new Map(pkgs.map(p => [p.relDir, new Set()]));
+  for (const p of pkgs) {
+    for (const depName of p.deps) {
+      const targetDir = dirByName.get(depName);
+      if (targetDir && targetDir !== p.relDir) directRdeps.get(targetDir).add(p.relDir);
+    }
+  }
+
+  const lines = [];
+  for (const p of pkgs) {
+    if (!p.checks) continue;
+    const visited = new Set();
+    const queue = [...(directRdeps.get(p.relDir) ?? [])];
+    while (queue.length) {
+      const next = queue.shift();
+      if (visited.has(next)) continue;
+      visited.add(next);
+      for (const upstream of directRdeps.get(next) ?? []) {
+        if (!visited.has(upstream)) queue.push(upstream);
+      }
+    }
+    const rdeps = [...visited].sort();
+    const rdepSuffix = rdeps.length ? ` (rdeps: ${rdeps.slice(0, 4).join(', ')}${rdeps.length > 4 ? ` +${rdeps.length - 4}` : ''})` : '';
+    lines.push(`\n${p.relDir} scripts: ${p.checks}${rdepSuffix}`);
+  }
+  return lines;
+}
+
 /**
  * List the checks as text of at most `maxBytes`, or '' if there are none. Each kind of file counts once: the
  * nearest one with a check, looking from `cwd` up to the root of the checkout. `readFile(root, path, maxBytes)`
@@ -135,5 +230,22 @@ export function describeChecks(cwd, readFile, { maxBytes, timeLimitMs = TIME_LIM
       break;
     }
   }
+
+  // When invoked at a workspace root whose package.json declares `workspaces`, also list
+  // sub-package check scripts and transitive reverse dependencies within remaining `maxBytes`.
+  if (folders.length === 1) {
+    const rootManifest = parseManifest(read(folders[0], 'package.json'));
+    if (rootManifest) {
+      const wsLines = workspacePackageLines(folders[0], rootManifest, read, deadline);
+      if (wsLines === null) return '';
+      for (const line of wsLines) {
+        if (Buffer.byteLength(text + line) <= maxBytes) {
+          text += line;
+          listed = true;
+        }
+      }
+    }
+  }
+
   return listed && performance.now() <= deadline ? text : '';
 }

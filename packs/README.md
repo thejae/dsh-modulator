@@ -63,7 +63,7 @@ Follow a rule from the [file operation](../docs/stack-explain.md) to the [failed
 
 ### Optional Git guidance
 
-Select [`git`](stack/git/pack.json) explicitly, for example with `MODULATOR_STACK=go,git`. Include the other stacks you want because an explicit selection replaces automatic detection. Simply working in a Git checkout leaves this pack off.
+Select [`git`](stack/git/pack.json) explicitly, for example with `"extra_stacks": ["git"]` in `.modulator/config.json`, which adds it to the detected stacks. Simply working in a Git checkout leaves this pack off.
 
 The [Git guide](stack/git/README.md) covers unresolved conflicts, mixed staged and unstaged work, changes present at build start, cleanup previews and rejected pushes. Each reminder uses evidence from a particular command result. The pack runs no commands and leaves decisions about ownership, integration and authorization to the user and project.
 

@@ -1,18 +1,21 @@
-// Run only this package's extension in the isolated copy. The child gets
-// file inspection and a fixed Git query instead of an arbitrary shell.
+// The extra model calls of the Pi adapter. A review runs in this process as a second Pi session that
+// loads only this package's extension and works in the isolated copy. It gets file inspection and a
+// fixed Git query instead of an arbitrary shell. The second look runs in this process too. Only the witness
+// check of dsh and Claude Code still starts `pi`, through `runPiOnce`.
 import { spawn } from 'node:child_process';
+import { createUsageCounter, openModelRuntime, resolveSessionModel, runInProcessSession } from './in-process-session.mjs';
 import { clipFindingText, clipText, findingDetails } from './isolated-review.mjs';
 import { isPathOutsideCheckout } from './observations.mjs';
 import { spawnPi, stopPi } from './pi-process.mjs';
+import { REVIEW_AUDIT_GUIDE } from '../../harness/review.mjs';
 import {
-  SECOND_LOOK_MAX_CHARS, SECOND_LOOK_TIMEOUT_MS, formatSecondLookMessage, parseSecondLookPicks, specSections,
+  SECOND_LOOK_MAX_CHARS, SECOND_LOOK_TIMEOUT_MS, extractInterfaceCone, formatSecondLookMessage, parseSecondLookPicks, specSections,
 } from '../../harness/second-look.mjs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { fileURLToPath } from 'node:url';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { resolveWorkloadThinking } from '../../config/family-policy.mjs';
 
-const extension = fileURLToPath(new URL('../../../extensions/modulator.ts', import.meta.url));
 export const REVIEW_TOOLS = ['read', 'grep', 'find', 'ls', 'modulator_review_diff', 'modulator_complete_review'];
 
 // Bounds one result, so that a very large diff cannot fill the reviewer's context.
@@ -30,9 +33,12 @@ export async function reviewDiff(cwd, offset = 0) {
     }
     length += chunk.length;
   }
+  // A parent's Git directory or index would redirect these reads to its checkout.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+  env.GIT_OPTIONAL_LOCKS = '0';
   function git(...args) {
     return new Promise((resolve, reject) => {
-      const child = spawn('git', args, { cwd, timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'] });
+      const child = spawn('git', args, { cwd, env, timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'] });
       child.stdout.setEncoding('utf8').on('data', append);
       child.stdout.once('error', reject);
       child.once('error', reject);
@@ -157,20 +163,20 @@ export function splitThinking(reference) {
 }
 
 /** Model and thinking level of an extra check. Without its own level it uses the build's (adjusted by workload policy when set), and never more than `high`. */
-export function extraCheckModel(reference, buildThinking = null, { workload = null, env = process.env } = {}) {
+export function extraCheckModel(reference, buildThinking = null, { workload = null } = {}) {
   const { model, thinking } = splitThinking(reference);
   const resolved = workload
-    ? resolveWorkloadThinking(model, workload, buildThinking, { env, explicitThinking: thinking }).thinking
+    ? resolveWorkloadThinking(model, workload, buildThinking, { explicitThinking: thinking }).thinking
     : (thinking ?? buildThinking);
   return { model, thinking: ['xhigh', 'max'].includes(resolved) ? 'high' : resolved };
 }
 
 /**
  * Run Pi once with `input` as its prompt, and pass each finished message to `onMessage`.
- * Resolves to `{ code, reason, stderr, usage }`, or to `{ launchError }`. Never rejects.
- * `stopLeftovers` also ends the commands that Pi started and left running.
+ * Resolves to `{ code, reason, stderr, usage }`, or to `{ launchError }`. Never rejects. The commands
+ * that Pi started and left running are stopped when it exits.
  */
-export function runPiOnce(args, { cwd, env, input, signal, onMessage, stopLeftovers = false }) {
+export function runPiOnce(args, { cwd, env, input, signal, onMessage }) {
   return new Promise(resolve => {
     let child;
     try {
@@ -187,24 +193,14 @@ export function runPiOnce(args, { cwd, env, input, signal, onMessage, stopLeftov
     const abort = () => stopPi(child);
     signal?.addEventListener('abort', abort, { once: true });
     let stderr = '';
-    let usage;
+    const usage = createUsageCounter();
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
     lines.on('line', line => {
       let event;
       try { event = JSON.parse(line); } catch { return; }
       if (event?.type !== 'message_end') return;
       const msg = event.message;
-      if (msg?.role === 'assistant') {
-        const u = msg.usage ?? {};
-        usage ??= { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, spend_usd: 0 };
-        usage.input_tokens += Number(u.input_tokens ?? u.input) || 0;
-        usage.output_tokens += Number(u.output_tokens ?? u.output) || 0;
-        usage.cache_read_tokens += Number(u.cache_read_tokens ?? u.cacheRead) || 0;
-        usage.cache_write_tokens += Number(u.cache_write_tokens ?? u.cacheWrite) || 0;
-        const spend = u.spend_usd ?? u.cost?.total;
-        if (usage.spend_usd !== null && Number.isFinite(spend) && spend >= 0) usage.spend_usd += spend;
-        else usage.spend_usd = null;
-      }
+      if (msg?.role === 'assistant') usage.add(msg);
       onMessage(msg);
     });
     child.stderr.setEncoding('utf8');
@@ -213,76 +209,125 @@ export function runPiOnce(args, { cwd, env, input, signal, onMessage, stopLeftov
       signal?.removeEventListener('abort', abort);
       resolve({ launchError: error.message });
     });
-    if (stopLeftovers) child.once('exit', () => stopPi(child));
+    child.once('exit', () => stopPi(child));
     child.once('close', (code, reason) => {
       signal?.removeEventListener('abort', abort);
-      resolve({ code, reason, stderr: stderr.trim(), usage });
+      resolve({ code, reason, stderr: stderr.trim(), usage: usage.total() });
     });
   });
 }
 
+/**
+ * Run an extra session with the model that `reference` names, on the model runtime of the calling
+ * session. `host` has `piAgent`, the Pi package of that session, its `modelRegistry` and its
+ * `currentModel`. Resolves as `runInProcessSession` does. Never rejects.
+ */
+async function runOnHost({ piAgent, modelRegistry, currentModel }, reference, options) {
+  let runtime;
+  try {
+    runtime = await openModelRuntime(piAgent, modelRegistry);
+    const { modelRuntime } = runtime;
+    const { model, error } = resolveSessionModel({ piAgent, modelRuntime, reference, current: currentModel });
+    if (error) return { error };
+    return await runInProcessSession({ ...options, piAgent, modelRuntime, model });
+  } catch (error) {
+    return { error: error.message };
+  } finally {
+    await runtime?.close();
+  }
+}
+
+/**
+ * Review the isolated copy at `workspacePath` in a new session. `createExtension(options)` returns the
+ * extension of that session, which takes its settings from `options` only. See `runOnHost` for the rest.
+ *
+ * After Pi finishes its own retries, restart a transiently failed review once if budget remains.
+ */
 export async function runPiSubsessionReview(params) {
+  const { signal, piAi, maxSpendUsd, retryDelayMs = 10_000 } = params;
+  const first = await reviewOnce(params);
+  const { failedMessage, ...result } = first;
+  if (!failedMessage || signal?.aborted || !piAi) return result;
+  if (Number.isFinite(maxSpendUsd) && result.usage?.spend_usd >= maxSpendUsd) return result;
+  // Pi handles context overflow separately, even when the error also matches a transient pattern.
+  if (piAi.isContextOverflow(failedMessage) || !piAi.isRetryableAssistantError(failedMessage)) return result;
+  const cancelled = await sleep(retryDelayMs, false, { signal }).catch(() => true);
+  if (cancelled) return { ...result, verdict: 'cancelled', error: 'Isolated review cancelled' };
+  const { failedMessage: _, ...second } = await reviewOnce({
+    ...params, onUsage: usage => params.onUsage?.(addUsage(result.usage, usage)),
+  });
+  const usage = addUsage(result.usage, second.usage);
+  return usage ? { ...second, usage } : second;
+}
+
+/** The usage of both. A price that one of them does not know makes the total unknown. */
+function addUsage(a, b) {
+  if (!a || !b) return a ?? b;
+  return Object.fromEntries(Object.keys(a).map(key => [key, a[key] === null || b[key] === null ? null : a[key] + b[key]]));
+}
+
+async function reviewOnce(params) {
   const { signal, workspacePath, model, thinking, reviewDepth, task, reviewBrief, prompt } = params;
   const cancelled = { verdict: 'cancelled', findings: [], error: 'Isolated review cancelled' };
   if (signal?.aborted) return cancelled;
   if (!model || model === 'unknown-model') {
     return { verdict: 'failed', findings: [], error: 'Missing builder model' };
   }
-  const args = [
-    '--mode', 'json', '--no-session', '--no-approve', '--no-extensions', '-e', extension,
-    '--no-mcp', '--no-skills', '--no-prompt-templates', '--no-themes', '--no-context-files',
-    '--tools', REVIEW_TOOLS.join(','), '--modulator-role', 'review', '--modulator-no-review',
-    '--modulator-mode', 'active', '--model', model,
-    ...(thinking ? ['--thinking', thinking] : []), '-p',
-  ];
   const request = prompt === '[unavailable]' ? null : prompt; // The shipped rule without a build report.
   const input = [
     'Review the changes in this isolated workspace. Use modulator_review_diff for status and diff, then inspect files and callers.',
     task && 'Judge whether the change does what the user asked, given below, and what it breaks. Do not ask for a change that contradicts it.',
+    REVIEW_AUDIT_GUIDE,
     'Submit modulator_complete_review or return only JSON with verdict (pass or needs-fix), findings (array), and summary.',
     params.omittedLinks?.length &&
       `These untracked links lead outside the project or to a missing target, so this copy leaves them out: ${params.omittedLinks.map(path => JSON.stringify(path)).join(', ')}`,
     task, reviewBrief, request !== reviewBrief ? request : null,
   ].filter(Boolean).join('\n\n');
-  const env = { ...process.env };
-  // A parent's Git directory or index would redirect probes to its checkout.
-  // Rules the user turned off stay off in the review.
-  for (const key of Object.keys(env)) {
-    if (key === 'PI_MODULATOR_DISABLE_RULES') continue;
-    if (key.startsWith('GIT_') || key.startsWith('PI_MODULATOR_') || key === 'MODULATOR_SHADOW') delete env[key];
-  }
+  // The reviewer's settings. The builder shares this process, so process.env stays as it is.
+  // A parent's Git directory or index would redirect probes to its checkout, and a study
+  // variable would make the review a part of the study.
+  const env = Object.fromEntries(Object.entries(process.env)
+    .filter(([key]) => !key.startsWith('GIT_') && !key.startsWith('PI_MODULATOR_')));
+  Object.assign(env, {
+    MODULATOR_ROLE: 'review', MODULATOR_MODE: 'active', MODULATOR_REVIEW_DEPTH: String(reviewDepth),
+    // It does not read the user config again, because the check that this file is outside the
+    // project would look at the copy instead. What the build read from it is passed below.
+    MODULATOR_USER_CONFIG: '',
+  });
   // The reviewer checks these folders against its copy, so it would accept one
   // inside the project and change the project under review. Such a folder moves
   // next to the copy, which is deleted after the review.
   const outsideProject = (dir, name) =>
     isPathOutsideCheckout(dir, params.projectRoot) ? dir : join(params.containerPath, name);
-  if (env.MODULATOR_EVENTS_DIR?.trim()) {
-    env.MODULATOR_EVENTS_DIR = outsideProject(env.MODULATOR_EVENTS_DIR.trim(), 'events');
-  }
-  Object.assign(env, {
-    PI_MODULATOR_ENGINE: 'v2', PI_MODULATOR_ROLE: 'review',
-    PI_MODULATOR_NO_REVIEW: '1', PI_MODULATOR_REVIEW_DEPTH: String(reviewDepth),
-    PI_MODULATOR_STATE_DIR: outsideProject(params.stateDir, 'state'),
-    PI_MODULATOR_RECORDS_DIR: outsideProject(params.recordsDir, 'records'),
-  });
+  const options = {
+    env,
+    noReview: true,
+    // Rules the user turned off stay off in the review.
+    disabledRules: params.disabledRules ?? [],
+    modelProfiles: params.modelProfiles ?? [],
+    stateDir: outsideProject(params.stateDir, 'state'),
+    recordsDir: outsideProject(params.recordsDir, 'records'),
+    eventsDir: params.eventsDir ? outsideProject(params.eventsDir, 'events') : null,
+  };
 
   let verdict = null;
   let usedTool = false;
-  const { launchError, code, reason, stderr, usage } = await runPiOnce(args, {
-    cwd: workspacePath, env, input, signal,
+  const { error, usage, failedMessage } = await runOnHost(params, model, {
+    cwd: workspacePath, thinking, tools: REVIEW_TOOLS, extensionFactories: [params.createExtension(options)],
+    input, signal, onUsage: params.onUsage,
     onMessage(msg) {
+      // A failed request is not a reply, so it does not take back an accepted verdict.
+      if (verdict && msg?.role === 'assistant' && ['error', 'aborted'].includes(msg.stopReason)) return;
       if (msg?.role === 'toolResult' && msg.toolName === 'modulator_complete_review') usedTool = true;
       // After a refused completion, only a successful resubmission may pass.
       verdict = usedTool && msg?.role !== 'toolResult' ? null : parseReviewVerdict(msg);
     },
   });
-  if (launchError !== undefined) {
-    return { verdict: 'failed', findings: [], error: 'Failed to launch Pi review: ' + launchError };
-  }
-  if (signal?.aborted) return cancelled;
-  const result = code === 0 && verdict ? verdict : {
+  if (signal?.aborted) return usage ? { ...cancelled, usage } : cancelled;
+  const result = verdict ?? {
     verdict: 'failed', findings: [],
-    error: code === 0 ? 'Missing valid final review verdict' : `Pi review exited (${code ?? reason}) ${stderr}`,
+    error: error ? `Pi review failed: ${error}` : 'Missing valid final review verdict',
+    ...(failedMessage && { failedMessage }),
   };
   return usage ? { ...result, usage } : result;
 }
@@ -382,40 +427,45 @@ export async function readChange(root, { baseSha = null, maxChars = SECOND_LOOK_
  * The one prompt of a second look. With at least three headings in the attached spec, the model
  * names sections of it. Otherwise it names requirements from the task, which holds the user's messages.
  */
-function secondLookPrompt({ spec, task, diff }) {
+function secondLookPrompt({ spec, task, diff, interfaceCone = '' }) {
   const sections = specSections(spec);
   const bySection = sections.length >= 3;
   const source = bySection ? 'specification' : 'task';
+  const cone = typeof interfaceCone === 'string' ? interfaceCone.trim() : '';
+  const coneNote = cone
+    ? ' A deterministic 1-hop `<interface_cone>` slice of untouched callers and imported helpers is included after `<change>`; audit `<change>` against both the rules and those caller/dependency contracts.'
+    : '';
   return {
     mode: bySection ? 'sections' : 'requirements',
     prompt: [
-      `Below are a ${source} and an engineer's change that implements it. The change has already passed initial checks, so focus only on subtle or combined requirements that may still be broken.`,
+      `Below are a ${source} and an engineer's change that implements it. The change has already passed initial checks, so focus only on subtle or combined requirements that may still be broken.${coneNote}`,
       'You have no tools and cannot open files. Everything you need is below, so answer in this one reply.',
       ...(bySection ? [
-        'Choose the 3 sections of the specification whose rules this change most likely still breaks. Read the code carefully against the rules, including exact values, error paths, and how rules combine. Do not choose a section only because it is long or important. Copy each title exactly from this list:',
+        'Choose 0 to 3 sections of the specification whose rules this change clearly still breaks. Read the code carefully against the rules, including exact values, error paths, caller/dependency contracts, and how rules combine. Do not choose a section only because it is long or important. If no rule violation is evidenced by the code below, abstain with {"sections":[]} rather than guessing. Copy each title exactly from this list:',
         sections.map(section => `- ${section}`).join('\n'),
-        'Reply with JSON only, most likely first: {"sections":[{"title":"...","rule":"the rule most likely broken","why":"what in the code may break it"}]}',
+        'Reply with JSON only, most likely first: {"sections":[{"title":"...","rule":"the rule most likely broken","why":"what in the code may break it"}]} or {"sections":[]}',
       ] : [
-        'Choose the 1 to 3 requirements or behaviors in the task that this change most likely still breaks. Read the code carefully against the task, including exact values, error paths, and how requirements combine. Do not choose a requirement only because it is long or important. Quote each requirement from the task as closely as you can.',
-        'Reply with JSON only, most likely first: {"requirements":[{"requirement":"...","why":"what in the code may break it"}]}',
+        'Choose 0 to 3 requirements or behaviors in the task that this change clearly still breaks. Read the code carefully against the task, including exact values, error paths, caller/dependency contracts, and how requirements combine. Do not choose a requirement only because it is long or important. If no requirement violation is evidenced by the code below, abstain with {"requirements":[]} rather than guessing. Quote each requirement from the task as closely as you can.',
+        'Reply with JSON only, most likely first: {"requirements":[{"requirement":"...","why":"what in the code may break it"}]} or {"requirements":[]}',
       ]),
       `<task>\n${task}\n</task>`,
       `<change>\n${diff}\n</change>`,
+      cone ? `<interface_cone>\n${cone}\n</interface_cone>` : '',
       'Now reply once with the JSON described at the top, and nothing after it.',
-    ].join('\n\n'),
+    ].filter(Boolean).join('\n\n'),
   };
 }
 
 /**
  * Ask another model once, without tools, where a change that passed its review most likely still
  * breaks the task. Resolves to `{ message, picks }` for the builder or to `{ skipped }` with the
- * reason, both with `usage` if a request was made. Never rejects.
+ * reason, both with `usage` if a request was made. Never rejects. See `runOnHost` for `host`.
  */
 export async function runPiSecondLook({
   root, baseSha = null, model: reference, thinking: buildThinking = null, spec = null, task = '',
-  remainingMs = Infinity, signal = null, env = process.env,
+  remainingMs = Infinity, signal = null, disabledRules = [], ...host
 }) {
-  const { model, thinking } = extraCheckModel(reference, buildThinking, { workload: 'second_look', env });
+  const { model, thinking } = extraCheckModel(reference, buildThinking, { workload: 'second_look' });
   if (!task.trim()) return { skipped: 'there is no spec and no user message to compare the change with' };
   const timeoutMs = Math.floor(Math.min(SECOND_LOOK_TIMEOUT_MS, remainingMs));
   if (!(timeoutMs > 0)) return { skipped: 'the time limit was reached' };
@@ -428,26 +478,24 @@ export async function runPiSecondLook({
     limit.throwIfAborted();
     const diff = await readChange(root, { baseSha, maxChars: SECOND_LOOK_MAX_CHARS - task.length, signal: limit });
     if (!diff.trim()) return { skipped: 'there is no change to look at' };
-    request = secondLookPrompt({ spec, task, diff });
+    const interfaceCone = extractInterfaceCone(root, diff, { disabledRules });
+    request = secondLookPrompt({ spec, task, diff, interfaceCone });
   } catch (error) {
     return { skipped: limit.aborted ? stopped() : error.message };
   }
 
   let picks = null;
-  const { launchError, code, reason, stderr, usage } = await runPiOnce([
-    '--mode', 'json', '--no-session', '--no-approve', '--no-extensions', '--no-mcp', '--no-skills',
-    '--no-prompt-templates', '--no-themes', '--no-context-files', '--no-tools', '--model', model,
-    ...(thinking ? ['--thinking', thinking] : []), '-p',
-  ], {
-    cwd: root, input: request.prompt, signal: limit,
+  // A session without tools keeps Pi's system prompt and retries a failed request.
+  const { error, usage } = await runOnHost(host, model, {
+    cwd: root, thinking, tools: [], input: request.prompt, signal: limit,
     onMessage(message) {
       if (message?.role === 'assistant') picks = parseSecondLookPicks(message, request.mode);
     },
   });
   const spent = usage ? { usage } : {};
   if (limit.aborted) return { skipped: stopped(), ...spent };
-  if (launchError !== undefined) return { skipped: `Pi did not start: ${launchError}`, ...spent };
-  if (code !== 0) return { skipped: `Pi exited (${code ?? reason}) ${stderr}`.trim(), ...spent };
-  if (!picks) return { skipped: `the reply named no ${request.mode}`, ...spent };
+  if (picks === null && error) return { skipped: `the request failed: ${error}`, ...spent };
+  if (picks === null) return { skipped: `the reply named no ${request.mode}`, ...spent };
+  if (picks.length === 0) return { model, mode: request.mode, picks: [], abstained: true, ...spent };
   return { model, mode: request.mode, picks, message: formatSecondLookMessage({ model, mode: request.mode, picks }), ...spent };
 }

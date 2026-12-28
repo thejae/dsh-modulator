@@ -12,7 +12,6 @@ export const KILO_BUILT_IN_RULES = Object.freeze(Object.fromEntries(Object.keys(
 
 export const KILO_HOST = Object.freeze({
   name: 'Kilo Code',
-  envPrefix: 'KILO_MODULATOR',
   adapter_id: 'kilo',
   display_name: 'Kilo Code Adapter',
   capabilities: OPENCODE_VERIFIED_CAPABILITIES,

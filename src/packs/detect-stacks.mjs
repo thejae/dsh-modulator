@@ -1,5 +1,7 @@
 // Find the bundled stack packs that match a project's files.
-import { posix } from 'node:path';
+import { opendirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, posix, resolve } from 'node:path';
 import { bazelFiles, valdiBuild } from '../adapters/web-signals.mjs';
 import { gradleLaunchers, gradleProject, ruffConfigs, ruffProject } from '../adapters/build-tool-signals.mjs';
 import { tailwindProject } from '../adapters/tailwind-signals.mjs';
@@ -21,7 +23,10 @@ const NAMES = [
   'manage.py', 'requirements.txt', 'Gemfile', 'gems.rb',
   ...gradleLaunchers, ...ruffConfigs, 'pytest.ini', 'setup.cfg', 'tox.ini', 'mypy.ini', '.mypy.ini',
 ];
-const MAX_FOLDERS_DOWN = 3; // Reaches apps/web/assets in a Phoenix umbrella project.
+const MAX_FOLDERS_DOWN = 4; // Reaches services/api/src/worker in a large monorepo.
+// Without Git, folders are read one by one, so look at less.
+const MAX_WALK_FOLDERS_DOWN = 3;
+const MAX_WALK_ENTRIES = 400;
 const MAX_FILES_PER_NAME = 200;
 const SHARED_MANIFESTS = new Set(['package.json', 'pyproject.toml', 'setup.cfg']);
 const MAX_SHARED_MANIFEST_BYTES = 4 * 1024 * 1024;
@@ -29,6 +34,9 @@ const MAX_SHARED_MANIFEST_BYTES = 4 * 1024 * 1024;
 const SKIPPED_FOLDERS = new Set([
   'node_modules', 'deps', '_build', 'vendor', 'test', 'tests', 'fixtures', '__fixtures__', 'examples',
 ]);
+
+// Output and environments that Git does not list.
+const UNTRACKED_FOLDERS = new Set(['dist', 'build', 'out', 'target', 'coverage', 'venv', 'env', '__pycache__', 'site-packages']);
 
 // Match the source scope in stack-signals and framework-context. Filter
 // these directories before the candidate limit so generated packages and
@@ -49,8 +57,45 @@ function listTracked(root) {
   try {
     return runGit(root, ['ls-files', '-z', '--', ...patterns]).split('\0').filter(Boolean);
   } catch {
-    return []; // Not a Git checkout. The root files still count.
+    return listFolders(root); // Not a Git checkout.
   }
+}
+
+/** The same files without Git, nearest folders first. Skips hidden folders, links and folders that Git users ignore. */
+function listFolders(root) {
+  if (resolve(root) === homedir()) return []; // Its folders are separate projects.
+  const wanted = new Set(NAMES);
+  const found = [];
+  let entries = 0;
+  let folders = [''];
+  for (let depth = 0; depth <= MAX_WALK_FOLDERS_DOWN && folders.length; depth += 1) {
+    const next = [];
+    for (const folder of folders) {
+      const children = [];
+      try {
+        const dir = opendirSync(join(root, folder));
+        try {
+          while (entries < MAX_WALK_ENTRIES) {
+            const child = dir.readSync();
+            if (!child) break;
+            children.push(child);
+            entries += 1;
+          }
+        } finally {
+          dir.closeSync();
+        }
+      } catch { /* The directory may be unreadable or removed. */ }
+      for (const child of children.sort((a, b) => (a.name < b.name ? -1 : 1))) {
+        const path = posix.join(folder, child.name);
+        if (child.isDirectory()) {
+          if (!child.name.startsWith('.') && !SKIPPED_FOLDERS.has(child.name) && !UNTRACKED_FOLDERS.has(child.name)) next.push(path);
+        } else if (child.name.endsWith('.tf') || (folder && wanted.has(child.name))) found.push(path);
+      }
+      if (entries === MAX_WALK_ENTRIES) return found;
+    }
+    folders = next;
+  }
+  return found;
 }
 
 // Share bounded reads across checks only within this discovery. Keep the
@@ -77,7 +122,8 @@ function manifestReader(root) {
 
 /**
  * Name each stack the project uses and the file that shows it, nearest to the root first.
- * Looks at the root folder and at tracked files up to three folders down.
+ * Looks at the root folder and at tracked files up to four folders down, or without Git at a limited number of
+ * files up to three folders down.
  *
  * @param {string} root
  * @param {{absPath:string, input:object}} [currentEdit] A completed native edit in a per-event hook.

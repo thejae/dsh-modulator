@@ -20,11 +20,13 @@ export const OMP_BUILT_IN_RULES = Object.freeze({
 export const OMP_HOST = Object.freeze({
   id: 'omp',
   name: 'omp',
-  envPrefix: 'OMP_MODULATOR',
   modelChecks: false,
   disabledAutomaticRules: OMP_BUILT_IN_RULES,
   projectDir: () => null, // The `cwd` of every event is the project.
   sessionCapabilities: () => ({}),
+  workflowCommand: () => (name) => `/modulator-${name}`, // The extension registers the commands.
+  activity: 'activityMessage', // The extension shows it to the user and never gives it to omp as a message.
+  roleField: 'sessionRole', // The role of the session, for the status bar.
   /** The extension sends one payload for each omp event. An edit of several files is several events. */
   readEvents: ({ events = [{}], ...payload }) => events.map((event) => ({ ...payload, ...event })),
 });

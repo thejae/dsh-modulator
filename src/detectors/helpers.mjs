@@ -24,6 +24,9 @@ export const RE_PATH_NOT_FOUND =
 export const RE_EDIT_MISMATCH =
   /old\s?_?text|exact text|did not match|does not match|could not find oldstring\b|could not find\b[\s\S]{0,80}\b(?:replace|match|text)|not found in file|no match found/i;
 
+// Pi names oldText in a batch, but a single ambiguous edit uses this wording.
+export const RE_PI_DUPLICATE_EDIT = /^Found \d+ occurrences of the text in .+\. The text must be unique\./;
+
 export const RE_TEST_FILE =
   /(?:^|\/)(?:tests?|__tests__|spec|specs)\/|(?:^|\/)[^/]+(?:\.test|\.spec|_test|_spec)\.[^./]+$/i;
 
@@ -78,14 +81,36 @@ export function isNonCheckTsCommand(command) {
 export const RE_TS_COMPILER_CMD =
   /(?:^|[;&|]\s*)(?:npx\s+|pnpm\s+(?:exec\s+)?|yarn\s+|bunx\s+|(?:\S*\/)?)?(?:tsc|vue-tsc)(?=[\s;&|<>]|$)/;
 
+// Match installed entry points and Bun's versioned cache. A project can have its own typescript/lib/tsc.js.
+function isCompilerFile(file) {
+  const path = file.replaceAll('\\', '/');
+  return /(?:^|\/)node_modules\/\.bin\/(?:vue-)?tsc$/.test(path) ||
+    /(?:^|\/)(?:node_modules\/typescript|cache\/typescript@\d[^/]*)\/(?:bin\/tsc|lib\/tsc\.js)$/.test(path) ||
+    /(?:^|\/)(?:node_modules\/vue-tsc|cache\/vue-tsc@\d[^/]*)\/bin\/vue-tsc\.js$/.test(path);
+}
+
+// Even a single-word option can replace the script (--eval=...) or change the project (--cwd=...).
+const RE_NODE_PLAIN_OPTION = /^--(?:max[-_]old[-_]space[-_]size=\d+|no-warnings|no-deprecation|enable-source-maps|bun)$/;
+
+/** Index of the compiler in `node …/typescript/lib/tsc.js`, also with `bun`, or -1. */
+export function nodeCompilerIndex(tokens) {
+  const tool = posix.basename((tokens[0] ?? '').replaceAll('\\', '/')).toLowerCase().replace(/\.exe$/, '');
+  if ((tool !== 'node' && tool !== 'bun') || isCurrentDirectoryTool(tokens[0])) return -1;
+  let i = 1;
+  while (RE_NODE_PLAIN_OPTION.test(tokens[i] ?? '')) i += 1;
+  if (tool === 'bun' && tokens[i] === 'run') i += 1;
+  return isCompilerFile(tokens[i] ?? '') ? i : -1;
+}
+
 // For historical runs without a target, identify the binary after package
 // manager options. Only the adapter can establish project coverage.
 export function isCompilerCommand(command) {
   if (RE_TS_COMPILER_CMD.test(command)) return true;
-  if (!/\bp?npm\b/.test(command)) return false;
+  if (!/\b(?:p?npm|node|bun)\b/.test(command)) return false;
   return parseShellCommand(command)?.segments.some(({ tokens, wordExpansionTail = 0 }) => {
     let i = tokens.findIndex(arg => !/^[A-Za-z_]\w*=/.test(arg));
     if (i < 0) return false;
+    if (nodeCompilerIndex(tokens.slice(i)) > 0) return true;
     const tool = posix.basename(tokens[i++]);
     if (tool === 'npm') {
       const [sub, bin] = parseNpmArgs(tokens.slice(i), { includeSubcommand: true })?.forwarded ?? [];
@@ -110,7 +135,7 @@ export const RE_MIX_NO_RESULT =
 export const RE_ELIXIR_NON_CHECK_CMD = new RegExp(RE_MIX_NO_RESULT.source + String.raw`|(?:^|\s)--no-compile(?=[=\s]|$)`);
 
 // Settings that change where Mix builds or whether it goes online, not what it checks.
-const RE_MIX_SETTING = /^(?:MIX_ENV|MIX_OFFLINE|HEX_OFFLINE|MIX_BUILD_PATH|MIX_BUILD_ROOT|MIX_DEPS_PATH)=[\w./:@+-]+$/;
+const RE_MIX_SETTING = /^(?:MIX_ENV|MIX_OFFLINE|HEX_OFFLINE|MIX_BUILD_PATH|MIX_BUILD_ROOT|MIX_DEPS_PATH|HEX_HOME|MIX_HOME|MIX_QUIET)=[\w./:@+-]+$/;
 
 // Accept one simple Mix check, or several joined by `&&`. The shell parser removes wrappers
 // that preserve the exit status and `2>&1`, and marks a pipe or `;` that can hide a failure.

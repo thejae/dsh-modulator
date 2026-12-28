@@ -8,6 +8,7 @@
 import { join, resolve } from 'node:path';
 import { isMainThread } from 'node:worker_threads';
 import { loadModelProfiles } from '../../config/model-profiles.mjs';
+import { resolveSessionConfig } from '../../config/resolve-config.mjs';
 import {
   CONTRACT_ERROR_CODES,
   DEFAULT_BUDGETS,
@@ -24,15 +25,17 @@ import {
 import { stackFileFacts } from '../stack-signals.mjs';
 import { frameworkFacts } from '../framework-context.mjs';
 import { withoutFindingDetails } from '../pi/isolated-review.mjs';
+import { createActivityLog } from '../pi/activity-log.mjs';
 import { reviewFinishFields } from '../pi/spawn-review.mjs';
 import { createStackSession, fileCheckRules, finishStackEvidence, stackDigestRoles } from '../stack-session.mjs';
 import { describeUnresolvedChecks } from '../unresolved-checks.mjs';
 import { formatModulatorNotes } from '../reminder-format.mjs';
-import { parseCommaList, parseStackChoice, pickEnv } from '../env.mjs';
+import { ruleDescriptions } from '../activity-line.mjs';
 import { transformOutput } from '../dsh/adapter.mjs';
 import { createAdapterRecordStore } from '../records.mjs';
 import { createEngine } from '../../core/index.mjs';
 import { createDefaultRegistry } from '../../detectors/index.mjs';
+import { RE_SOURCE_FILE } from '../../detectors/helpers.mjs';
 import {
   DEFAULT_BUNDLED_PACKS_DIR,
   createTrustStore,
@@ -41,6 +44,7 @@ import {
   formatUnsupportedRules,
   resolvePacks,
 } from '../../packs/index.mjs';
+import { createToastLines, createWorkflow } from './workflow.mjs';
 import {
   captureObservationsForEvent,
   captureOutputSummary,
@@ -78,7 +82,6 @@ export const OPENCODE_BUILT_IN_RULES = Object.freeze({
 /** What differs between the hosts. `plugin-v2.mjs` holds the values of OpenCode 2.x, and `../kilo/` those of Kilo Code. */
 const OPENCODE_1_HOST = Object.freeze({
   name: 'OpenCode',
-  envPrefix: 'OPENCODE_MODULATOR',
   adapter_id: 'opencode',
   display_name: 'OpenCode Adapter',
   capabilities: OPENCODE_VERIFIED_CAPABILITIES,
@@ -725,43 +728,53 @@ function normalizeUsage(usage) {
   return result;
 }
 
+const isList = (value) => Array.isArray(value) && value.every((item) => typeof item === 'string');
+const isText = (value) => typeof value === 'string';
+const OPTION_TYPES = Object.freeze({
+  stacks: [isList, 'a list of stack names'],
+  disabledRules: [isList, 'a list of rule IDs'],
+  stateDir: [isText, 'a folder'],
+  packsDir: [isText, 'a folder'],
+  includeUniversal: [(value) => typeof value === 'boolean', 'true or false'],
+});
+
+/**
+ * The host cannot run every check of the shipped stack packs. A stack that the project names must not stop the
+ * session for this, so its rules count as loaded automatically: those that cannot run are left out and named.
+ */
+export const optionalShippedStacks = (packs, packsDir = DEFAULT_BUNDLED_PACKS_DIR) => packsDir === DEFAULT_BUNDLED_PACKS_DIR
+  ? packs.map((loaded) => loaded.source_kind === 'bundled_stack' ? { ...loaded, default_pack: true } : loaded) : packs;
+
 /**
  * Parse and validate plugin configuration from OpenCode context, explicit options, and env vars.
  * Fails closed on invalid role or mode values.
  */
-export function resolveOpenCodePluginConfig(ctx = {}, options = {}, env = process.env, host = OPENCODE_1_HOST) {
-  const readEnv = (name) => pickEnv(env, `${host.envPrefix}_${name}`, `MODULATOR_${name}`);
+export function resolveOpenCodePluginConfig(ctx = {}, options = {}, env = process.env) {
+  const sourceOf = (option, name) => options[option] != null ? `plugin option "${option}"` : name;
   const cwd = resolve(options.cwd ?? ctx?.directory ?? ctx?.worktree ?? process.cwd());
+  for (const [option, [isValid, expected]] of Object.entries(OPTION_TYPES)) {
+    if (options[option] != null && !isValid(options[option])) {
+      throw new Error(`Invalid plugin option "${option}" ${JSON.stringify(options[option])}: expected ${expected}`);
+    }
+  }
 
-  const rawRole = options.role ?? readEnv('ROLE') ?? 'chat';
+  const rawRole = options.role ?? env.MODULATOR_ROLE ?? 'chat';
   if (!ROLE_SET.has(rawRole)) {
     throw new Error(
-      `Invalid ${host.envPrefix}_ROLE "${rawRole}": expected chat, build, or review`,
+      `Invalid ${sourceOf('role', 'MODULATOR_ROLE')} "${rawRole}": expected chat, build, or review`,
     );
   }
 
-  const rawMode = options.mode ?? readEnv('MODE') ?? null;
+  const rawMode = options.mode ?? env.MODULATOR_MODE ?? null;
   if (rawMode !== null && !RUN_MODE_SET.has(rawMode)) {
     throw new Error(
-      `Invalid ${host.envPrefix}_MODE "${rawMode}": expected active, silent, or off`,
+      `Invalid ${sourceOf('mode', 'MODULATOR_MODE')} "${rawMode}": expected active, silent, or off`,
     );
   }
 
-  const envStacks = parseStackChoice(readEnv('STACK'));
-  const optStacks = Array.isArray(options.stacks) ? options.stacks : null;
-  const stacks = optStacks || envStacks ? [...new Set([...(optStacks ?? []), ...(envStacks ?? [])])] : null;
-
-  const envDisabled = parseCommaList(readEnv('DISABLE_RULES'));
-  const optDisabled = Array.isArray(options.disabledRules) ? options.disabledRules : [];
-  const disabledRules = [...new Set([...optDisabled, ...envDisabled])];
-
-  const rawStateEnv = readEnv('STATE_DIR');
-  const stateDir = resolve(
-    options.stateDir ??
-      (typeof rawStateEnv === 'string' && rawStateEnv.trim()
-        ? rawStateEnv.trim()
-        : defaultStateDir()),
-  );
+  const stacks = Array.isArray(options.stacks) ? [...new Set(options.stacks)] : null;
+  const disabledRules = Array.isArray(options.disabledRules) ? [...new Set(options.disabledRules)] : [];
+  const stateDir = resolve(options.stateDir ?? (env.MODULATOR_STATE_DIR?.trim() || defaultStateDir()));
 
   const packsDir = options.packsDir ? resolve(options.packsDir) : DEFAULT_BUNDLED_PACKS_DIR;
   const includeUniversal = options.includeUniversal;
@@ -793,6 +806,8 @@ export function createOpenCodeHookController({
   onDelivery = null,
   captureEvents = false,
   stackOptions = {},
+  describeRule = undefined,
+  disabledRules = [],
 } = {}) {
   if (!adapter || typeof adapter.getCapabilities !== 'function' || typeof adapter.applyDecision !== 'function') {
     throw new TypeError('createOpenCodeHookController requires a valid OpenCode adapter');
@@ -813,7 +828,11 @@ export function createOpenCodeHookController({
   const baseCwd = resolve(cwd);
   let role = initialRole;
 
+  const stackOptionsFor = typeof stackOptions === 'function' ? stackOptions : () => stackOptions;
   const sessionMap = new Map();
+  const parents = new Map(); // Subagent session to the session that started it.
+  let showActivity = null;
+  let showUncheckedEdit = null;
   const verified = {}; // All sessions work on the same files, so a check that passes in one counts in all.
   const emittedEvents = [];
 
@@ -825,12 +844,14 @@ export function createOpenCodeHookController({
     const sid = sanitizeSessionId(rawSessionId);
     let st = sessionMap.get(sid);
     if (!st) {
+      // A subagent works for its parent, so it follows the rules of a build that the user started there.
+      const sessionRole = sessionMap.get(parents.get(sid))?.role ?? role;
       st = {
         sessionId: sid,
         rawSessionId: rawSessionId ?? sid,
         cwd: baseCwd,
-        role,
-        phase: defaultPhaseForRole(role),
+        role: sessionRole,
+        phase: defaultPhaseForRole(sessionRole),
         model: formatModelLabel(modelHint),
         startedAtMs: clock(),
         started: false,
@@ -839,7 +860,7 @@ export function createOpenCodeHookController({
         turnCallIndex: 0,
         awaitingNextTurn: false,
         diffReads: new Map(),
-        stackSession: createStackSession(stackOptions, verified),
+        stackSession: createStackSession(stackOptionsFor(sessionRole), verified),
         pendingUsage: {},
         usageByMessage: new Map(),
         openCalls: new Map(),
@@ -849,6 +870,8 @@ export function createOpenCodeHookController({
         clearedCalls: new Set(),
         // After a compaction, the calls whose results the model still sees. The next event reports the lost reminders.
         keptCalls: null,
+        activity: createActivityLog({ show: (line) => showActivity?.(line, st.rawSessionId), describeRule }),
+        toldUnchecked: false,
       };
       sessionMap.set(sid, st);
     } else if (modelHint) {
@@ -940,12 +963,15 @@ export function createOpenCodeHookController({
     return event;
   }
 
-  async function evaluateAndDeliver(event, deliveryCtx) {
+  async function evaluateAndDeliver(st, event, deliveryCtx) {
     const decision = engine.evaluate(event);
     const outcomes = await adapter.applyDecision(decision, event, deliveryCtx);
+    // Also without actions: a finish that nothing holds can still have a check that did not run.
+    if (event.finish_status !== 'accepted') st.activity.decide(event, decision);
     if (outcomes.length > 0) {
       engine.reportDelivery(outcomes);
       onDelivery?.(event, decision.actions, outcomes);
+      st.activity.report(outcomes);
     }
     return { decision, outcomes };
   }
@@ -953,6 +979,7 @@ export function createOpenCodeHookController({
   function settleSessionTells(sid, callId, reason = null) {
     const { messages, outcomes } = adapter.settleTells(sid, callId, reason);
     if (outcomes.length > 0) engine.reportDelivery(outcomes);
+    sessionMap.get(sid)?.activity.report(outcomes);
     return messages;
   }
 
@@ -968,6 +995,7 @@ export function createOpenCodeHookController({
     const observations = captureObservationsForEvent({
       cwd: st.cwd,
       eventType: 'start',
+      disabledRules,
       ...st.stackSession.contexts(),
       role: st.role,
       elapsedMs: elapsedMs(st),
@@ -996,7 +1024,7 @@ export function createOpenCodeHookController({
     });
 
     const deliveryCtx = adapter.createDeliveryContext({ deferStartDelivery: true });
-    return evaluateAndDeliver(startEvent, deliveryCtx);
+    return evaluateAndDeliver(st, startEvent, deliveryCtx);
   }
 
   function closeBlockedCall(st, callEvent, reason) {
@@ -1111,7 +1139,7 @@ export function createOpenCodeHookController({
     });
 
     const deliveryCtx = adapter.createDeliveryContext({ nested, toolResult: { text: rawText } });
-    await evaluateAndDeliver(v2Event, deliveryCtx);
+    await evaluateAndDeliver(st, v2Event, deliveryCtx);
 
     // A delegated check can resolve an existing finish obligation in another session on these files.
     const { test_runs: runs, missing_observations: missing } = v2Event.observations;
@@ -1133,6 +1161,13 @@ export function createOpenCodeHookController({
     const pendingCallNotes = nested
       ? []
       : [...settleSessionTells(st.sessionId, NESTED_TELLS), ...settleSessionTells(st.sessionId, callId)];
+    st.activity.flush();
+    if (st.role === 'chat' && !isError && ['edit', 'write'].includes(toolName) && RE_SOURCE_FILE.test(pathVal ?? '') &&
+        !isPathOutsideCheckout(resolve(st.cwd, pathVal), st.cwd)) {
+      const own = sessionMap.get(parents.get(st.sessionId)) ?? st;
+      if (!own.toldUnchecked) showUncheckedEdit?.(own.rawSessionId);
+      own.toldUnchecked = true;
+    }
     return {
       notes: [...pendingCallNotes, ...deliveryCtx.appendedToolNotes].filter(
         (n) => typeof n === 'string' && n.length > 0,
@@ -1247,12 +1282,13 @@ export function createOpenCodeHookController({
     });
 
     const deliveryCtx = adapter.createDeliveryContext();
-    await evaluateAndDeliver(v2Event, deliveryCtx);
+    await evaluateAndDeliver(st, v2Event, deliveryCtx);
 
     // Silent mode observes the same file state but never blocks the call.
     if (currentMode === 'active' && deliveryCtx.block?.block) {
       const reason = deliveryCtx.block.reason || 'Tool call refused by modulator.';
       closeBlockedCall(st, v2Event, reason);
+      st.activity.flush();
       throw new Error(reason);
     }
     st.openCalls.get(callId).startDigests = st.stackSession.beforeCall(st.cwd, toolName, commandVal);
@@ -1406,7 +1442,7 @@ export function createOpenCodeHookController({
         timestamp: makeTimestamp(),
       });
       const deliveryCtx = adapter.createDeliveryContext();
-      return { deliveryCtx, ...await evaluateAndDeliver(event, deliveryCtx) };
+      return { deliveryCtx, ...await evaluateAndDeliver(st, event, deliveryCtx) };
     };
     const observations = captureObservationsForEvent({
       cwd: st.cwd,
@@ -1424,11 +1460,13 @@ export function createOpenCodeHookController({
       review && { ...review, review_result: withoutFindingDetails(review.review_result) });
     if (deliveryCtx.finishRefusal) {
       st.awaitingNextTurn = true;
+      st.activity.finish({ refused: true, ruleIds: decision.actions.map(({ rule_id: id }) => id) });
       return { refusal: deliveryCtx.finishRefusal };
     }
     await finish('accepted', { elapsed_ms: elapsedMs(st), ...finishStackEvidence(observations) });
     if (adapter.getMode() !== 'active') return {};
     const unresolved = describeUnresolvedChecks(decision.remaining_gaps ?? [], observations.git?.diff_sha256);
+    st.activity.finish({ incompleteVerification: Boolean(unresolved) });
     if (!unresolved || unresolved.key === st.unresolvedTold) return {};
     st.unresolvedTold = unresolved.key;
     return { unresolved: unresolved.message };
@@ -1491,6 +1529,28 @@ export function createOpenCodeHookController({
     emittedEvents.length = 0;
   }
 
+  /** Turn on build for the session and any existing descendants. */
+  function startBuild(sessionID) {
+    const root = getOrCreateSession(sessionID);
+    const changed = root.role !== 'build';
+    const buildSessions = new Set([root.sessionId]);
+    for (const sid of buildSessions) {
+      for (const [child, parent] of parents) {
+        if (parent === sid) buildSessions.add(child);
+      }
+      const st = sessionMap.get(sid);
+      if (!st || st.role === 'build') continue;
+      st.role = 'build';
+      st.phase = defaultPhaseForRole('build');
+      st.stackSession = createStackSession(stackOptionsFor('build'), verified);
+      // Earlier edits are outside this build. Take the baseline at the role transition.
+      if (st.started) {
+        captureObservationsForEvent({ cwd: st.cwd, eventType: 'start', disabledRules, ...st.stackSession.contexts(), role: st.role, elapsedMs: elapsedMs(st), maxElapsedMs });
+      }
+    }
+    return changed;
+  }
+
   const hooks = {
     'chat.message': onChatMessage,
     'experimental.chat.system.transform': onSystemTransform,
@@ -1504,6 +1564,22 @@ export function createOpenCodeHookController({
   return {
     hooks,
     finish: onFinish,
+    /** Name the session that started a subagent session, before the subagent works. */
+    linkSession(sessionID, parentID) {
+      const sid = sanitizeSessionId(sessionID);
+      const parent = sanitizeSessionId(parentID);
+      parents.set(sid, parent);
+      if (sessionMap.has(sid) && sessionMap.get(parent)?.role === 'build') startBuild(sessionID);
+    },
+    startBuild,
+    /** `show` gets one line about what an event delivered, and the session. It is for the user, never for the model. */
+    onActivity(show) {
+      showActivity = show;
+    },
+    /** `show` runs once per session, at the first edit of source code without the `build` role. */
+    onUncheckedEdit(show) {
+      showUncheckedEdit = show;
+    },
     adapter,
     engine,
     getRole() {
@@ -1530,7 +1606,7 @@ export function createOpenCodeHookController({
  * Fails closed on invalid config, unsupported capabilities (Guarantee 2), or broken packs.
  */
 export async function createOpenCodePluginRuntime(ctx = {}, options = {}, env = process.env, host = OPENCODE_1_HOST) {
-  const config = resolveOpenCodePluginConfig(ctx, options, env, host);
+  const config = resolveOpenCodePluginConfig(ctx, options, env);
 
   // Visible off switch: return no-op hooks without activating rules or mutating anything.
   if (config.mode === 'off') {
@@ -1548,6 +1624,27 @@ export async function createOpenCodePluginRuntime(ctx = {}, options = {}, env = 
   }
 
   const repoPath = checkoutRoot(config.cwd);
+  const settings = resolveSessionConfig({
+    adapterId: host.adapter_id, cwd: repoPath, env,
+    cliFlags: { mode: options.mode, role: options.role, disabledRules: options.disabledRules }, flagSource: 'plugin options',
+  });
+  config.role = settings.role;
+  const effectiveMode = settings.mode;
+  if (effectiveMode === 'off') {
+    return {
+      mode: 'off',
+      role: config.role,
+      config: { ...config, mode: 'off' },
+      hooks: {},
+      adapter: createOpenCodeAdapter({ cwd: config.cwd, mode: 'off' }, host),
+      engine: null,
+      resolution: null,
+      recordSink: null,
+      trustStore: null,
+    };
+  }
+
+  const { disabledRules } = settings;
   const registry = options.registry ?? createDefaultRegistry();
   const baseCapabilities = options.capabilities ?? buildOpenCodeAdapterCapabilities({}, host);
 
@@ -1555,7 +1652,7 @@ export async function createOpenCodePluginRuntime(ctx = {}, options = {}, env = 
     packsDir: config.packsDir,
     repoPath,
     stacks: config.stacks,
-    opinions: parseCommaList(pickEnv(env, `${host.envPrefix}_OPINIONS`, 'MODULATOR_OPINIONS')),
+    opinions: settings.opinions,
     detectStacks: config.stacks === null,
     includeUniversal: config.includeUniversal,
     registry,
@@ -1571,21 +1668,6 @@ export async function createOpenCodePluginRuntime(ctx = {}, options = {}, env = 
     );
   }
 
-  const effectiveMode = config.mode ?? discovery.config?.mode ?? 'active';
-  if (effectiveMode === 'off') {
-    return {
-      mode: 'off',
-      role: config.role,
-      config: { ...config, mode: 'off' },
-      hooks: {},
-      adapter: createOpenCodeAdapter({ cwd: config.cwd, mode: 'off' }, host),
-      engine: null,
-      resolution: null,
-      recordSink: null,
-      trustStore: null,
-    };
-  }
-
   if (!isPathOutsideCheckout(config.stateDir, repoPath)) {
     throw new Error(`${host.name} state directory must be outside the repository checkout`);
   }
@@ -1598,21 +1680,14 @@ export async function createOpenCodePluginRuntime(ctx = {}, options = {}, env = 
       localOnly: discovery.config?.local_only !== false,
     });
 
-  const mergedDisabledRules = [
-    ...new Set([
-      ...(Array.isArray(discovery.config?.disabled_rules) ? discovery.config.disabled_rules : []),
-      ...config.disabledRules,
-    ]),
-  ];
-
-  const resolution = resolvePacks(discovery.packs, {
+  const resolution = resolvePacks(optionalShippedStacks(discovery.packs, config.packsDir), {
     registry,
     capabilities: baseCapabilities,
     trustStore,
     repoPath,
     interactive: false,
-    disabledRules: mergedDisabledRules,
-    disabledRulesSource: 'opencode-config',
+    disabledRules,
+    disabledRulesSource: settings.disabledRulesSource,
     builtInRules: host.builtInRules,
     repoBudgets: discovery.config?.budgets ?? null,
     sessionId: 'opencode-activation',
@@ -1627,10 +1702,9 @@ export async function createOpenCodePluginRuntime(ctx = {}, options = {}, env = 
     const unsupported = resolution.issues
       .filter((i) => i.code === CONTRACT_ERROR_CODES.UNSUPPORTED_CAPABILITY)
       .map((i) => i.rule_id);
-    // The variable replaces the current list, so the suggestion keeps the rules that are already in it.
     const hint = unsupported.length === 0 ? '' :
-      `\n\nTo run the other rules on ${host.name}, disable or replace these rules:\n` +
-      `  ${host.envPrefix}_DISABLE_RULES=${[...new Set([...config.disabledRules, ...unsupported])].sort().join(',')}`;
+      `\n\nTo run the other rules on ${host.name}, replace these rules or add them to "disabled_rules" in ` +
+      `.modulator/config.json: ${[...new Set(unsupported)].sort().join(', ')}`;
     throw new Error(
       `${host.name} modulator activation failed closed:\n- ${resolution.errors.join('\n- ')}${hint}`,
     );
@@ -1650,7 +1724,7 @@ export async function createOpenCodePluginRuntime(ctx = {}, options = {}, env = 
     modelProfiles: loadModelProfiles(effectiveCapabilities.adapter_id, repoPath, registry, env),
     packs: selectedPacks.map((p) => p.pack),
     approvedTeamDigests: selectedPacks.filter((p) => p.layer === 'team').map((p) => p.digest),
-    disabledRules: [...mergedDisabledRules, ...resolution.builtInRules],
+    disabledRules: [...disabledRules, ...resolution.builtInRules],
     registry,
     capabilities: effectiveCapabilities,
     mode: effectiveMode,
@@ -1668,11 +1742,12 @@ export async function createOpenCodePluginRuntime(ctx = {}, options = {}, env = 
   // Only a finish check needs the state of the files, and reading it takes time after each edit and command.
   const digestRoles = effectiveCapabilities.capabilities.refuse_finish ? stackDigestRoles(resolution.activeRules) : null;
   const controller = createOpenCodeHookController({
-    stackOptions: {
-      observeTypeScript: digestRoles?.typescript.has(config.role),
-      observeElixir: digestRoles?.elixir.has(config.role),
-      fileRules: digestRoles?.files.has(config.role) ? fileCheckRules(resolution.activeRules) : [],
-    },
+    stackOptions: (role) => ({
+      observeTypeScript: digestRoles?.typescript.has(role),
+      observeElixir: digestRoles?.elixir.has(role),
+      fileRules: digestRoles?.files.has(role) ? fileCheckRules(resolution.activeRules) : [],
+    }),
+    describeRule: ruleDescriptions(resolution.activeRules),
     adapter,
     engine,
     cwd: config.cwd,
@@ -1682,12 +1757,15 @@ export async function createOpenCodePluginRuntime(ctx = {}, options = {}, env = 
     onEvent: options.onEvent,
     onDelivery: options.onDelivery,
     captureEvents: options.captureEvents === true,
+    disabledRules,
   });
 
   return {
+    warnings: settings.warnings,
+    notices: settings.notices,
     mode: effectiveMode,
     role: config.role,
-    config: { ...config, mode: effectiveMode, disabledRules: mergedDisabledRules },
+    config: { ...config, mode: effectiveMode, disabledRules },
     hooks: controller.hooks,
     controller,
     adapter,
@@ -1720,6 +1798,10 @@ export function createOpenCodeFailClosedBarrierHooks(error) {
   };
 }
 
+/** What the user should know when the plugin starts: problems in their user config, and rules that cannot run. */
+export const formatStartNotice = ({ warnings, resolution }, host) =>
+  warnings.map((warning) => `modulator: ${warning}.\n`).join('') + formatUnsupportedRules(resolution, host);
+
 /**
  * A plugin function for a host with the plugin interface of OpenCode 1.x.
  * Catches activation failures to write a stderr diagnostic and install fail-closed
@@ -1728,25 +1810,47 @@ export function createOpenCodeFailClosedBarrierHooks(error) {
 export const createOpenCodePlugin = (host = OPENCODE_1_HOST) => async (ctx, options = {}) => {
   try {
     const runtime = await createOpenCodePluginRuntime(ctx, options, process.env, host);
-    const notice = runtime.resolution &&
-      formatUnsupportedRules(runtime.resolution, { host: host.name, adapter: host.adapter_id });
-    if (!notice) return runtime.hooks;
-    if (isMainThread) {
-      process.stderr.write(notice);
-      return runtime.hooks;
-    }
+    if (runtime.mode === 'off') return runtime.hooks;
+    const notice = formatStartNotice(runtime, { host: host.name, adapter: host.adapter_id });
+    if (notice && isMainThread) process.stderr.write(notice);
     // The terminal UI runs plugins in a worker and draws on the same terminal, so stderr would damage its screen.
-    // It drops a toast sent before the screen is up, so the first message shows it.
-    let shown = false;
+    // It drops a toast sent before the screen is up, so nothing is shown before the first message.
+    const show = createToastLines((body) => {
+      if (!isMainThread) ctx.client?.tui?.showToast({ body })?.catch(() => {}); // Never wait for the screen.
+    });
+    const { hooks, controller } = runtime;
+    const workflow = createWorkflow({ host, runtime, show: (line) => show(line) });
+    const own = new Map();
+    const fresh = new Set(); // New sessions of the user, before their first message.
+    let toldNotice = false;
     return {
-      ...runtime.hooks,
-      async 'chat.message'(...args) {
-        if (!shown) {
-          shown = true;
-          const body = { title: 'Modulator', message: notice.trim(), variant: 'info', duration: 15_000 };
-          ctx.client?.tui?.showToast({ body })?.catch(() => {});
+      ...hooks,
+      async config(config) {
+        config.command ??= {};
+        for (const { step, name, description, template } of workflow.commands) {
+          if (config.command[name]) continue; // The user's own command wins.
+          config.command[name] = { description, template };
+          own.set(name, step);
+          if (step === 'build') workflow.registered();
         }
-        return runtime.hooks['chat.message'](...args);
+      },
+      async event(input) {
+        const { type, properties } = input?.event ?? {};
+        if (type === 'session.created') {
+          const { id, parentID } = properties.info;
+          if (parentID) controller.linkSession(id, parentID);
+          else fresh.add(id);
+        }
+        return hooks.event(input);
+      },
+      async 'command.execute.before'({ command, sessionID }) {
+        if (own.has(command)) workflow.run(own.get(command), sessionID);
+      },
+      async 'chat.message'(input, output) {
+        if (fresh.delete(input.sessionID)) workflow.started(input.sessionID);
+        if (notice && !toldNotice) show(notice.trim(), 15_000);
+        toldNotice = true;
+        return hooks['chat.message'](input, output);
       },
     };
   } catch (error) {

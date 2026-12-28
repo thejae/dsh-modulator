@@ -22,8 +22,8 @@ const execFileAsync = promisify(execFile);
 const DEPENDENCY_DIRS = new Set(['node_modules', '.venv', 'venv', 'vendor', 'deps', '_build']);
 
 /** The copy in which the other model works: the change and the installed dependencies. */
-async function createSearchCopy({ root, baseSha, scratchDir, signal }) {
-  const workspace = createIsolatedWorkspace({ cwd: root, scratchDir, sessionId: 'copy', baseSha });
+async function createSearchCopy({ root, baseSha, baseline, scratchDir, signal }) {
+  const workspace = createIsolatedWorkspace({ cwd: root, scratchDir, sessionId: 'copy', baseSha, baseline });
   const remove = () => rm(workspace.containerPath, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
   try {
     if (workspace.kind !== 'git_worktree') throw new Error('there is no Git commit to compare the change with');
@@ -101,7 +101,7 @@ async function freezeProbe(witness, index, { root, witnessDir, advRepo }) {
  * here, or `{ skipped }` with the reason. Never rejects.
  */
 export async function findDshWitnesses({
-  host, root, baseSha = null, scratchDir, model: reference, task = '', timeoutMs = DSH_WITNESS_TIMEOUT_MS,
+  host, root, baseSha = null, baseline = null, scratchDir, model: reference, task = '', timeoutMs = DSH_WITNESS_TIMEOUT_MS,
   remainingMs = Infinity, signal = null, env = process.env, probeTimeoutMs,
 }) {
   const { model, thinking } = extraCheckModel(reference);
@@ -119,11 +119,11 @@ export async function findDshWitnesses({
   try {
     limit.throwIfAborted();
     if (task.length > SECOND_LOOK_MAX_CHARS) return { skipped: 'the task is too large for one request' };
-    if (!await hasChange(root, { baseSha, signal: limit })) return { skipped: 'there is no change to check' };
+    if (!baseline && !await hasChange(root, { baseSha, signal: limit })) return { skipped: 'there is no change to check' };
     container = realpathSync.native(await mkdtemp(join(resolveExternalBaseDir(scratchDir, root, 'witness'), 'pass-')));
     const witnessDir = join(container, 'probes');
     await mkdir(witnessDir);
-    copy = await createSearchCopy({ root, baseSha, scratchDir: container, signal: limit });
+    copy = await createSearchCopy({ root, baseSha, baseline, scratchDir: container, signal: limit });
 
     const searchTimeout = AbortSignal.timeout(timeoutMs);
     const { text, error } = await runDsh({
@@ -143,7 +143,7 @@ export async function findDshWitnesses({
       const probe = await freezeProbe(witness, index, { root, witnessDir, advRepo: copy.path });
       if (!probe) continue;
       // One at a time, because a probe that cannot run must not discard the others.
-      const run = await replayWitnesses({ witnesses: [probe] }, { root, baseSha, signal: limit, env, probeTimeoutMs });
+      const run = await replayWitnesses({ witnesses: [probe] }, { root, baseSha, baseline, signal: limit, env, probeTimeoutMs });
       limit.throwIfAborted();
       witnesses.push(...run.witnesses ?? []);
     }

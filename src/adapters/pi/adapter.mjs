@@ -111,7 +111,13 @@ function defaultStoreReferenceText(originalText, artifactPath, isError) {
 
 // The transform describes the output. Only this writer may publish its
 // artifact. Each result has a private namespace, even if call IDs collide.
-function transformOutput({ action, transformDef, cwd, scratchDir, event, originalText, originalIsError, content }) {
+function transformOutput({ action, transformDef, cwd, scratchDir, event, retainedFailures, originalText, originalIsError, content }) {
+  // Append only at the storage boundary. Keep the existing line numbers,
+  // and validate the entire file through the normal storage instruction.
+  const captureChars = originalText.length;
+  if (action.transform === 'store_and_reference' && Array.isArray(retainedFailures) && retainedFailures.length) {
+    originalText += '\n[harness retained earlier failure records from omitted output]\n' + retainedFailures.join('\n\n');
+  }
   const repoRoot = checkoutRoot(cwd);
   const dir = join(scratchDir, 'artifacts', sanitizeFileSegment(event.session_id) + '-' + randomUUID());
   let storedPath = null;
@@ -135,6 +141,7 @@ function transformOutput({ action, transformDef, cwd, scratchDir, event, origina
   const transformed = transformDef.apply(
     {
       text: originalText,
+      ...(captureChars < originalText.length ? { captureChars } : {}),
       content: structuredClone(content ?? [{ type: 'text', text: originalText }]),
       is_error: originalIsError,
       exit_code: event.exit_code ?? null,
@@ -182,7 +189,7 @@ function transformOutput({ action, transformDef, cwd, scratchDir, event, origina
     finalText = defaultCompactOutput(originalText, originalIsError, action.transform_params?.max_lines);
   }
   if (typeof finalText !== 'string' || finalText === originalText) throw new Error('No output change');
-  return { finalText, storedPath };
+  return { finalText, storedPath, retainedReadLines: transformed?.retained_read_lines };
 }
 
 // Reviews judge the text that was attached. A file with other text, or a link in its place, is not
@@ -334,9 +341,9 @@ export function createPiAdapter(options = {}) {
         startSent: [], // The start rules in the context, which share one budget.
         promptPrefixSha256: sha256Prefixed('{}'),
         pendingTells: new Map(),
-        spentMs: 0,
-        spentUsd: 0,
-        reviewPasses: 0,
+        spentMs: options.initialAccounting?.spentMs ?? 0,
+        spentUsd: options.initialAccounting?.spentUsd ?? 0,
+        reviewPasses: options.initialAccounting?.reviewPasses ?? 0,
         reviewDepth: 0,
         model: null,
         approvalChecks: [],
@@ -903,9 +910,11 @@ export function createPiAdapter(options = {}) {
 
           let finalText;
           let storedPath;
+          let retainedReadLines;
           try {
-            ({ finalText, storedPath } = transformOutput({
+            ({ finalText, storedPath, retainedReadLines } = transformOutput({
               action, transformDef, cwd, scratchDir, event,
+              retainedFailures: ctx.toolResult?.retainedFailures,
               originalText, originalIsError, content: ctx.toolResult?.content,
             }));
             if (storedPath) storedOutputsFor(event.session_id).add(realpathSync.native(storedPath));
@@ -929,6 +938,7 @@ export function createPiAdapter(options = {}) {
             ],
             isError: originalIsError,
             storedArtifactPath: storedPath,
+            ...(retainedReadLines && { retainedReadLines }),
             transformed: true,
           };
 
@@ -1040,7 +1050,7 @@ export function createPiAdapter(options = {}) {
             !reviewRes.ok ||
             reviewRes.review_result?.verdict !== 'pass' ||
             hasBlockingFindings,
-          repairPrompt: formatReviewFindingsForBuilder(reviewRes.review_result),
+          repairPrompt: formatReviewFindingsForBuilder(reviewRes.review_result, { cwd }),
         };
 
         if (reviewRes.delivered) {

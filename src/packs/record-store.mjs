@@ -6,13 +6,13 @@
 import { createHash } from 'node:crypto';
 import {
   appendFileSync, closeSync, constants, existsSync, fchmodSync, fstatSync, openSync,
-  readdirSync, readFileSync, unlinkSync,
+  readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { validateEvent, validateRecord } from '../contracts/index.mjs';
 import { defaultStateDir } from './trust-store.mjs';
 import {
-  assertOutsideRepo, checkStoreFile, isPathInsideDir, withStoreLock, writeFileAtomic,
+  assertOutsideRepo, canonicalizeRepoPath, checkStoreFile, isPathInsideDir, withStoreLock, writeFileAtomic,
 } from './local-files.mjs';
 export { isPathInsideDir } from './local-files.mjs';
 
@@ -25,6 +25,18 @@ export const DEFAULT_RETENTION_POLICY = Object.freeze({
   maxAgeDays: 30,
   maxRecords: 10000,
 });
+
+/**
+ * The file next to the records of a session that names its checkout, so that `status` and
+ * `summary --follow` can tell projects apart. The records have no field for it.
+ */
+export const projectFile = (recordsFile) => recordsFile.replace(/\.jsonl$/, '.project');
+
+function noteProject(recordsFile, repoPath) {
+  try {
+    writeFileSync(projectFile(recordsFile), `${canonicalizeRepoPath(repoPath)}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+  } catch { /* Already noted. Without it, only the project of the session stays unknown. */ }
+}
 
 /**
  * Built-in secret and credential redaction patterns applied during minimization/export.
@@ -490,6 +502,8 @@ export function createRecordStore(options = {}) {
       try {
         mutate(() => {
           checkStoreFile(target);
+          // Before the record, so that whoever reads the record also finds its project.
+          if (options.repoPath) noteProject(target, options.repoPath);
           const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | (constants.O_NOFOLLOW ?? 0);
           const fd = openSync(target, flags, 0o600);
           try {
@@ -601,6 +615,7 @@ export function createRecordStore(options = {}) {
         for (const [file, recs] of byFile.entries()) {
           if (recs.length === 0) {
             if (existsSync(file)) unlinkSync(file);
+            rmSync(projectFile(file), { force: true });
           } else {
             const content = recs.map((r) => JSON.stringify(r)).join('\n') + '\n';
             writeFileAtomic(file, content);

@@ -87,7 +87,8 @@ function runPs(args) {
 
 // Returns [] when the process table is unavailable, for example inside a macOS
 // sandbox, which refuses to run ps.
-function listProcesses({ marker, guard } = {}) {
+function listProcesses(launches) {
+  const byMarker = new Map(launches.map(launch => [launch.marker, launch]));
   if (process.platform === 'linux') {
     // Minimal containers have no ps.
     let names;
@@ -98,7 +99,7 @@ function listProcesses({ marker, guard } = {}) {
         const [ppid, pgid] = stat.slice(stat.lastIndexOf(')') + 4).split(' ').map(Number);
         let env = '';
         try { env = readFileSync(`/proc/${name}/environ`, 'latin1'); } catch { /* Another user's process. */ }
-        return [{ pid: Number(name), ppid, pgid, marked: Boolean(marker) && env.split('\0').includes(marker) }];
+        return [{ pid: Number(name), ppid, pgid, marked: env.split('\0').some(entry => byMarker.has(entry)) }];
       } catch {
         return []; // Exited during the scan.
       }
@@ -113,7 +114,9 @@ function listProcesses({ marker, guard } = {}) {
   const rows = ps.stdout.split('\n').filter(Boolean).map(line => {
     const [pid, ppid, pgid] = line.trim().split(/\s+/, 3).map(Number);
     const row = { pid, ppid, pgid, marked: false };
-    if (marker && line.includes(marker) && line.includes(guard)) candidates.set(pid, { row, line: line.trim() });
+    const launch = line.match(/PI_LAUNCH_ID=[0-9a-f-]+/g)?.map(found => byMarker.get(found))
+      .find(found => found && line.includes(found.guard));
+    if (launch) candidates.set(pid, { row, launch, line: line.trim() });
     return row;
   });
   if (candidates.size) {
@@ -124,24 +127,26 @@ function listProcesses({ marker, guard } = {}) {
       const prefix = command.trim() + ' ';
       if (!candidate?.line.startsWith(prefix)) continue;
       const env = candidate.line.slice(prefix.length).split(' ');
-      candidate.row.marked = env.includes(marker) && env.includes(guard);
+      candidate.row.marked = env.includes(candidate.launch.marker) && env.includes(candidate.launch.guard);
     }
   }
   return rows;
 }
 
-// Signal targets for everything this launch started: a negative process group,
+const hasExited = child => child.exitCode !== null || child.signalCode !== null;
+
+// Signal targets for everything these launches started: a negative process group,
 // or a PID where the group is also Modulator's own.
-function launchTargets(child) {
-  const rows = listProcesses(launchMarkers.get(child));
+function launchTargets(children) {
+  const rows = listProcesses(children.map(child => launchMarkers.get(child)).filter(Boolean));
   const ownGroup = rows.find(row => row.pid === process.pid)?.pgid;
-  if (!ownGroup) return [];
+  if (!ownGroup) return null;
   // The system can reuse Pi's PID once Pi has exited, but not while its process
   // group still has members.
-  const exited = child.exitCode !== null || child.signalCode !== null;
-  const reused = exited && rows.some(row => row.pid === child.pid);
-  const found = new Set(rows.filter(row =>
-    row.marked || (!reused && (row.pid === child.pid || row.pgid === child.pid))));
+  const own = new Set(children
+    .filter(child => !(hasExited(child) && rows.some(row => row.pid === child.pid)))
+    .map(child => child.pid));
+  const found = new Set(rows.filter(row => row.marked || own.has(row.pid) || own.has(row.pgid)));
   for (const { pid } of found) { // Also visits rows added here.
     for (const row of rows) if (row.ppid === pid) found.add(row);
   }
@@ -155,33 +160,46 @@ function signalTarget(target, signal) {
 /**
  * Stop Pi and every command it started. Pi puts each command in its own process
  * group, so killing Pi's group alone leaves them running. This is synchronous:
- * nothing is left to a timer that a caller might exit before.
+ * nothing is left to a timer that a caller might exit before. Several launches
+ * share one look at the process table. Returns false only when POSIX process
+ * lookup failed, so the caller can use its saved process groups in that case.
  */
-export function stopPi(child) {
-  if (!child.pid) return;
+export function stopPi(...launched) {
+  const children = launched.filter(child => child.pid);
+  if (!children.length) return true;
   if (process.platform === 'win32') {
-    const result = spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', timeout: 5000 });
-    if (result.status === 0) return;
-  } else {
-    // Freeze before killing. A stopped process cannot start another command, and
-    // cannot exit and free its PID. Rescan until nothing new appears, then kill
-    // children before parents.
-    const targets = new Set();
-    for (let known = -1; known < targets.size;) {
-      known = targets.size;
-      for (const target of launchTargets(child)) {
-        if (targets.has(target)) continue;
-        targets.add(target);
-        signalTarget(target, 'SIGSTOP');
-      }
+    for (const child of children) {
+      const result = spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', timeout: 5000 });
+      if (result.status !== 0) child.kill('SIGKILL');
     }
-    for (const target of [...targets].reverse()) signalTarget(target, 'SIGKILL');
+    return true;
+  }
+  // Freeze before killing. A stopped process cannot start another command, and
+  // cannot exit and free its PID. Rescan until nothing new appears, then kill
+  // children before parents.
+  const targets = new Set();
+  let scanned = false;
+  for (let known = -1; known < targets.size;) {
+    known = targets.size;
+    const current = launchTargets(children);
+    if (!current) break;
+    scanned = true;
+    for (const target of current) {
+      if (targets.has(target)) continue;
+      targets.add(target);
+      signalTarget(target, 'SIGSTOP');
+    }
+  }
+  for (const target of [...targets].reverse()) signalTarget(target, 'SIGKILL');
+  if (targets.size) return true;
+  for (const child of children) {
     // After Pi exits, its PID alone no longer proves what a signal would reach.
-    if (targets.size || child.exitCode !== null || child.signalCode !== null) return;
+    if (hasExited(child)) continue;
     try {
       process.kill(-child.pid, 'SIGKILL');
-      return;
-    } catch { /* The process group may already have exited. */ }
+    } catch { // The process group may already have exited.
+      child.kill('SIGKILL');
+    }
   }
-  child.kill('SIGKILL');
+  return scanned;
 }

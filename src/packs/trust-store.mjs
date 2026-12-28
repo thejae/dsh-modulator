@@ -7,7 +7,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import nodePath, { join, resolve } from 'node:path';
 import {
   assertOutsideRepo, canonicalizeRepoPath, checkStoreFile, withStoreLock, writeFileAtomic,
 } from './local-files.mjs';
@@ -59,18 +59,20 @@ function isPlainObject(val) {
 }
 
 /**
- * Resolve the default out-of-repo state directory following XDG conventions.
- * Never defaults inside a repository checkout.
+ * Resolve the default out-of-repo state directory: `XDG_STATE_HOME`, then `%LOCALAPPDATA%` on Windows,
+ * then `~/.local/state`. A folder that an earlier version filled stays in use, because it holds the
+ * approvals of team packs. Never defaults inside a repository checkout.
  */
-export function defaultStateDir() {
-  const xdg = process.env.XDG_STATE_HOME;
-  const base = typeof xdg === 'string' && isAbsolute(xdg) ? xdg : resolve(homedir(), '.local', 'state');
-  const nextDir = resolve(base, 'modulator');
-  const legacyDir = resolve(base, 'pi-modulator');
-  if (!existsSync(nextDir) && existsSync(legacyDir)) {
-    return legacyDir;
-  }
-  return nextDir;
+export function defaultStateDir({
+  env = process.env, platform = process.platform, home = homedir(), exists = existsSync,
+} = {}) {
+  const path = platform === 'win32' ? nodePath.win32 : nodePath.posix;
+  const isAbsolute = (dir) => typeof dir === 'string' && path.isAbsolute(dir);
+  const dotLocal = path.resolve(home, '.local', 'state');
+  const bases = isAbsolute(env.XDG_STATE_HOME) ? [env.XDG_STATE_HOME]
+    : platform === 'win32' && isAbsolute(env.LOCALAPPDATA) ? [env.LOCALAPPDATA, dotLocal] : [dotLocal];
+  const dirs = bases.flatMap((base) => [path.resolve(base, 'modulator'), path.resolve(base, 'pi-modulator')]);
+  return dirs.find((dir) => exists(dir)) ?? dirs[0];
 }
 
 /**

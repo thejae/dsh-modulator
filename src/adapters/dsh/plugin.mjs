@@ -1,12 +1,13 @@
-// DeepSeek Harness (`dsh` 0.3.0-rc.4) Cordis plugin entrypoint for Modulator.
+// DeepSeek Harness (`dsh` 0.4.0-rc.1) Cordis plugin entrypoint for Modulator.
 // Reviews a finished `build` in a separate `dsh` process (see `spawn-review.mjs`), and can let other
 // models prove defects with probes (see `witness.mjs`).
-// Loadable via `dsh --patch <overlay.yml>` pointing at this module, or attached
+// Loadable via `dsh plugin add` or `dsh --patch <overlay.yml>` pointing at this module, or attached
 // directly to a Cordis context via `attachDshModulator(ctx, options)`.
 // Pure Node >=22.19 ESM, zero external dependencies.
 
 import { loadModelProfiles } from '../../config/model-profiles.mjs';
 import { randomUUID } from 'node:crypto';
+import { mkdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   ISOLATED_REVIEW_PHASE,
@@ -15,8 +16,10 @@ import {
   SCHEMA_VERSIONS,
   validateEvent,
 } from '../../contracts/index.mjs';
-import { parseCommaList, parseStackChoice, pickEnv } from '../env.mjs';
+import { activityLine, ruleDescriptions } from '../activity-line.mjs';
+import { parseStackChoice } from '../env.mjs';
 import { createAdapterRecordStore } from '../records.mjs';
+import { createActivityLog } from '../pi/activity-log.mjs';
 import {
   describeFinding,
   findingsToAnswer,
@@ -24,15 +27,20 @@ import {
   runIsolatedReview,
   withoutFindingDetails,
 } from '../pi/isolated-review.mjs';
-import { captureReviewScope, markHead } from '../pi/session-commits.mjs';
+import { isChangedInGit, runGit } from '../pi/observations.mjs';
+import { captureBuildBaseline, captureReviewScope, markHead } from '../pi/session-commits.mjs';
 import { reviewFinishFields, splitThinking } from '../pi/spawn-review.mjs';
-import { findWitnesses, formatReplayMessage, formatWitnessMessage, oneLine, replayWitnesses } from '../pi/witness.mjs';
+import {
+  findWitnesses, formatReplayMessage, formatWitnessMessage, oneLine, replayWitnesses, searchWithPiProgram,
+} from '../pi/witness.mjs';
 import { stackFileFacts } from '../stack-signals.mjs';
 import { frameworkFacts } from '../framework-context.mjs';
 import { createStackSession, fileCheckRules, finishStackEvidence, stackDigestRoles } from '../stack-session.mjs';
 import { PARENT_LIMIT_REASONS, describeUnresolvedChecks } from '../unresolved-checks.mjs';
-import { loadUserConfig, parseWitnessModels, resolveWitnessModel } from '../../config/user-config.mjs';
+import { resolveSessionConfig } from '../../config/resolve-config.mjs';
+import { parseWitnessModels, resolveWitnessModel } from '../../config/user-config.mjs';
 import { createEngine } from '../../core/index.mjs';
+import { EDIT_TOOLS, RE_SOURCE_FILE } from '../../detectors/helpers.mjs';
 import { createDefaultRegistry } from '../../detectors/index.mjs';
 import {
   createTrustStore,
@@ -43,6 +51,7 @@ import {
   formatUnsupportedRules,
   resolvePacks,
 } from '../../packs/index.mjs';
+import { parseWorkflowCommand } from '../../workflow/commands.mjs';
 import {
   DSH_BUILT_IN_RULES,
   DSH_COMPATIBLE_DISABLED_RULES,
@@ -51,6 +60,9 @@ import {
   createDshAdapter,
   createDshUserMessage,
 } from './adapter.mjs';
+import { dshCommand, registerCommands, skillMessage } from './commands.mjs';
+import { readSettings } from './config.mjs';
+import { createNotices } from './notices.mjs';
 import {
   annotateDshErrorExcerpt,
   canonicalPath,
@@ -76,16 +88,22 @@ import {
   readSpec,
   runDshReview,
   runDshSecondLook,
+  runningDsh,
 } from './spawn-review.mjs';
+import { routeSessions } from './sessions.mjs';
 import { DSH_WITNESS_TIMEOUT_MS, findDshWitnesses } from './witness.mjs';
 
 export const name = 'modulator';
 export const inject = ['systemPrompt', 'tools'];
 
+export { Config } from './config.mjs';
 export { DSH_COMPATIBLE_DISABLED_RULES };
 
 // dsh cuts shell output at this size before the hook runs, and reports it only in the text.
 const DSH_BASH_CAPTURE_BYTES = 64 * 1024;
+
+// The rows of dsh that hold providers of the user. Both are in every profile.
+const PROVIDER_ROWS = new Set(['llm-pi-ai', 'llm-deepseek']);
 
 const RE_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const RE_PHASE = /^[a-z0-9][a-z0-9._:-]{0,63}$/;
@@ -94,7 +112,7 @@ function parseRole(raw, fallback = 'chat') {
   const value = String(raw ?? '').trim().toLowerCase();
   if (value === 'ambient') return 'chat';
   if (raw == null) return fallback;
-  if (!ROLE_SET.has(value)) throw new Error(`Invalid DSH_MODULATOR_ROLE "${raw}"`);
+  if (!ROLE_SET.has(value)) throw new Error(`Invalid role "${raw}" in the plugin options or MODULATOR_ROLE`);
   return value;
 }
 
@@ -102,7 +120,7 @@ function parseMode(raw, fallback = null) {
   const value = String(raw ?? '').trim().toLowerCase();
   if (value === 'shadow') return 'silent';
   if (raw == null) return fallback;
-  if (!RUN_MODE_SET.has(value)) throw new Error(`Invalid DSH_MODULATOR_MODE "${raw}"`);
+  if (!RUN_MODE_SET.has(value)) throw new Error(`Invalid mode "${raw}" in the plugin options or MODULATOR_MODE`);
   return value;
 }
 
@@ -165,14 +183,10 @@ function extractTextFromContent(content) {
     .join('\n');
 }
 
-// The project must not choose which file a review reads, which model receives the code or runs commands,
-// where the user's own configuration is, or that a build counts as a review, which nothing checks.
+// The project must not choose where the user's own configuration is, which holds the models that receive the
+// code, or that a build counts as a review, which nothing checks.
 const USER_ONLY_SETTINGS = [
-  'MODULATOR_MODEL_PROFILES', 'MODULATOR_PROFILE_CONTEXT',
-  'MODULATOR_REVIEW_MODEL', 'MODULATOR_SECOND_LOOK', 'MODULATOR_SPEC',
-  'DSH_MODULATOR_WITNESS', 'MODULATOR_WITNESS', 'DSH_MODULATOR_WITNESS_HOST',
-  'DSH_MODULATOR_WITNESS_TIMEOUT_MS', 'MODULATOR_WITNESS_TIMEOUT_MS',
-  'DSH_MODULATOR_REVIEW_DEPTH', 'MODULATOR_REVIEW_DEPTH', 'MODULATOR_USER_CONFIG', 'XDG_CONFIG_HOME',
+  'MODULATOR_REVIEW_DEPTH', 'MODULATOR_USER_CONFIG', 'XDG_CONFIG_HOME', 'HOME', 'USERPROFILE', 'APPDATA',
 ];
 
 /**
@@ -218,34 +232,25 @@ function detectOpenObligations(engine, sessionId) {
 }
 
 /**
- * Resolve plugin configuration from explicit options and `DSH_MODULATOR_*` / `MODULATOR_*` env vars.
+ * Resolve plugin configuration from explicit options, and from the variables in `../env.mjs`.
  */
 export function resolveDshPluginConfig(options = {}, env = process.env) {
   const cwd = resolve(options.cwd ?? process.cwd());
   // Set only by a running review. The child loads the same overlay as the build, and there the
   // overlay's role and mode must not turn the review into another build that is reviewed again.
-  const rawDepth = pickEnv(env, 'DSH_MODULATOR_REVIEW_DEPTH', 'MODULATOR_REVIEW_DEPTH');
+  const rawDepth = env.MODULATOR_REVIEW_DEPTH;
   const reviewDepth = rawDepth ? Math.max(0, Math.floor(Number(rawDepth) >= 0 ? Number(rawDepth) : 1)) : 0;
-  const envMode = pickEnv(env, 'DSH_MODULATOR_MODE', 'MODULATOR_MODE');
-  const role = reviewDepth > 0 ? 'review'
-    : parseRole(options.role ?? pickEnv(env, 'DSH_MODULATOR_ROLE', 'MODULATOR_ROLE'), 'chat');
+  const role = reviewDepth > 0 ? 'review' : parseRole(options.role ?? env.MODULATOR_ROLE, 'chat');
+  const envMode = env.MODULATOR_MODE;
   const explicitMode = parseMode(reviewDepth > 0 ? envMode ?? options.mode : options.mode ?? envMode, null);
-  const setting = (value, key) => String(value ?? pickEnv(env, `DSH_MODULATOR_${key}`, `MODULATOR_${key}`) ?? '').trim() || null;
+  const setting = (value) => String(value ?? '').trim() || null;
   // Null leaves the choice to the user's own configuration. An empty value turns the check off.
-  const rawWitness = options.witness ?? pickEnv(env, 'DSH_MODULATOR_WITNESS', 'MODULATOR_WITNESS');
-  const witnessTimeoutMs = Math.floor(Number(pickEnv(env, 'DSH_MODULATOR_WITNESS_TIMEOUT_MS', 'MODULATOR_WITNESS_TIMEOUT_MS')));
-  const rawStacks = options.stacks ?? options.stack ?? pickEnv(env, 'DSH_MODULATOR_STACK', 'MODULATOR_STACK');
+  const rawWitness = options.witness;
+  const rawStacks = options.stacks ?? options.stack;
   const stacks = Array.isArray(rawStacks) ? parseCsvList(rawStacks) : parseStackChoice(rawStacks);
-  const disabledRules = parseCsvList(
-    options.disabledRules ??
-      options.disabled_rules ??
-      pickEnv(env, 'DSH_MODULATOR_DISABLE_RULES', 'MODULATOR_DISABLE_RULES'),
-  );
-  const rawStateEnv = pickEnv(env, 'DSH_MODULATOR_STATE_DIR', 'MODULATOR_STATE_DIR');
+  const disabledRules = parseCsvList(options.disabledRules ?? options.disabled_rules);
   const stateDir = resolve(
-    options.stateDir ??
-      options.state_dir ??
-      (rawStateEnv?.trim() ? rawStateEnv.trim() : defaultStateDir()),
+    options.stateDir ?? options.state_dir ?? (env.MODULATOR_STATE_DIR?.trim() || defaultStateDir()),
   );
   const recordsDir = resolve(options.recordsDir ?? defaultRecordsDir(stateDir));
   const scratchDir = resolve(options.scratchDir ?? join(stateDir, 'scratch'));
@@ -262,13 +267,12 @@ export function resolveDshPluginConfig(options = {}, env = process.env) {
     scratchDir,
     trustStorePath,
     reviewDepth,
-    bin: String(options.bin ?? env?.DSH_MODULATOR_BIN ?? '').trim() || null,
-    reviewModel: setting(options.reviewModel ?? options.review_model, 'REVIEW_MODEL'),
-    secondLook: setting(options.secondLook ?? options.second_look, 'SECOND_LOOK'),
-    specPath: setting(options.specPath ?? options.spec, 'SPEC'),
+    bin: setting(options.bin),
+    reviewModel: setting(options.reviewModel ?? options.review_model),
+    secondLook: setting(options.secondLook ?? options.second_look),
+    specPath: setting(options.specPath ?? options.spec),
     witness: rawWitness == null ? null : String(rawWitness).trim(),
-    witnessHost: String(options.witnessHost ?? options.witness_host ?? env?.DSH_MODULATOR_WITNESS_HOST ?? '').trim() || 'dsh',
-    witnessTimeoutMs: witnessTimeoutMs > 0 && witnessTimeoutMs < 2 ** 31 ? witnessTimeoutMs : DSH_WITNESS_TIMEOUT_MS,
+    witnessHost: setting(options.witnessHost ?? options.witness_host) ?? 'dsh',
   };
 }
 
@@ -285,34 +289,53 @@ export function attachDshModulator(ctx, options = {}) {
   const cfg = resolveDshPluginConfig(options, env);
   const clock = typeof options.clock === 'function' ? options.clock : () => Date.now();
   const strictActivation = options.strictActivation !== false;
+  const notices = options.notices ?? createNotices(ctx);
 
-  // Visible off switch: register zero mutating hooks and return cleanly.
-  if (cfg.explicitMode === 'off') {
-    return {
-      ok: true,
-      active: false,
-      mode: 'off',
-      role: cfg.role,
-      config: cfg,
-      capabilities: buildDshAdapterCapabilities(),
-      adapter: null,
-      engine: null,
-      recordStore: null,
-      resolution: null,
-      warnings: [],
-      errors: [],
-      issues: [],
-      dispose() {},
-    };
-  }
+  const inactive = () => ({
+    ok: true,
+    active: false,
+    mode: 'off',
+    role: cfg.role,
+    config: cfg,
+    capabilities: buildDshAdapterCapabilities(),
+    adapter: null,
+    engine: null,
+    recordStore: null,
+    resolution: null,
+    warnings: [],
+    errors: [],
+    issues: [],
+    dispose() {},
+  });
+  if (cfg.explicitMode === 'off') return inactive();
+
+  const repoRoot = checkoutRoot(cfg.cwd);
+  // A stand-in for the host, as in `npm run rehearse`, must not act on the user's own configuration.
+  const inDsh = Boolean(cfg.bin || ctx.get?.('profileContext'));
+  const settings = resolveSessionConfig({
+    // A review reads only the config that its build wrote for it.
+    adapterId: 'dsh', cwd: repoRoot, env, useUserConfig: inDsh && (cfg.reviewDepth === 0 || Boolean(env.MODULATOR_USER_CONFIG)),
+    cliFlags: {
+      mode: cfg.explicitMode, disabledRules: parseCsvList(options.disabledRules ?? options.disabled_rules),
+      review: options.reviewModel ?? options.review_model, secondLook: options.secondLook ?? options.second_look,
+      witness: options.witness, role: options.role,
+    },
+    flagSource: 'plugin options',
+  });
+  cfg.reviewModel = settings.models.review;
+  cfg.secondLook = settings.models.secondLook;
+  cfg.witness = settings.models.witness;
+  if (cfg.reviewDepth === 0 && settings.role === 'build') cfg.role = 'build'; // Also from the user config.
+
+  const effectiveMode = settings.mode;
+  if (effectiveMode === 'off') return inactive();
 
   // Enforce out-of-repo scratch directory before activating.
-  const repoRoot = checkoutRoot(cfg.cwd);
   const storage = [cfg.stateDir, cfg.scratchDir, cfg.recordsDir, cfg.trustStorePath ?? join(cfg.stateDir, 'trust-store.json')];
   const invalidPath = storage.find(path => !isPathOutsideCheckout(path, repoRoot));
   if (invalidPath) {
     const err = new Error(
-      `DSH_MODULATOR_STATE_DIR and storage paths must be strictly outside repository checkout (${repoRoot}): ${invalidPath}`,
+      `MODULATOR_STATE_DIR, the plugin option "stateDir" and storage paths must be strictly outside repository checkout (${repoRoot}): ${invalidPath}`,
     );
     if (strictActivation) throw err;
     return { ok: false, active: false, errors: [err.message], issues: [], dispose() {} };
@@ -326,7 +349,7 @@ export function attachDshModulator(ctx, options = {}) {
     ...(options.packsDir ? { packsDir: options.packsDir } : {}),
     repoPath: repoRoot,
     stacks: cfg.stacks,
-    opinions: parseCommaList(pickEnv(env, 'DSH_MODULATOR_OPINIONS', 'MODULATOR_OPINIONS')),
+    opinions: settings.opinions,
     detectStacks: cfg.stacks === null &&
       !options.extraPacks?.some?.((item) => (item?.pack ?? item)?.layer === 'stack'),
     ...(options.includeUniversal !== undefined ? { includeUniversal: options.includeUniversal } : {}),
@@ -335,43 +358,7 @@ export function attachDshModulator(ctx, options = {}) {
     includeFailedTeamPacks: true,
   });
 
-  const effectiveMode =
-    cfg.explicitMode ??
-    parseMode(discovered.config?.mode, null) ??
-    'active';
-
-  // If `.modulator/config.json` itself sets mode=off and env/options did not override, honor off.
-  if (effectiveMode === 'off') {
-    return {
-      ok: true,
-      active: false,
-      mode: 'off',
-      role: cfg.role,
-      config: cfg,
-      capabilities: buildDshAdapterCapabilities(),
-      adapter: null,
-      engine: null,
-      recordStore: null,
-      resolution: null,
-      warnings: [],
-      errors: [],
-      issues: [],
-      dispose() {},
-    };
-  }
-
-  const mergedDisabledRules = [
-    ...new Set([
-      ...(Array.isArray(discovered.config?.disabled_rules) ? discovered.config.disabled_rules : []),
-      ...cfg.disabledRules,
-    ]),
-  ];
-  const disabledRulesSource =
-    cfg.disabledRules.length > 0
-      ? 'DSH_MODULATOR_DISABLE_RULES'
-      : discovered.config_path
-        ? '.modulator/config.json'
-        : 'config';
+  const { disabledRules, disabledRulesSource } = settings;
 
   const probeCaps = buildDshAdapterCapabilities(options.capabilities ? { capabilities: options.capabilities } : {});
   const packInputs = [
@@ -385,7 +372,7 @@ export function attachDshModulator(ctx, options = {}) {
     trustStore,
     repoPath: repoRoot,
     interactive: false,
-    disabledRules: mergedDisabledRules,
+    disabledRules,
     disabledRulesSource,
     builtInRules: DSH_BUILT_IN_RULES,
     repoBudgets: discovered.config?.budgets ?? null,
@@ -471,10 +458,10 @@ export function attachDshModulator(ctx, options = {}) {
     .map((p) => p.digest);
 
   const engine = createEngine({
-    modelProfiles: loadModelProfiles('dsh', repoRoot, registry, env),
+    modelProfiles: settings.modelProfiles ? loadModelProfiles('dsh', repoRoot, registry, env) : [],
     packs: [...basePackOpts.packs, ...extraLoadedPacks],
     approvedTeamDigests: [...new Set([...basePackOpts.approvedTeamDigests, ...extraApprovedDigests])],
-    disabledRules: [...mergedDisabledRules, ...resolution.builtInRules],
+    disabledRules: [...disabledRules, ...resolution.builtInRules],
     registry,
     capabilities: adapter.getCapabilities(),
     mode: effectiveMode,
@@ -492,17 +479,20 @@ export function attachDshModulator(ctx, options = {}) {
   });
 
   const digestRoles = stackDigestRoles(resolution.activeRules);
-  const stackOptions = {
-    observeTypeScript: digestRoles.typescript.has(cfg.role),
-    observeElixir: digestRoles.elixir.has(cfg.role),
-    fileRules: digestRoles.files.has(cfg.role) ? fileCheckRules(resolution.activeRules) : [],
-  };
+  const stackOptionsFor = (role) => ({
+    observeTypeScript: digestRoles.typescript.has(role),
+    observeElixir: digestRoles.elixir.has(role),
+    fileRules: digestRoles.files.has(role) ? fileCheckRules(resolution.activeRules) : [],
+  });
+  const describeRule = ruleDescriptions(resolution.activeRules);
   const maxElapsedMs = adapter.getCapabilities().budgets?.parent_task_limits?.max_elapsed_ms ?? null;
-  const reviewsBuilds = cfg.role === 'build' && cfg.reviewDepth === 0 && effectiveMode === 'active';
-  const { spec, error: specError } = reviewsBuilds ? readSpec(cfg.cwd, cfg.specPath) : {};
-  if (specError) warnUser(`Reviews work without the spec ${cfg.specPath}: ${specError}.`);
+  const canReview = cfg.reviewDepth === 0 && effectiveMode === 'active';
+  // Only the agent of the user is reviewed. Its subagents return their work to it.
+  const reviewsBuild = (st) => canReview && st.role === 'build' && !st.parentId;
+  const configuredSpec = canReview && cfg.role === 'build' ? loadSpec(cfg.cwd, cfg.specPath) : null;
+  for (const warning of settings.warnings) warnUser(`${warning}.`);
   let witnessModels = null; // Read by `getWitnessModels`.
-  if (reviewsBuilds && cfg.witness) getWitnessModels(); // Report an unusable setting before the work starts.
+  if (canReview && cfg.role === 'build' && cfg.witness) getWitnessModels(); // Report an unusable setting before the work starts.
   const stopReviews = new AbortController();
   const sessionStates = new Map();
   const callByToken = new Map();
@@ -541,21 +531,28 @@ export function attachDshModulator(ctx, options = {}) {
       const sharesFiles = Boolean(parent) && sameDirectory(parent.cwd, sessionCwd);
       const verified = sharesFiles ? parent.verified : {};
       if (sharesFiles) engine.shareTestHistory(id, parentId);
+      const role = parent?.role ?? cfg.role;
       st = {
         id,
         cwd: sessionCwd,
         parentId,
         verified,
         ended: false,
-        role: cfg.role,
-        phase: defaultPhaseForRole(cfg.role, cfg.reviewDepth),
+        role,
+        phase: defaultPhaseForRole(role, cfg.reviewDepth),
         model: formatModelLabel(modelSelection ?? agent?.options),
         selection: modelSelection ?? agent?.options ?? null,
-        // Only the agent of the user is reviewed. Its subagents return their work to it.
-        buildStart: cfg.role === 'build' && !parentId ? markHead(sessionCwd) : null,
+        buildStart: role === 'build' && !parentId ? markHead(sessionCwd) : null,
+        baseline: null, // The uncommitted files at the build command, or false when Git could not save them.
+        spec: configuredSpec,
+        commands: new Map(), // The workflow commands of the user, by message ID.
+        activity: createActivityLog({ show: (line) => tellUser(st, line), describeRule }),
+        warned: false, // Whether the last finish came with a warning.
+        told: new Set(), // The lines that a session shows only once.
         requests: new Map(),
         reviewPasses: 0,
         openReview: null,
+        failedReviewRevision: undefined,
         secondLookUsed: false,
         nextWitnessModel: 0,
         witnessed: new Set(), // Each model searches once per session.
@@ -567,7 +564,7 @@ export function attachDshModulator(ctx, options = {}) {
         seq: 0,
         turnCallIndex: 0,
         diffReads: new Map(),
-        stackSession: createStackSession(stackOptions, verified),
+        stackSession: createStackSession(stackOptionsFor(role), verified),
         pendingFinish: null,
         pendingFinishObservations: null,
         pendingUnresolved: null,
@@ -613,6 +610,9 @@ export function attachDshModulator(ctx, options = {}) {
   function evaluateAndDeliver(event, deliveryCtx) {
     const decision = engine.evaluate(event);
     const outcomes = adapter.applyDecision(decision, event, deliveryCtx);
+    const activity = sessionStates.get(event.session_id)?.activity;
+    activity?.decide(event, decision);
+    activity?.report(outcomes);
     if (outcomes.length > 0) {
       engine.reportDelivery(outcomes);
       options.onDelivery?.(event, decision.actions, outcomes);
@@ -646,29 +646,119 @@ export function attachDshModulator(ctx, options = {}) {
 
   function settleSessionTells(sessionId, callId, reason = null) {
     const { messages, outcomes } = adapter.settleTells(sessionId, callId, reason);
+    sessionStates.get(sessionId)?.activity.report(outcomes);
     if (outcomes.length > 0) {
       engine.reportDelivery(outcomes);
     }
     return messages;
   }
 
-  function warnUser(message) {
-    // A raw stdin means that a terminal UI draws the screen, and stderr would write over it.
-    if (process.stderr.isTTY && process.stdin.isRaw) ctx.logger?.warn('%s', message);
-    else process.stderr.write(`modulator: ${message}\n`);
+  function warnUser(message, st = null) {
+    if (st) st.warned = true;
+    notices.warn(message, st ? userSession(st).id : options.sessionId);
   }
 
-  function ensureStarted(st) {
-    if (st.started) return;
-    st.started = true;
-    const observations = captureObservationsForEvent({
+  /** The session that the user sees. The lines of a subagent belong to it. */
+  function userSession(st) {
+    let top = st;
+    while (top.parentId && sessionStates.has(top.parentId)) top = sessionStates.get(top.parentId);
+    return top;
+  }
+
+  /** Show one line to the user. With `once`, a session shows the line of that name only once. */
+  function tellUser(st, line, once = null) {
+    if (!canReview || settings.notices === 'off') return; // Not in silent mode or in a review, whose output a program reads.
+    const top = userSession(st);
+    if (once && top.told.has(once)) return;
+    if (once) top.told.add(once);
+    notices.show(top.id, line);
+  }
+
+  function loadSpec(cwd, path, st = null) {
+    const { spec, error } = readSpec(cwd, path);
+    if (error) warnUser(`Reviews work without the spec ${path}: ${error}.`, st);
+    return spec;
+  }
+
+  /** How the user can skip the review that a build starts, or null when a build starts none. */
+  function reviewCost() {
+    const rules = resolution.activeRules.filter(({ rule }) => rule.do.review).map(({ rule }) => rule.id);
+    if (!rules.length || (!cfg.reviewModel && getWitnessModels().length)) return null;
+    const names = rules.join(',');
+    return `Your model provider bills each review. To skip reviews, turn off ${names} in ${
+      notices.hasWeb ? 'the settings of this plugin' : '"disabled_rules" of your user config'}`;
+  }
+
+  /** Save the uncommitted files from before the build command, because they are not part of the build. */
+  function saveBaseline({ cwd, buildStart }) {
+    if (!canReview || !buildStart.head) return null;
+    const repo = join(cfg.scratchDir, `baseline-${randomUUID()}`);
+    try {
+      if (!runGit(cwd, ['status', '--porcelain']).trim()) return null;
+      mkdirSync(cfg.scratchDir, { recursive: true });
+      return { repo, ...captureBuildBaseline(checkoutRoot(cwd), buildStart.head, repo) };
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Read the workflow command in a message of the user. `build` turns on the build checks of this session
+   * and gives the spec to its reviewers. A session that is already in `build` stays there.
+   */
+  function takeCommand(st, message) {
+    if (effectiveMode !== 'active') return;
+    const isUser = message?.source?.kind === 'user' && !st.parentId;
+    const command = isUser ? parseWorkflowCommand(extractTextFromContent(message.content)) : null;
+    if (!command || st.commands.has(message.id)) return;
+    st.commands.set(message.id, command.command);
+    st.told.add('on'); // The user already knows the commands.
+    if (command.command !== 'build' || cfg.reviewDepth > 0) return;
+    if (st.role !== 'build') {
+      st.role = 'build';
+      st.phase = defaultPhaseForRole('build');
+      st.buildStart = markHead(st.cwd);
+      st.baseline = saveBaseline(st);
+      st.stackSession = createStackSession(stackOptionsFor('build'), st.verified);
+      // The checks compare later changes with the files as they are now. Before the first step, `ensureStarted` does it.
+      if (st.started) observeStart(st);
+    }
+    const specPath = command.specPath ?? cfg.specPath;
+    if (specPath) st.spec = loadSpec(st.cwd, specPath, st);
+    const cost = reviewCost();
+    tellUser(st, activityLine(`build checks are on for this session${cost ? `. A build can start up to two reviews per session. ${cost}` : ''}`));
+    if (cost) st.told.add('review-cost');
+  }
+
+  /** Say that Modulator is there, in a new session only. */
+  function tellStart(st) {
+    if (!st.parentId) tellUser(st, activityLine(`on. Start with ${dshCommand('spec')} <goal>`), 'on');
+  }
+
+  /** Say once that nothing checks the source that the agent edits. */
+  function tellChecksOff(st, tool, path) {
+    if (st.role !== 'chat' || !EDIT_TOOLS.has(tool) || !path || !RE_SOURCE_FILE.test(path)) return;
+    if (userSession(st).told.has('checks-off') || !isChangedInGit(st.cwd, path)) return;
+    tellUser(st, activityLine(`checks are off. Use ${dshCommand('build')} <spec.md> to turn them on`), 'checks-off');
+  }
+
+  /** The files and the project at the start. It also sets what the stack checks compare with. */
+  function observeStart(st) {
+    return captureObservationsForEvent({
       cwd: st.cwd,
       eventType: 'start',
+      disabledRules,
       ...st.stackSession.contexts(),
       role: st.role,
       elapsedMs: elapsedMs(st),
       maxElapsedMs,
     });
+  }
+
+  function ensureStarted(st) {
+    if (st.started) return;
+    st.started = true;
+    const observations = observeStart(st);
     const startEvent = recordEvent({
       schema_version: SCHEMA_VERSIONS.EVENT,
       session_id: st.id,
@@ -699,7 +789,15 @@ export function attachDshModulator(ctx, options = {}) {
   function addReviewScope(st, git) {
     // Without a complete diff the engine already reports the review as undetermined.
     if (!st.buildStart || !git || !(git.dirty === false || git.diff_sha256)) return null;
-    const scope = captureReviewScope(st.cwd, st.buildStart, git);
+    const { baseline, buildStart } = st;
+    const scope = baseline === false ? null : captureReviewScope(st.cwd, buildStart, git, baseline?.tree);
+    // The files from before the command belong to the commit of that moment.
+    if (baseline === false || (baseline && scope?.base !== buildStart.head)) {
+      // A known base without a revision: nothing can be reviewed, and the user is told.
+      git.review_base_sha = buildStart.head;
+      git.unreviewable_commits = true;
+      return null;
+    }
     if (scope?.base) git.review_base_sha = scope.base;
     if (scope?.revision) git.review_sha256 = scope.revision;
     if (scope?.problem) git.unreviewable_commits = true;
@@ -718,14 +816,24 @@ export function attachDshModulator(ctx, options = {}) {
         : limit && `The current changes did not get a self-review: ${PARENT_LIMIT_REASONS[limit.decision.suppression_reason]}.`;
     if (!reason) return;
     st.reviewSkipTold = true;
-    warnUser(reason);
+    warnUser(reason, st);
+  }
+
+  /** The model providers of this profile. The review runs in the headless profile, which does not have those of the web page. */
+  function providerRows() {
+    return [...(ctx.get?.('loader')?.entries?.() ?? [])]
+      .filter(({ options: row }) => PROVIDER_ROWS.has(row?.id) && row.config)
+      .map(({ options: { id, config } }) => ({ id, config }));
   }
 
   function reviewHost() {
     const profile = ctx.get?.('profileContext');
     // A stand-in for the host, as in tests and `npm run rehearse`, must not start a paid review.
-    if (!cfg.bin && !profile) throw new Error('the plugin does not run in dsh, and DSH_MODULATOR_BIN is not set');
-    return { bin: cfg.bin ?? 'dsh', env, overlays: profile?.overlayPaths ?? [], stateDir: cfg.stateDir, dshHome: profile?.home };
+    if (!cfg.bin && !profile) throw new Error('the plugin does not run in dsh, and its option "bin" is not set');
+    return {
+      ...(cfg.bin ? { bin: cfg.bin } : runningDsh() ?? { bin: 'dsh' }), env, disabledRules,
+      overlays: profile?.overlayPaths ?? [], providers: providerRows(), stateDir: cfg.stateDir, dshHome: profile?.home,
+    };
   }
 
   /**
@@ -733,6 +841,9 @@ export function attachDshModulator(ctx, options = {}) {
    * Resolves to `{ message }` when the builder must continue, and to `{ passed }` otherwise.
    */
   async function reviewBuild(st, action, observations, signal) {
+    st.activity.reviewStarted();
+    const cost = st.told.has('review-cost') ? null : reviewCost();
+    if (cost) tellUser(st, activityLine(cost), 'review-cost');
     const { git } = observations;
     const builder = st.selection?.provider && st.selection.model ? st.selection : null;
     // The builder's reasoning effort may not exist on another model.
@@ -750,6 +861,7 @@ export function attachDshModulator(ctx, options = {}) {
       maxReviewPasses: retries.max_review_passes_per_session,
       prompt: action.message?.replace('[unavailable]', '').trim() ?? '', // The shipped rule has no text here.
       baseSha: git?.review_base_sha ?? null,
+      baseline: st.baseline,
       budgetLimits,
       spentMs: elapsedMs(st),
       reviewTimeoutMs: options.reviewTimeoutMs ?? DSH_REVIEW_TIMEOUT_MS,
@@ -757,7 +869,7 @@ export function attachDshModulator(ctx, options = {}) {
       reviewRunner: (params) => {
         if (!selection) throw new Error('the review model must have the form provider/model');
         return runDshReview({
-          ...params, host: reviewHost(), selection, task: describeTask({ spec, requests: [...st.requests.values()] }),
+          ...params, host: reviewHost(), selection, task: describeTask({ spec: st.spec, requests: [...st.requests.values()] }),
         });
       },
     });
@@ -801,10 +913,13 @@ export function attachDshModulator(ctx, options = {}) {
     }
     if (signal.aborted) return { passed: false };
     if (!outcome.ok) {
-      // A review that could not run must not stop the build.
-      warnUser(`The current changes did not get a self-review: ${String(outcome.failure_reason).replace(/\s+/g, ' ').slice(0, 500)}.`);
+      // A review that could not run must not stop the build or re-run on the same unchanged revision.
+      st.failedReviewRevision = buildRevision(git);
+      warnUser(`The current changes did not get a self-review: ${String(outcome.failure_reason).replace(/\s+/g, ' ').slice(0, 500)}.`, st);
       return { passed: false };
     }
+    st.failedReviewRevision = undefined;
+    st.openReview = null;
     if (findings) {
       st.openReview = { result, revision: buildRevision(git), reminded: false };
       st.phase = `repair-${st.reviewPasses}`;
@@ -823,8 +938,8 @@ export function attachDshModulator(ctx, options = {}) {
   }
 
   /**
-   * Check that the builder acted on the findings. A change clears them, because nothing reviews a
-   * repair again. A builder that changes nothing is asked once, and then the user decides.
+   * When no further review runs, a change clears the findings.
+   * A builder that changes nothing is asked once, and then the user decides.
    */
   function checkRepair(st, git) {
     const { result, revision, reminded } = st.openReview;
@@ -839,7 +954,7 @@ export function attachDshModulator(ctx, options = {}) {
       return { message: `Your changes are the same as when the review reported these findings:\n${open}\nFix each correct finding. If a finding is wrong, leave that code as it is and say why in your final answer.` };
     }
     st.openReview = null;
-    warnUser(`The build finished without a change for these review findings. Check the reasons it gave:\n${open}`);
+    warnUser(`The build finished without a change for these review findings. Check the reasons it gave:\n${open}`, st);
     return { passed: false };
   }
 
@@ -850,31 +965,25 @@ export function attachDshModulator(ctx, options = {}) {
     const { message, skipped } = await runDshSecondLook({
       host: reviewHost(),
       selection: parseDshModel(cfg.secondLook, st.selection),
-      spec,
+      spec: st.spec,
       requests: [...st.requests.values()],
       cwd: st.cwd,
       scratchDir: cfg.scratchDir,
       sessionId: st.id,
       baseSha: git?.review_base_sha ?? null,
+      baseline: st.baseline,
       timeoutMs: Math.min(options.secondLookTimeoutMs ?? DSH_SECOND_LOOK_TIMEOUT_MS, (maxElapsedMs ?? Infinity) - elapsedMs(st)),
       signal,
     });
     if (signal.aborted) return null;
-    if (skipped) warnUser(`The second look was skipped: ${skipped.replace(/\s+/g, ' ').slice(0, 500)}.`);
+    if (skipped) warnUser(`The second look was skipped: ${skipped.replace(/\s+/g, ' ').slice(0, 500)}.`, st);
     return message ?? null;
   }
 
   /** The models that look for counterexamples to a finished build, or an empty list. */
   function getWitnessModels() {
     if (witnessModels) return witnessModels;
-    let setting = cfg.witness;
-    // A stand-in for the host, as in `npm run rehearse`, must not act on the user's own configuration.
-    if (setting === null && (cfg.bin || ctx.get?.('profileContext'))) {
-      const { config, warnings } = loadUserConfig({ checkout: repoRoot, env });
-      for (const warning of warnings) warnUser(`${warning}.`);
-      setting = config.witness_models?.join(',') ?? null;
-    }
-    const models = setting ? parseWitnessModels(setting) : [];
+    const models = cfg.witness ? parseWitnessModels(cfg.witness) : [];
     if (!models) warnUser('The witness check is off, because its setting is not one or two provider/model[:thinking] or self names separated by a comma.');
     const validHost = ['dsh', 'pi'].includes(cfg.witnessHost);
     if (models?.length && !validHost) warnUser(`The witness check is off, because its host must be dsh or pi, not "${oneLine(cfg.witnessHost, 100)}".`);
@@ -892,17 +1001,18 @@ export function attachDshModulator(ctx, options = {}) {
   /** Let one other model search, in `dsh` or in Pi. Resolves as `findWitnesses` does and never rejects. */
   async function searchWitnesses(st, model, project) {
     const params = {
-      ...project, model, scratchDir: cfg.scratchDir, task: describeTask({ spec, requests: [...st.requests.values()] }),
+      ...project, model, scratchDir: cfg.scratchDir, task: describeTask({ spec: st.spec, requests: [...st.requests.values()] }),
     };
+    const timeoutMs = options.witnessTimeoutMs ?? DSH_WITNESS_TIMEOUT_MS;
     try {
       const host = reviewHost(); // Refuses to start a real host from a stand-in.
       return cfg.witnessHost === 'pi'
         ? await findWitnesses({ // `pi` comes from the PATH.
-          ...params, reviewDepth: cfg.reviewDepth,
+          ...params, reviewDepth: cfg.reviewDepth, runSearch: searchWithPiProgram,
           // Pi and its providers read their own settings, including PI_CODING_AGENT_DIR and endpoint URLs.
-          env: { ...withoutProjectSettings(ctx, env, Object.keys(env)), PI_MODULATOR_WITNESS_TIMEOUT_MS: String(cfg.witnessTimeoutMs) },
+          env: withoutProjectSettings(ctx, env, Object.keys(env)), timeoutMs,
         })
-        : await findDshWitnesses({ ...params, host, timeoutMs: cfg.witnessTimeoutMs });
+        : await findDshWitnesses({ ...params, host, timeoutMs });
     } catch (error) {
       return { skipped: String(error?.message ?? error) };
     }
@@ -917,10 +1027,10 @@ export function attachDshModulator(ctx, options = {}) {
   async function takeWitnesses(st, git, signal) {
     const change = buildRevision(git);
     const project = () => ({
-      root: checkoutRoot(st.cwd), baseSha: git?.review_base_sha ?? null, env, signal,
+      root: checkoutRoot(st.cwd), baseSha: git?.review_base_sha ?? null, baseline: st.baseline, env, signal,
       remainingMs: (maxElapsedMs ?? Infinity) - elapsedMs(st),
     });
-    const tellSkipped = (check, reason) => warnUser(`The ${check} was skipped: ${reason.replace(/\s+/g, ' ').slice(0, 500)}.`);
+    const tellSkipped = (check, reason) => warnUser(`The ${check} was skipped: ${reason.replace(/\s+/g, ' ').slice(0, 500)}.`, st);
 
     if (st.openWitnesses) {
       const open = st.openWitnesses;
@@ -937,8 +1047,8 @@ export function attachDshModulator(ctx, options = {}) {
         }
       }
       if (open.failing.length) {
-        warnUser(`The agent finished although these probes of ${open.found.model} still fail. Check whether the task requires what they expect: ${
-          open.failing.map(({ summary, runCmd }) => oneLine(summary || runCmd, 300)).join(' | ')}`);
+        warnUser(`These probes of ${open.found.model} still fail on the version checked. Check whether the task requires what they expect: ${
+          open.failing.map(({ summary, runCmd }) => oneLine(summary || runCmd, 300)).join(' | ')}`, st);
       }
       dropWitnesses(st);
     }
@@ -968,6 +1078,18 @@ export function attachDshModulator(ctx, options = {}) {
       return formatWitnessMessage(found);
     }
     return null;
+  }
+
+  /** The instructions of the workflow command in a message, for the model. */
+  function loadSkill(st, message) {
+    const command = st.commands.get(message?.id);
+    if (!command) return [];
+    try {
+      return [skillMessage(command)];
+    } catch (error) {
+      warnUser(`The instructions of ${dshCommand(command)} could not be loaded: ${oneLine(String(error?.message ?? error), 300)}.`, st);
+      return [];
+    }
   }
 
   /** What a call does, each with its own ID: one item, or one for each file of a patch. */
@@ -1048,6 +1170,7 @@ export function attachDshModulator(ctx, options = {}) {
       blockReason: deliveryCtx.block?.reason ?? null,
     };
     callByToken.set(tokenKey, tracked);
+    if (tracked.blocked) st.activity.flush();
     return tracked;
   }
 
@@ -1079,17 +1202,28 @@ export function attachDshModulator(ctx, options = {}) {
 
   // 2. Agent lifecycle tracking (`agent/created` + `agent/pre-step`).
   if (typeof ctx?.on === 'function') {
-    const dCreated = ctx.on('agent/created', ({ agent } = {}) => {
+    const dCreated = ctx.on('agent/created', ({ agent, source } = {}) => {
       if (!agent) return;
-      getSession(agent.session?.id ?? agent.id, { agent });
+      const st = getSession(agent.session?.id ?? agent.id, { agent });
+      if (source === 'resume' || source === 'compact') st.told.add('on');
+      if (notices.hasWeb) tellStart(st); // Before the first message, while the page is still empty.
     });
     if (typeof dCreated === 'function') disposers.push(dCreated);
+
+    // A command counts before the host builds the prompt, so its session starts as a build.
+    const dInserted = ctx.on('agent/inbox/inserted', ({ agent, message } = {}) => {
+      if (agent) takeCommand(getSession(agent.session?.id ?? agent.id, { agent }), message);
+    });
+    if (typeof dInserted === 'function') disposers.push(dInserted);
 
     const dPreStep = ctx.on('agent/pre-step', async (stepCtx, next) => {
       const st = getSession(stepCtx?.agent?.session?.id ?? stepCtx?.agent?.id, {
         agent: stepCtx?.agent,
         modelSelection: stepCtx?.modelSelection,
       });
+      const messages = stepCtx?.messages ?? [];
+      for (const message of messages) takeCommand(st, message);
+      tellStart(st);
       ensureStarted(st);
       st.turn += 1;
       st.ended = false;
@@ -1097,14 +1231,17 @@ export function attachDshModulator(ctx, options = {}) {
       st.pendingFinishObservations = null;
       st.finalMessage = null;
       st.turnCallIndex = 0;
-      if (reviewsBuilds && !st.parentId) {
+      if (reviewsBuild(st)) {
         // What the user asked for. Reviews judge the change by it.
-        for (const message of stepCtx?.messages ?? []) {
+        for (const message of messages) {
           const text = message?.source?.kind === 'user' ? extractTextFromContent(message.content).trim() : '';
           if (text) st.requests.set(message.id ?? text, text);
         }
       }
-      return next();
+      const skills = messages.flatMap((message) => loadSkill(st, message));
+      const decision = await next();
+      if (!skills.length || decision?.kind === 'reject') return decision;
+      return { ...decision, messages: [...(decision?.messages ?? messages), ...skills] };
     });
     if (typeof dPreStep === 'function') disposers.push(dPreStep);
 
@@ -1278,6 +1415,7 @@ export function attachDshModulator(ctx, options = {}) {
 
         evaluateAndDeliver(v2Event, deliveryCtx);
         shareCheck(st, v2Event);
+        if (!fileError) tellChecksOff(st, toolName, call.path);
       }
 
       // Strict silent-mode zero-mutation guarantee.
@@ -1286,6 +1424,7 @@ export function attachDshModulator(ctx, options = {}) {
       }
 
       const allowedCallNotes = settleCalls();
+      st.activity.flush();
       const allNoteTexts = [...allowedCallNotes, ...deliveryCtx.additionalContexts].filter(
         (t) => typeof t === 'string' && t.length > 0,
       );
@@ -1329,6 +1468,7 @@ export function attachDshModulator(ctx, options = {}) {
       st.pendingFinish = finishKind;
       st.pendingFinishObservations = null;
       st.pendingUnresolved = null;
+      st.warned = false;
 
       // Ordinary `chat` replies settle immediately unless an active obligation is open.
       if (st.role === 'chat' && !detectOpenObligations(engine, st.id)) {
@@ -1336,7 +1476,7 @@ export function attachDshModulator(ctx, options = {}) {
       }
 
       // Witnesses come from another model and from running code, so a review by the build's own model adds little.
-      const replacesReview = reviewsBuilds && !st.parentId && !cfg.reviewModel && getWitnessModels().length > 0;
+      const replacesReview = reviewsBuild(st) && !cfg.reviewModel && getWitnessModels().length > 0;
       const observations = captureObservationsForEvent({
         cwd: st.cwd,
         eventType: 'finish',
@@ -1349,6 +1489,9 @@ export function attachDshModulator(ctx, options = {}) {
         ...(replacesReview || (st.role === 'build' && st.parentId) ? { extraFacts: { reviews_disabled: true } } : {}),
       });
       const commitProblem = addReviewScope(st, observations.git);
+      if (st.failedReviewRevision !== undefined && buildRevision(observations.git) === st.failedReviewRevision) {
+        observations.facts = { ...(observations.facts ?? {}), reviews_disabled: true };
+      }
       st.pendingFinishObservations = observations;
 
       // Without a valid verdict the review checks do not run: prose is neither a pass nor a finding.
@@ -1382,7 +1525,8 @@ export function attachDshModulator(ctx, options = {}) {
 
       st.pendingUnresolved = describeUnresolvedChecks(decision.remaining_gaps ?? [], observations.git?.diff_sha256);
 
-      const continueWith = (message, summary) => {
+      const continueWith = (message, summary, hold) => {
+        st.activity.finish({ refused: true, ...hold });
         st.pendingFinish = null;
         st.pendingFinishObservations = null;
         if (typeof agent?.steer === 'function') {
@@ -1390,10 +1534,11 @@ export function attachDshModulator(ctx, options = {}) {
         }
       };
       if (deliveryCtx.finishRefusal?.refused) {
-        continueWith(deliveryCtx.finishRefusal.reason, 'Finish refused by Modulator');
+        continueWith(deliveryCtx.finishRefusal.reason, 'Finish refused by Modulator',
+          { ruleIds: decision.actions.map(({ rule_id: id }) => id) });
         return;
       }
-      if (!reviewsBuilds || st.parentId) return;
+      if (!reviewsBuild(st)) return;
 
       const { git } = observations;
       const stop = signal ? AbortSignal.any([signal, stopReviews.signal]) : stopReviews.signal;
@@ -1401,20 +1546,21 @@ export function attachDshModulator(ctx, options = {}) {
       const checked = deliveryCtx.review ? await reviewBuild(st, deliveryCtx.review, observations, stop)
         : st.openReview ? checkRepair(st, git) : null;
       if (checked?.message) {
-        continueWith(checked.message, 'Review findings from Modulator');
+        continueWith(checked.message, 'Review findings from Modulator',
+          deliveryCtx.review ? { enteredRepairPhase: true, reviewResult: { verdict: 'needs-fix' } } : { hold: 'findings' });
         return;
       }
       if (checked?.passed || (replacesReview && buildRevision(git) !== null)) {
         const message = await takeSecondLook(st, git, stop);
         if (message) {
-          continueWith(message, 'Second look from Modulator');
+          continueWith(message, 'Second look from Modulator', { secondLook: message });
           return;
         }
       }
       // Finish checks that are still open mean that the build is known to be incomplete.
       if (stop.aborted || decision.remaining_gaps?.length) return;
       const message = await takeWitnesses(st, git, stop);
-      if (message) continueWith(message, 'Witness check from Modulator');
+      if (message) continueWith(message, 'Witness check from Modulator', { witness: message });
     });
     if (typeof dTurnStopping === 'function') disposers.push(dTurnStopping);
 
@@ -1446,7 +1592,8 @@ export function attachDshModulator(ctx, options = {}) {
         if (finishKind && event.data?.reason?.kind === 'completed') {
           if (!handedOver) {
             const unresolved = st.pendingUnresolved;
-            if (unresolved && unresolved.key !== st.unresolvedTold) warnUser(unresolved.message);
+            if (unresolved && unresolved.key !== st.unresolvedTold) warnUser(unresolved.message, st);
+            st.activity.finish({ incompleteVerification: Boolean(unresolved), reviewSkipReason: st.warned });
             st.unresolvedTold = unresolved?.key ?? null;
           }
           engine.evaluate(recordEvent({
@@ -1512,7 +1659,10 @@ export function attachDshModulator(ctx, options = {}) {
       emittedEvents.length = 0;
       callByToken.clear();
       executedTokens.clear();
-      for (const st of sessionStates.values()) dropWitnesses(st);
+      for (const st of sessionStates.values()) {
+        dropWitnesses(st);
+        if (st.baseline) rmSync(st.baseline.repo, { recursive: true, force: true });
+      }
       sessionStates.clear();
       for (const fn of disposers.splice(0)) {
         try {
@@ -1526,33 +1676,42 @@ export function attachDshModulator(ctx, options = {}) {
 }
 
 /**
- * Standard Cordis plugin entrypoint invoked by `dsh --patch <overlay.yml>`.
- * Because Cordis isolates synchronous throws inside `apply()` and continues booting,
- * an activation failure installs fail-closed barriers on `agent/created`, `agent/pre-step`,
- * and `ctx.tools.guard()` so Guarantee 2 halts the session before any model call.
+ * Standard Cordis plugin entrypoint, for `dsh plugin add` and `dsh --patch <overlay.yml>`.
+ * A setting or a pack that cannot work is reported, and the session continues without Modulator.
  */
 export function apply(ctx, config = {}) {
-  let result;
+  const notices = createNotices(ctx);
+  const sessions = routeSessions(ctx, {
+    settingsKey: () => JSON.stringify(readSettings(config)),
+    onProblem: (problem, session) => notices.warn(problem, session),
+    attach(hostCtx, cwd, sessionId) {
+      const result = attachDshModulator(hostCtx, { cwd, ...readSettings(config), notices, sessionId, strictActivation: false });
+      const notice = result.active ? formatUnsupportedRules(result.resolution, { host: 'dsh', adapter: 'dsh' }) : '';
+      if (notice) process.stderr.write(notice);
+      return result;
+    },
+  });
+
+  // Headless mode runs one session in the folder of the process. A web profile gets its folders from the sessions.
+  const servesFolders = ['web', 'desktop'].includes(ctx?.get?.('profileContext')?.name);
+  const first = servesFolders ? null : sessions.start(config?.cwd ?? process.cwd());
+  if (first?.mode === 'off') return first;
+
+  sessions.register();
   try {
-    result = attachDshModulator(ctx, { ...config, strictActivation: false });
+    registerCommands(ctx, (agent, command) => {
+      const { result } = sessions.runOf(agent?.session);
+      if (result.active && result.mode === 'active') return null;
+      if (result.active && result.mode === 'silent') {
+        return `${dshCommand(command)} is unavailable while Modulator is in record-only mode.`;
+      }
+      const reason = `${dshCommand(command)} did not start, because Modulator ${result.ok ? 'is off' : 'could not start'} in this session.`;
+      notices.warn(reason, agent?.session?.id); // The page does not show the error of a command in an empty session.
+      return reason;
+    });
   } catch (error) {
-    result = { ok: false, active: false, errors: [error instanceof Error ? error.message : String(error)], dispose() {} };
+    notices.warn(`The commands are not available: ${String(error?.message ?? error)}`);
   }
-  if (!result.ok) {
-    const message = `Modulator dsh activation failed (fail-closed): ${(result.errors ?? []).join('; ')}`;
-    if (typeof ctx?.on === 'function') {
-      ctx.on('agent/created', () => {
-        throw new Error(message);
-      });
-      ctx.on('agent/pre-step', () => ({ kind: 'reject', reason: message }));
-    }
-    if (typeof ctx?.tools?.guard === 'function') {
-      ctx.tools.guard(() => message);
-    }
-    process.stderr.write(`${message}\n`);
-  } else if (result.active) {
-    const notice = formatUnsupportedRules(result.resolution, { host: 'dsh', adapter: 'dsh' });
-    if (notice) process.stderr.write(notice);
-  }
-  return result;
+  ctx?.effect?.(() => () => sessions.dispose());
+  return { ...(first ?? { ok: true, active: true }), dispose: sessions.dispose };
 }

@@ -49,6 +49,7 @@ export function readAgyPayload(payload) {
     ...(subagent ? { agent_id: id } : {}),
   };
   if (name === 'SessionStart') return subagent ? null : event;
+  if (name === 'PreInvocation') return subagent ? null : { ...event, hook_event_name: 'UserPromptSubmit', prompt: payload.lastUserInput };
   if (name === 'Stop') {
     // While a command runs in the background, `agy` continues when it ends and stops again. A server
     // that the model started as a daemon does not count as running.

@@ -5,8 +5,10 @@
 export const REVIEW_AUDIT_GUIDE = [
   'Inspect every changed and newly added file in full before deciding; keep checking remaining files and requirements after finding the first defect.',
   'Check each requirement in the request against the actual code: report concrete deviations from exact literal values, names, error or refusal paths, and null/empty/missing semantics, even when an existing helper or the builder\'s own tests accept a substitute.',
+  'Do not treat a test that only checks a method or spy was called as proof; verify the production code actually produces the required observable state, side effect, or output.',
   'Trace changed values across callers and producers, verify assertion operands resolve to real values, and check how rules behave in combination when limits, ordering, retries, cancellation, or filtering interact.',
   'Report only concrete defects or unmet explicit requirements as blocking, with exact file, line, and evidence; leave code that already follows the request as it is.',
+  'A defect that breaks required behavior is blocking when input or configuration the request allows can reach it. Whether a test exercises it does not change its severity.',
 ].join('\n');
 
 export const REVIEW_PROMPT = `Review the uncommitted change in this disposable copy: \`git status --short\` and \`git diff HEAD\`. Judge whether it does what was asked and what it breaks. Read the surrounding code and run what you need to confirm a finding. Do not fix anything.

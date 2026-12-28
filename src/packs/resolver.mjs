@@ -14,6 +14,7 @@ import {
   normalizeModelId,
   validateRulePack,
 } from '../contracts/index.mjs';
+import { isGuardId } from '../config/builtin-guards.mjs';
 import { buildExplainReport } from './explain.mjs';
 import { validateRepoConfig } from './loader.mjs';
 import {
@@ -891,7 +892,7 @@ export function resolvePacks(packInputs, options = {}) {
         pack_digest: null,
         source_path: null,
         disabled_by: disabledSource,
-        reason: `explicitly disabled via ${disabledSource} (rule not defined in loaded packs)`,
+        reason: `explicitly disabled via ${disabledSource} (${isGuardId(targetId) ? 'built-in guard' : 'rule not defined in loaded packs'})`,
       });
     }
   }

@@ -1,0 +1,11 @@
+{
+  "name": "@pathguided/modulator-kilo",
+  "description": "Modulator for Kilo Code",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./server": {
+      "import": "./server.mjs"
+    }
+  }
+}

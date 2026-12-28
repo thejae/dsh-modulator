@@ -8,14 +8,15 @@ import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isSelfReference, isWitnessReference, loadUserConfig, parseWitnessModels } from '../../config/user-config.mjs';
+import { isSelfReference, loadUserConfig, parseWitnessModels } from '../../config/user-config.mjs';
 import { assertOutsideRepo, writeFileAtomic } from '../../packs/local-files.mjs';
 import { redactText } from '../../packs/record-store.mjs';
-import { pickEnv } from '../env.mjs';
 import { clipText } from '../pi/isolated-review.mjs';
 import { sha256Prefixed } from '../pi/observations.mjs';
 import { extraCheckModel } from '../pi/spawn-review.mjs';
-import { findWitnesses, formatReplayMessage, formatWitnessMessage, oneLine, replayWitnesses } from '../pi/witness.mjs';
+import {
+  findWitnesses, formatReplayMessage, formatWitnessMessage, oneLine, replayWitnesses, searchWithPiProgram,
+} from '../pi/witness.mjs';
 import { MAX_CONTEXT_CHARS } from './adapter.mjs';
 import { reviewerEnv } from './spawn-review.mjs';
 
@@ -32,53 +33,31 @@ export const MIN_WITNESS_MS = VERIFY_MS + 60_000;
 // ---------------- Settings ----------------
 
 // Claude Code's own names, such as `opus` or `claude-opus-4-1`, have no provider. `self` is the build's own model.
-const RE_CLAUDE_MODEL = /^[A-Za-z0-9][\w.:@+[\]-]*$/;
-
-function parseModels(value) {
-  const names = value.split(',').map((name) => name.trim());
-  return names.length <= 2 && names.every((name) => isWitnessReference(name) || RE_CLAUDE_MODEL.test(name)) ? names : null;
-}
-
 /**
- * Read who looks for witnesses: `CLAUDE_MODULATOR_WITNESS`, else `MODULATOR_WITNESS`, else `witness_models` in
- * the user's own `~/.config/modulator/config.json`. An empty variable turns the check off. The models cost money
- * and receive the code, so no file of the project can name them. An unusable setting also turns the check off,
- * with a warning, and never holds the session.
+ * Read who looks for witnesses: `witness_models` in the user's own config. The models cost money and receive
+ * the code, so no file of the project can name them. An unusable setting turns the check off, with a warning,
+ * and never holds the session.
  */
 export function resolveWitnessConfig(env, { checkout }) {
-  const warnings = [];
-  const off = (reason) => ({ models: [], warnings: [...warnings, `the witness check is off, because ${reason}`] });
+  const user = loadUserConfig({ checkout, env });
+  // The other models of that file belong to other checks, which report their own.
+  const warnings = user.warnings.filter((warning) => !/^"(?:second_look|review)_model"/.test(warning));
+  const names = parseWitnessModels(user.config.witness_models);
+  if (!names) return { models: [], warnings };
 
-  const variable = pickEnv(env, 'CLAUDE_MODULATOR_WITNESS', 'MODULATOR_WITNESS');
-  let names;
-  if (variable !== undefined) {
-    if (!variable.trim()) return { models: [], warnings };
-    names = parseModels(variable);
-    if (!names) return off('its setting is not one or two model names separated by a comma');
-  } else {
-    const user = loadUserConfig({ checkout, env });
-    // The other models of that file belong to other checks, which this adapter does not take from it.
-    warnings.push(...user.warnings.filter((warning) => !/^"(?:second_look|review)_model"/.test(warning)));
-    names = parseWitnessModels(user.config.witness_models);
-    if (!names) return { models: [], warnings };
-  }
-
-  const wanted = env.CLAUDE_MODULATOR_WITNESS_RUNNER?.trim().toLowerCase() || 'auto';
-  if (!['auto', 'pi', 'claude'].includes(wanted)) return off('CLAUDE_MODULATOR_WITNESS_RUNNER is not auto, pi or claude');
   const models = new Map(); // Each model looks once, with the first thinking level that is given for it.
   for (const name of names) {
     const { model, thinking } = extraCheckModel(name);
-    const self = isSelfReference(name);
-    const runner = wanted !== 'auto' ? wanted : model.includes('/') ? 'pi' : 'claude';
-    if (runner === 'pi' && !self && !model.includes('/')) return off(`Pi needs a provider/model name (got "${name}")`);
-    if (runner === 'claude' && process.platform === 'win32') return off('it cannot start claude on Windows');
-    if (self) { // The session knows its model only later. See `pickWitness`.
-      if (!models.has('self')) models.set('self', { label: 'self', runner, model: null, thinking, self });
-      continue;
+    // Claude Code searches with the build's own model, and Pi with a `provider/model`.
+    if (isSelfReference(name)) {
+      if (process.platform === 'win32') {
+        return { models: [], warnings: [...warnings, 'the witness check is off, because it cannot start claude on Windows'] };
+      }
+      // The session knows its model only later. See `pickWitness`.
+      if (!models.has('self')) models.set('self', { label: 'self', runner: 'claude', model: null, thinking, self: true });
+    } else if (!models.has(model)) {
+      models.set(model, { label: model, runner: 'pi', model, thinking });
     }
-    const own = runner === 'claude' ? model.replace(/^anthropic\//, '') : model;
-    const label = runner === 'claude' ? `claude:${own}` : own;
-    if (!models.has(label)) models.set(label, { label, runner, model: own, thinking });
   }
   return { models: [...models.values()], warnings };
 }
@@ -94,22 +73,19 @@ export function isBuildModel({ model }, buildModel) {
 }
 
 /** Replace `self` with the model that Claude Code reported for the session, or null if it reported none. */
-function resolveSelf(chosen, buildModel, env) {
+function resolveSelf(chosen, buildModel) {
   if (!buildModel || buildModel === 'unknown-model') return null;
-  if (chosen.runner === 'claude') return { ...chosen, model: buildModel, label: `claude:${buildModel}` };
-  // Pi does not know the suffix for the long context window, as in `claude-opus-4-1[1m]`.
-  const model = `${claudeProvider(env)}/${withoutContext(buildModel)}`;
-  return { ...chosen, model, label: model };
+  return { ...chosen, model: buildModel, label: `claude:${buildModel}` };
 }
 
 /**
  * The next model that has not searched in this session, or undefined. `self` is left out if the settings also
  * name the build's model, and `{ unknown: true }` stands for it while that model is not known.
  */
-export function pickWitness(models, { used, buildModel, env }) {
+export function pickWitness(models, { used, buildModel }) {
   const named = models.some((model) => !model.self && isBuildModel(model, buildModel));
   return models.filter((model) => !(model.self && named))
-    .map((model) => model.self ? resolveSelf(model, buildModel, env) ?? { label: model.label, unknown: true } : model)
+    .map((model) => model.self ? resolveSelf(model, buildModel) ?? { label: model.label, unknown: true } : model)
     .find(({ label }) => !used.includes(label));
 }
 
@@ -224,17 +200,16 @@ function loadProbes({ dir, digest }) {
  * Let one model look for counterexamples. Resolves to `{ witnesses, digest, elapsedMs, spendUsd }`, or to
  * `{ skipped }` with the reason. The probes stay in `dir` only if there are witnesses. Never rejects.
  */
-export async function searchWitnesses({ dir, stateDir, repoRoot, model: chosen, baseSha, task, remainingMs, env = process.env }) {
+export async function searchWitnesses({ dir, stateDir, repoRoot, model: chosen, baseSha, baseline, task, remainingMs, env = process.env }) {
   const startedAt = Date.now();
   let result;
   try {
     const scratchDir = createDir(dir, stateDir, repoRoot);
-    const configured = Number(pickEnv(env, 'CLAUDE_MODULATOR_WITNESS_TIMEOUT_MS', 'MODULATOR_WITNESS_TIMEOUT_MS'));
-    const limitMs = Math.floor(Math.min(configured > 0 ? configured : DEFAULT_SEARCH_MS, remainingMs - VERIFY_MS));
-    const base = { ...reviewerEnv(env), PI_MODULATOR_WITNESS_TIMEOUT_MS: String(limitMs) };
+    const timeoutMs = Math.floor(Math.min(DEFAULT_SEARCH_MS, remainingMs - VERIFY_MS));
+    const base = reviewerEnv(env);
     const byClaude = chosen.runner === 'claude';
     const found = await untilStopped((signal) => findWitnesses({
-      root: repoRoot, baseSha, scratchDir, task, remainingMs, signal,
+      root: repoRoot, baseSha, baseline, scratchDir, task, remainingMs, timeoutMs, signal, runSearch: searchWithPiProgram,
       model: byClaude ? `${claudeProvider(env)}/${chosen.model}` : chosen.model,
       thinking: chosen.thinking,
       env: byClaude ? claudeSearchEnv(base, writeClaudeRunner(scratchDir, chosen)) : base,
@@ -255,14 +230,14 @@ export async function searchWitnesses({ dir, stateDir, repoRoot, model: chosen, 
 }
 
 /** Run the frozen probes of `open` on the current files. Resolves to those that still fail, or to `{ skipped }`. */
-export async function replaySavedWitnesses({ open, repoRoot, baseSha, remainingMs, env = process.env }) {
+export async function replaySavedWitnesses({ open, repoRoot, baseSha, baseline, remainingMs, env = process.env }) {
   const startedAt = Date.now();
   let result;
   try {
     assertOutsideRepo(open.dir, repoRoot);
     const found = { witnesses: loadProbes(open) };
     result = await untilStopped((signal) => replayWitnesses(found, {
-      root: repoRoot, baseSha, remainingMs, signal, env: reviewerEnv(env),
+      root: repoRoot, baseSha, baseline, remainingMs, signal, env: reviewerEnv(env),
     }));
   } catch (error) {
     result = { skipped: String(error?.message ?? error) };

@@ -1,5 +1,4 @@
-// Kilo Code plugin entrypoint. Load it from `kilo.json`: `"plugin": ["file:///.../src/adapters/kilo/plugin.mjs"]`.
-// It exports one function under two names, because Kilo calls every exported function as a plugin.
+// Kilo Code plugin entrypoint for direct file configuration and existing package imports.
 // Pure Node >=22.19 ESM, zero external dependencies.
 
 import { createOpenCodePlugin } from '../opencode/adapter.mjs';

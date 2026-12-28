@@ -126,7 +126,7 @@ export function formatExplain(input, options = {}) {
       );
     }
     if (report.packs.some((p) => p.detected_from)) {
-      lines.push('  To load no pack automatically, set "stacks": [] in .modulator/config.json or MODULATOR_STACK=none.');
+      lines.push('  To load no pack automatically, set "stacks": [] in .modulator/config.json.');
     }
   }
 

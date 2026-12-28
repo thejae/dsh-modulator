@@ -1,10 +1,11 @@
-// Cline plugin of Modulator, for `cline plugin install` and for the file that `writeClinePlugin` in index.mjs writes.
+// Cline plugin of Modulator, for `cline plugin install`.
 // It has the extension .js because Cline accepts only .js and .ts.
 // Cline runs plugins in Bun, and the checks of the engine need Node.js. So each event starts `hook.mjs` with
 // `node`, as Claude Code, Codex and the Antigravity CLI do with theirs.
 
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { clineCommands } from './commands.mjs';
 import { readClineToolEvents } from './observations.mjs';
 
 const HOOK_PATH = fileURLToPath(new URL('./hook.mjs', import.meta.url));
@@ -15,7 +16,7 @@ const FINISH_TOOL = 'submit_and_exit';
 /** Run the hook program with one payload. Rejects when it gives no answer before `deadline`. */
 function runHook(payload, deadline) {
   return new Promise((done, fail) => {
-    const child = spawn(process.env.CLINE_MODULATOR_NODE?.trim() || 'node', [HOOK_PATH], {
+    const child = spawn('node', [HOOK_PATH], {
       stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
     });
     // The `timeout` option of `spawn` keeps its timer when the program cannot start, which delays the exit.
@@ -79,7 +80,7 @@ export function createClinePlugin() {
       if (failed) return {};
       failed = true;
       const warning = `modulator: a check did not run, so its rules are not in force (${error.message}). Tell the user. ` +
-        'Modulator needs Node.js 22.19 or newer. CLINE_MODULATOR_NODE can hold its path if `node` is another version.';
+        'Modulator needs Node.js 22.19 or later on PATH.';
       // At finish there may be no later call to carry the warning.
       if (name === 'Stop') return { block: warning };
       waiting.push(warning);
@@ -153,7 +154,11 @@ export function createClinePlugin() {
       ctx.emitEvent?.('steer_message', { prompt: block });
     },
   };
-  return { name: 'modulator', manifest: { capabilities: ['hooks'] }, setup: (_, context) => { ctx = context; }, hooks };
+  function setup(api, context) {
+    ctx = context;
+    for (const command of clineCommands()) api.registerCommand?.(command);
+  }
+  return { name: 'modulator', manifest: { capabilities: ['hooks', 'commands'] }, setup, hooks };
 }
 
 export const modulator = createClinePlugin();

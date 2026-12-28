@@ -1,22 +1,59 @@
 name: modulator
+label: Modulator
 version: 1.0.0
+manifest_version: 2
+api_version: 1
 description: Apply Modulator project guidance, tool checks and build reviews in local Hermes sessions.
+license: Apache-2.0
+homepage: https://github.com/PathGuided/modulator
+requires_hermes: ">=1.1.1"
 provides_hooks:
-  - pre_llm_call
-  - pre_tool_call
-  - transform_tool_result
-  - pre_verify
   - on_session_finalize
   - on_session_reset
-  - subagent_stop
   - post_compaction
+  - pre_llm_call
+  - pre_tool_call
+  - pre_verify
   - subagent_start
+  - subagent_stop
+  - transform_tool_result
 provides_tools:
   - modulator_review
 config_schema:
-  mode: {type: str, description: "active, silent or off"}
-  role: {type: str, description: "chat, or build to add finish checks and one review of each build"}
-  stack: {type: str, description: "Comma-separated stack packs, or none"}
-  opinions: {type: str, description: "Comma-separated opinion packs"}
-  disable_rules: {type: str, description: "Comma-separated rule IDs"}
-  state_dir: {type: str, description: "Folder for records, outside your projects"}
+  mode:
+    type: str
+    label: Mode
+    choices: [active, silent, "off"]
+    default: active
+    description: "active applies the checks, silent only records them, off does nothing"
+  role:
+    type: str
+    label: Role
+    choices: [chat, build]
+    default: chat
+    description: "build adds finish checks and up to two reviews per session. The /modulator:build command does this for one session"
+  notices:
+    type: bool
+    label: Activity lines
+    default: true
+    description: "Show one line when Modulator acts"
+  stack:
+    type: str
+    label: Stack packs
+    default: ""
+    description: "Comma-separated names, or none. Empty detects them from the project"
+  opinions:
+    type: str
+    label: Opinion packs
+    default: ""
+    description: "Comma-separated names"
+  disable_rules:
+    type: str
+    label: Disabled rules
+    default: ""
+    description: "Comma-separated rule IDs. fresh-self-review turns off the review, which uses your model"
+  state_dir:
+    type: str
+    label: Records folder
+    default: ""
+    description: "A folder outside your projects. Empty uses the default folder"

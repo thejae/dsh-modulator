@@ -281,6 +281,9 @@ describe('Universal Build & Chat Detectors', () => {
     const r = run('edit_did_not_match', mismatch);
     assert.equal(r.matched, true);
     assert.equal(r.facts.current, 'export const x = 1;');
+    assert.equal(run('edit_did_not_match', {
+      ...mismatch, output_excerpt: 'Validation failed. The text must be unique.',
+    }).matched, false);
 
     assert.deepEqual(run('edit_did_not_match', makeToolResult({ tool: 'edit', is_error: true })), {
       matched: false,
@@ -1173,6 +1176,34 @@ describe('Stack TypeScript-on-Node Detectors (typescript-node-stack-eval.md cont
     );
   });
 
+  it('explains only the latest typecheck when projects are checked repeatedly', () => {
+    const check = (project, missed) => makeToolResult({
+      observations: {
+        facts: {
+          ts_typecheck_covers_changed_projects: false,
+          ...(missed && { ts_typecheck_uncovered_files: missed }),
+        },
+        test_runs: [{
+          command: `tsc -p ${project}`, target: `ts:typecheck:${project}`,
+          revision_sha256: SHA_A, passed: Boolean(missed), exit_code: missed ? 0 : 1,
+        }],
+      },
+    });
+    const src = check('src', 'test/a.ts');
+    const tests = check('test', 'src/a.ts');
+    const failed = check('test');
+    for (const facts of [{ ts_typecheck_verified: false }, {}]) {
+      const finish = makeFinish({ observations: { facts: { ts_input_digest: SHA_A, ...facts } } });
+      const result = (...history) => run('ts_typecheck_passed_for_head', finish, { history });
+      for (const history of [[src, tests], [src, tests, src], [failed, src]]) {
+        const outcome = result(...history);
+        assert.equal(outcome.matched, false);
+        assert.ok(outcome.note?.includes(history.at(-1) === src ? 'test/a.ts' : 'src/a.ts'));
+      }
+      assert.deepEqual(result(src, failed), { matched: false });
+    }
+  });
+
   // node --test --test-name-pattern="compiler coverage" test/detectors-transforms.test.mjs
   it('requires compiler coverage and stable inputs even for allowlisted commands', () => {
     const check = (facts, test_runs = []) => run('ts_typecheck_passed_for_head',
@@ -1351,6 +1382,10 @@ describe('Stack Elixir Detectors', () => {
       makeFinish({ observations: { git: { diff_sha256: SHA_A }, test_runs } }));
     const pass = { command: 'mix test', revision_sha256: SHA_A, passed: true };
     assert.deepEqual(check(pass), { matched: true });
+    assert.deepEqual(
+      check({ ...pass, command: 'HEX_HOME=/tmp/hex MIX_HOME=/tmp/mix MIX_ENV=test mix test --no-deps-check test/a_test.exs' }),
+      { matched: true },
+    );
     for (const command of ['mix test || true', 'mix compile; echo done', 'mix test.watch']) {
       assert.deepEqual(check({ ...pass, command }), { matched: false }, command);
     }
@@ -1707,6 +1742,108 @@ describe('Built-In Transformations (compact_output, store_and_reference, normali
     const small = compactOutput({ text: 'ok\n', is_error: false, exit_code: 0 }, { max_lines: 40 });
     assert.equal(small.changed, false);
     assert.equal(small.text, 'ok\n');
+  });
+
+  it('compact_output prioritizes undominated middle-alphabet root compiler errors and collapses >=3-file cascades', () => {
+    const lines = [];
+    // Alphabetical head downstream consumer cascades (a..e)
+    for (const name of ['a-api', 'b-billing', 'c-cli', 'd-dispatch', 'e-events']) {
+      lines.push(`src/${name}.ts(12,5): error TS2305: Module './m-contract' has no exported member 'createLedger'.`);
+      lines.push(`src/${name}.ts(28,9): error TS2339: Property 'commit' does not exist on type 'Ledger'.`);
+    }
+    // Middle-alphabet upstream root syntax & definition errors (previously dropped by lo++/hi--!)
+    lines.push(`src/m-contract.ts(44,1): error TS1005: '}' expected.`);
+    lines.push(`src/m-contract.ts(18,14): error TS2322: Type 'string' is not assignable to type 'number'.`);
+    // Alphabetical tail downstream consumer cascades (v..z)
+    for (const name of ['v-view', 'w-worker', 'x-xml', 'y-yaml', 'z-zip']) {
+      lines.push(`src/${name}.ts(14,5): error TS2305: Module './m-contract' has no exported member 'createLedger'.`);
+      lines.push(`src/${name}.ts(31,9): error TS2339: Property 'commit' does not exist on type 'Ledger'.`);
+    }
+    lines.push('Found 22 errors in 11 files.');
+
+    const res = compactOutput({ text: lines.join('\n'), is_error: true, exit_code: 2 }, { max_lines: 10, max_bytes: 4096 });
+    assert.equal(res.changed, true);
+    assert.ok(res.output_lines <= 10, `expected <= 10 lines, got ${res.output_lines}`);
+    assert.ok(res.output_bytes <= 4096);
+    assert.match(res.text, /src\/m-contract\.ts\(44,1\): error TS1005/);
+    assert.match(res.text, /src\/m-contract\.ts\(18,14\): error TS2322/);
+    assert.ok(
+      res.text.indexOf('src/m-contract.ts(44,1)') < res.text.indexOf('src/a-api.ts(12,5)'),
+      'root upstream error must be ordered before downstream cascade',
+    );
+    assert.match(res.text, /\[cascade-collapsed: \+9 downstream TS2305 diagnostics for 'createLedger' across 10 files \(referencing src\/m-contract\.ts\)\]/);
+    assert.match(res.text, /Found 22 errors in 11 files\./);
+  });
+
+  // node --test --test-name-pattern="compact_output (reserves|distinguishes|keeps|fills)" test/detectors-transforms.test.mjs
+  it('compact_output reserves bytes for compiler summaries before truncating a long diagnostic', () => {
+    const errors = [
+      'src/a.ts(1,2): error TS1005: ' + '🌍'.repeat(200),
+      ...['b', 'c', 'd'].map(name => `src/${name}.ts(1,2): error TS2304: Cannot find name '${name}'.`),
+    ];
+    for (const summary of ['Found 4 errors in 4 files.', 'error: aborting due to 4 previous errors']) {
+      const result = compactOutput({ text: [...errors, summary].join('\n') }, { max_bytes: 512 });
+      assert.match(result.text, /TS1005/);
+      assert.ok(result.text.endsWith(summary));
+      assert.ok(result.text.isWellFormed());
+      assert.ok(Buffer.byteLength(result.text) <= 512);
+    }
+  });
+
+  it('compact_output distinguishes missing modules without a quoted symbol', () => {
+    const errors = ['a', 'b', 'c', 'd'].map(name =>
+      `src/${name}.ts(1,2): error TS2307: Cannot find module './${name}-missing'.`);
+    const text = [...errors, ...Array(8).fill('progress')].join('\n');
+    const result = compactOutput({ text }, { max_lines: 10 });
+    for (const error of errors) assert.ok(result.text.includes(error));
+    assert.doesNotMatch(result.text, /cascade-collapsed/);
+  });
+
+  it('compact_output keeps timestamped log errors on the ordinary diagnostic path', () => {
+    const logs = Array.from({ length: 12 }, (_, i) => `2026-01-${10 + i} 10:00:12: error: failed request`);
+    const result = compactOutput({ text: logs.join('\n') }, { max_lines: 10 });
+    assert.equal(result.preserved_error_lines, 9);
+    assert.ok(result.text.includes(logs[0]) && result.text.includes(logs.at(-1)));
+    assert.doesNotMatch(result.text, /cascade-collapsed/);
+  });
+
+  it('compact_output fills configured windows without restoring collapsed errors', () => {
+    const errors = ['a', 'b', 'c', 'd'].map(name =>
+      `src/${name}.ts(1,2): error TS2304: Cannot find name 'missing'.`);
+    const text = ['running tsc', ...Array(8).fill('progress'), ...errors, 'closing', 'build stopped'].join('\n');
+    const result = compactOutput({ text }, { max_lines: 10, head_lines: 1, tail_lines: 3 });
+    assert.match(result.text, /running tsc/);
+    assert.match(result.text, /closing\nbuild stopped/);
+    assert.match(result.text, /cascade-collapsed: \+3/);
+    assert.doesNotMatch(result.text, /src\/[bcd]\.ts/);
+  });
+
+  it('compact_output preserves expected/actual assertion values and app stack frames ahead of node:internal frames', () => {
+    const blocks = ['TAP version 13'];
+    for (let i = 1; i <= 10; i += 1) {
+      blocks.push(`# Subtest: order ${i}`);
+      blocks.push(`not ok ${i} - order ${i}`);
+      blocks.push('  ---');
+      blocks.push("  code: 'ERR_ASSERTION'");
+      blocks.push("  name: 'AssertionError'");
+      blocks.push(`  expected: ${i * 10}`);
+      blocks.push(`  actual: ${i * 10 - 1}`);
+      blocks.push("  operator: 'strictEqual'");
+      blocks.push(`  stack: |-`);
+      blocks.push(`    at TestContext.<anonymous> (file:///repo/orders.test.mjs:${i * 5}:10)`);
+      for (let f = 1; f <= 12; f += 1) {
+        blocks.push(`    at internalFrame${f} (node:internal/test_runner/test:${100 + f}:5)`);
+      }
+      blocks.push('  ...');
+    }
+    const result = compactOutput({ text: blocks.join('\n'), is_error: true, exit_code: 1 }, { max_lines: 60, max_bytes: 8192 });
+    assert.equal(result.changed, true);
+    for (let i = 1; i <= 10; i += 1) {
+      assert.ok(result.text.includes(`not ok ${i} - order ${i}`), `missing test name ${i}`);
+      assert.ok(result.text.includes(`expected: ${i * 10}`), `missing expected for ${i}`);
+      assert.ok(result.text.includes(`actual: ${i * 10 - 1}`), `missing actual for ${i}`);
+      assert.ok(result.text.includes(`orders.test.mjs:${i * 5}:10`), `missing app frame for ${i}`);
+    }
   });
 
   it('store_and_reference returns external-scratch storage descriptor outside checkout and preserves errors', () => {
